@@ -1,10 +1,22 @@
 <?xml version="1.0" encoding="utf-8"?>
 <data-extraction-rules>
     <cloud-backup>
+        <!-- Exclude operational Room database and SQLite auxiliary files (WAL/SHM/journal) -->
+        <exclude domain="database" path="kurt_jambo_cashier.db" />
+        <exclude domain="database" path="kurt_jambo_cashier.db-wal" />
+        <exclude domain="database" path="kurt_jambo_cashier.db-shm" />
+        <exclude domain="database" path="kurt_jambo_cashier.db-journal" />
+        <!-- Exclude Keystore-encrypted session and Owner pairing preferences -->
         <exclude domain="sharedpref" path="kj_secure_session_prefs.xml" />
         <exclude domain="sharedpref" path="kj_owner_pairing_prefs.xml" />
     </cloud-backup>
     <device-transfer>
+        <!-- Exclude operational Room database and SQLite auxiliary files (WAL/SHM/journal) -->
+        <exclude domain="database" path="kurt_jambo_cashier.db" />
+        <exclude domain="database" path="kurt_jambo_cashier.db-wal" />
+        <exclude domain="database" path="kurt_jambo_cashier.db-shm" />
+        <exclude domain="database" path="kurt_jambo_cashier.db-journal" />
+        <!-- Exclude Keystore-encrypted session and Owner pairing preferences -->
         <exclude domain="sharedpref" path="kj_secure_session_prefs.xml" />
         <exclude domain="sharedpref" path="kj_owner_pairing_prefs.xml" />
     </device-transfer>
