@@ -8,10 +8,11 @@ import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import com.example.data.auth.FailClosedOwnerAuthRepository
 import com.example.data.auth.SessionManager
-import com.example.data.cart.InMemoryCartRepository
+import com.example.data.cart.RoomCartRepository
 import com.example.data.local.KurtJamboDatabase
 import com.example.data.local.RoomCatalogRepository
 import com.example.data.local.RoomSalesSummaryRepository
+import com.example.data.payment.RoomSaleRepository
 import com.example.data.security.KeystoreSessionStorage
 import com.example.ui.navigation.KJAppRoot
 import com.example.ui.theme.KurtJamboCashierTheme
@@ -35,7 +36,12 @@ class MainActivity : ComponentActivity() {
     val database = KurtJamboDatabase.getInstance(applicationContext)
     val catalogRepository = RoomCatalogRepository(database.catalogDao())
     val salesSummaryRepository = RoomSalesSummaryRepository(database.catalogDao())
-    val cartRepository = InMemoryCartRepository()
+    val cartRepository = RoomCartRepository(database.cartDao())
+    val saleRepository = RoomSaleRepository(
+      saleDao = database.saleDao(),
+      cartRepository = cartRepository,
+      isDebugBuild = BuildConfig.DEBUG,
+    )
 
     sessionManager = SessionManager(
       authRepository = FailClosedOwnerAuthRepository(),
@@ -51,6 +57,7 @@ class MainActivity : ComponentActivity() {
           catalogRepository = catalogRepository,
           salesSummaryRepository = salesSummaryRepository,
           cartRepository = cartRepository,
+          saleFinalizer = saleRepository,
         )
       }
     }

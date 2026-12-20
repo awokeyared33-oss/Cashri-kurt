@@ -13,9 +13,12 @@ import androidx.compose.material3.Scaffold
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
@@ -30,21 +33,32 @@ import com.example.data.auth.SessionManager
 import com.example.data.cart.InMemoryCartRepository
 import com.example.data.local.CatalogRepository
 import com.example.data.local.SalesSummaryRepository
+import com.example.data.payment.SaleFinalizerRepository
 import com.example.domain.auth.CashierSession
 import com.example.domain.auth.SessionState
 import com.example.domain.cart.CartRepository
 import com.example.domain.catalog.CatalogCategory
 import com.example.domain.catalog.CatalogProduct
 import com.example.domain.catalog.SalesSummarySnapshot
+import com.example.domain.receipt.ReceiptPrinter
+import com.example.domain.receipt.ReceiptShareHelper
+import com.example.domain.receipt.ReceiptShareResult
+import com.example.domain.receipt.UnconfiguredReceiptPrinter
 import com.example.ui.auth.LoginViewModel
+import com.example.ui.cart.CartViewModel
+import com.example.ui.checkout.CheckoutViewModel
 import com.example.ui.components.KJBrandHeader
 import com.example.ui.components.KJCustomBottomNavigation
 import com.example.ui.components.KJLoadingIndicator
+import com.example.ui.components.KJReceiptPreviewDialog
 import com.example.ui.sales.SalesViewModel
-import com.example.ui.screens.CartFoundationScreen
+import com.example.ui.screens.CartScreen
+import com.example.ui.screens.CheckoutScreen
 import com.example.ui.screens.LoginScreen
 import com.example.ui.screens.OrdersFoundationScreen
+import com.example.ui.screens.ProductDetailsScreen
 import com.example.ui.screens.ProfileFoundationScreen
+import com.example.ui.screens.SaleSuccessScreen
 import com.example.ui.screens.SalesScreen
 import com.example.ui.screens.SyncFoundationScreen
 import com.example.ui.theme.KJColors
@@ -85,6 +99,8 @@ fun KJAppRoot(
   catalogRepository: CatalogRepository? = null,
   salesSummaryRepository: SalesSummaryRepository? = null,
   cartRepository: CartRepository? = null,
+  saleFinalizer: SaleFinalizerRepository? = null,
+  receiptPrinter: ReceiptPrinter = UnconfiguredReceiptPrinter,
 ) {
   val sessionState by sessionManager.sessionState.collectAsStateWithLifecycle()
 
@@ -144,6 +160,8 @@ fun KJAppRoot(
         catalogRepository = catalogRepository,
         salesSummaryRepository = salesSummaryRepository,
         cartRepository = cartRepository,
+        saleFinalizer = saleFinalizer,
+        receiptPrinter = receiptPrinter,
         modifier = modifier,
       )
     }
@@ -153,7 +171,8 @@ fun KJAppRoot(
 /**
  * Reusable Kurt & Jambo Cashier application shell.
  * Handles edge-to-edge system bar insets, Navigation Compose backstack state restoration,
- * live cart count badge, and overlays the floating raised circular bottom navigation tray.
+ * live cart count badge, Product Details, Checkout, Sale Success, Receipt preview overlays,
+ * and the raised bottom nav.
  */
 @Composable
 fun KJAppShell(
@@ -164,18 +183,51 @@ fun KJAppShell(
   catalogRepository: CatalogRepository? = null,
   salesSummaryRepository: SalesSummaryRepository? = null,
   cartRepository: CartRepository? = null,
+  saleFinalizer: SaleFinalizerRepository? = null,
+  receiptPrinter: ReceiptPrinter = UnconfiguredReceiptPrinter,
 ) {
+  val context = LocalContext.current
   val effectiveCatalogRepo = catalogRepository ?: EmptyCatalogRepository
   val effectiveSummaryRepo = salesSummaryRepository ?: EmptySalesSummaryRepository
   val effectiveCartRepo = remember(cartRepository) { cartRepository ?: InMemoryCartRepository() }
 
   val cartItemCount by effectiveCartRepo.totalItemCount.collectAsStateWithLifecycle()
-  val cartItems by effectiveCartRepo.items.collectAsStateWithLifecycle()
+
+  val salesViewModel: SalesViewModel = viewModel(
+    key = "sales_vm_${activeSession?.sessionId ?: "anonymous"}",
+    factory = SalesViewModel.Factory(
+      catalogRepository = effectiveCatalogRepo,
+      salesSummaryRepository = effectiveSummaryRepo,
+      cartRepository = effectiveCartRepo,
+      activeSession = activeSession,
+    ),
+  )
+
+  val checkoutViewModel: CheckoutViewModel = viewModel(
+    key = "checkout_vm_${activeSession?.sessionId ?: "anonymous"}",
+    factory = CheckoutViewModel.Factory(
+      cartRepository = effectiveCartRepo,
+      saleFinalizer = saleFinalizer,
+      activeSession = activeSession,
+      receiptPrinter = receiptPrinter,
+    ),
+  )
+  val checkoutUiState by checkoutViewModel.uiState.collectAsStateWithLifecycle()
+
+  var activeProductDetails by remember { mutableStateOf<CatalogProduct?>(null) }
+  var isCheckoutVisible by remember { mutableStateOf(false) }
 
   val backStackEntry by navController.currentBackStackEntryAsState()
   val currentDestination = KJDestination.fromRoute(backStackEntry?.destination?.route)
 
   val navigateToTab: (KJDestination) -> Unit = { destination ->
+    activeProductDetails = null
+    if (isCheckoutVisible) {
+      isCheckoutVisible = false
+      if (checkoutUiState.completedSale != null) {
+        checkoutViewModel.resetForNewCheckout()
+      }
+    }
     if (destination != currentDestination) {
       navController.navigate(destination.route) {
         popUpTo(navController.graph.findStartDestination().id) {
@@ -207,15 +259,6 @@ fun KJAppShell(
           .windowInsetsPadding(WindowInsets.safeDrawing),
       ) {
         composable(KJDestination.ROUTE_SALES) {
-          val salesViewModel: SalesViewModel = viewModel(
-            key = "sales_vm_${activeSession?.sessionId ?: "anonymous"}",
-            factory = SalesViewModel.Factory(
-              catalogRepository = effectiveCatalogRepo,
-              salesSummaryRepository = effectiveSummaryRepo,
-              cartRepository = effectiveCartRepo,
-              activeSession = activeSession,
-            ),
-          )
           val salesUiState by salesViewModel.uiState.collectAsStateWithLifecycle()
           SalesScreen(
             uiState = salesUiState,
@@ -233,13 +276,37 @@ fun KJAppShell(
             onOpenSync = { navigateToTab(KJDestination.SYNC) },
             onLoadDebugSamples = salesViewModel::onLoadDebugSampleCatalog,
             onClearDebugSamples = salesViewModel::onClearDebugSampleCatalog,
+            onOpenProductDetails = { product -> activeProductDetails = product },
           )
         }
         composable(KJDestination.ROUTE_CART) {
-          CartFoundationScreen(
-            onBrowseSales = { navigateToTab(KJDestination.SALES) },
-            cartItems = cartItems,
-            onClearCart = effectiveCartRepo::clear,
+          val cartViewModel: CartViewModel = viewModel(
+            key = "cart_vm_${activeSession?.sessionId ?: "anonymous"}",
+            factory = CartViewModel.Factory(
+              cartRepository = effectiveCartRepo,
+              catalogRepository = effectiveCatalogRepo,
+              activeSession = activeSession,
+            ),
+          )
+          val cartUiState by cartViewModel.uiState.collectAsStateWithLifecycle()
+          CartScreen(
+            uiState = cartUiState,
+            onBackToSales = { navigateToTab(KJDestination.SALES) },
+            onIncreaseQuantity = cartViewModel::onIncreaseQuantity,
+            onDecreaseQuantity = cartViewModel::onDecreaseQuantity,
+            onRequestRemove = cartViewModel::onRequestRemove,
+            onConfirmRemove = cartViewModel::onConfirmRemove,
+            onDismissRemoveDialog = cartViewModel::onDismissRemoveDialog,
+            onRequestClearCart = cartViewModel::onRequestClearCart,
+            onConfirmClearCart = cartViewModel::onConfirmClearCart,
+            onDismissClearDialog = cartViewModel::onDismissClearDialog,
+            onAcceptPriceUpdate = cartViewModel::onAcceptPriceUpdate,
+            onRetryPersistence = cartViewModel::onRetryPersistence,
+            onCheckoutClick = {
+              checkoutViewModel.resetForNewCheckout()
+              isCheckoutVisible = true
+            },
+            feedbackEvents = cartViewModel.feedbackEvents,
           )
         }
         composable(KJDestination.ROUTE_ORDERS) {
@@ -256,15 +323,99 @@ fun KJAppShell(
         }
       }
 
-      KJCustomBottomNavigation(
-        destinations = KJDestination.entries,
-        selectedDestination = currentDestination,
-        onSelect = navigateToTab,
-        cartBadgeCount = cartItemCount,
-        modifier = Modifier
-          .align(Alignment.BottomCenter)
-          .padding(bottom = 0.dp),
-      )
+      // Full-screen secondary Product Details view (hides bottom nav while active)
+      activeProductDetails?.let { product ->
+        ProductDetailsScreen(
+          product = product,
+          onBack = { activeProductDetails = null },
+          onAddToCart = { quantity, selectedOptions ->
+            salesViewModel.onAddConfiguredToCart(
+              product = product,
+              quantity = quantity,
+              selectedOptions = selectedOptions,
+            )
+            activeProductDetails = null
+          },
+          modifier = Modifier
+            .fillMaxSize()
+            .windowInsetsPadding(WindowInsets.safeDrawing),
+        )
+      }
+
+      // Full-screen Batch 5 Checkout -> Sale Success -> Receipt flow (hides bottom nav while active)
+      if (isCheckoutVisible) {
+        val completedSale = checkoutUiState.completedSale
+        val receipt = checkoutUiState.receiptDocument
+        val shareCurrentReceipt: () -> Unit = {
+          if (receipt != null) {
+            when (val shareResult = ReceiptShareHelper.shareReceiptText(context, receipt)) {
+              ReceiptShareResult.Launched -> checkoutViewModel.clearReceiptFeedback()
+              is ReceiptShareResult.Unavailable -> checkoutViewModel.onShareFeedback(
+                shareResult.message,
+                isError = true,
+              )
+            }
+          }
+        }
+
+        if (completedSale == null) {
+          CheckoutScreen(
+            uiState = checkoutUiState,
+            onBack = { isCheckoutVisible = false },
+            onSelectMethod = checkoutViewModel::onPaymentMethodSelected,
+            onCashInputChanged = checkoutViewModel::onCashInputChanged,
+            onQuickCashSelected = checkoutViewModel::onQuickCashSelected,
+            onClearCashInput = checkoutViewModel::onClearCashInput,
+            onCompleteCashSale = checkoutViewModel::onCompleteCashSale,
+            modifier = Modifier
+              .fillMaxSize()
+              .windowInsetsPadding(WindowInsets.safeDrawing),
+          )
+        } else {
+          SaleSuccessScreen(
+            sale = completedSale,
+            wasDuplicate = checkoutUiState.wasDuplicateResult,
+            isPrinting = checkoutUiState.isPrinting,
+            feedbackMessage = checkoutUiState.receiptFeedback,
+            isFeedbackError = checkoutUiState.isPrinterError,
+            onViewReceipt = checkoutViewModel::onShowReceiptPreview,
+            onPrintReceipt = checkoutViewModel::onPrintReceipt,
+            onShareReceipt = shareCurrentReceipt,
+            onNewSale = {
+              checkoutViewModel.resetForNewCheckout()
+              isCheckoutVisible = false
+              navigateToTab(KJDestination.SALES)
+            },
+            modifier = Modifier
+              .fillMaxSize()
+              .windowInsetsPadding(WindowInsets.safeDrawing),
+          )
+        }
+
+        if (checkoutUiState.isReceiptDialogVisible && receipt != null) {
+          KJReceiptPreviewDialog(
+            receipt = receipt,
+            onDismiss = checkoutViewModel::onDismissReceiptPreview,
+            onPrint = checkoutViewModel::onPrintReceipt,
+            onShare = shareCurrentReceipt,
+            isPrinting = checkoutUiState.isPrinting,
+            feedbackMessage = checkoutUiState.receiptFeedback,
+            isFeedbackError = checkoutUiState.isPrinterError,
+          )
+        }
+      }
+
+      if (activeProductDetails == null && !isCheckoutVisible) {
+        KJCustomBottomNavigation(
+          destinations = KJDestination.entries,
+          selectedDestination = currentDestination,
+          onSelect = navigateToTab,
+          cartBadgeCount = cartItemCount,
+          modifier = Modifier
+            .align(Alignment.BottomCenter)
+            .padding(bottom = 0.dp),
+        )
+      }
     }
   }
 }

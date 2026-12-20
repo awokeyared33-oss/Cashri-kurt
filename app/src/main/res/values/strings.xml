@@ -151,5 +151,127 @@
     <string name="cart_items_count_many">%1$d items in cart</string>
     <string name="cart_bridge_note">Batch 3 cart foundation active. Quantity controls, tax calculation, and checkout will be implemented in Batch 4.</string>
     <string name="cart_clear_preview_items">Clear Items</string>
+
+    <!-- Batch 4 Product Details, Financial Engine & Cart -->
+    <string name="cd_back">Back</string>
+    <string name="cd_decrease_quantity">Decrease quantity</string>
+    <string name="cd_increase_quantity">Increase quantity</string>
+    <string name="cd_remove_item">Remove %1$s</string>
+    <string name="product_details_title">Product Details</string>
+    <string name="product_details_full_action">View Full Details</string>
+    <string name="product_details_quantity_label">Quantity</string>
+    <string name="product_details_options_title">Variations &amp; Modifiers</string>
+    <string name="product_details_no_options">No variations or modifiers are configured for this item by Kurt &amp; Jambo Owner.</string>
+    <string name="product_details_required_badge">Required</string>
+    <string name="product_details_optional_badge">Optional</string>
+    <string name="product_details_stock_unknown">Stock not tracked locally</string>
+    <string name="product_details_stock_available">%1$d in stock</string>
+    <string name="product_details_line_total_label">Line Total</string>
+    <string name="product_details_max_qty_note">Maximum %1$d per line</string>
+    <string name="product_details_add_with_qty">Add %1$d to Cart</string>
+    <string name="product_details_barcode_label">Barcode: %1$s</string>
+    <string name="product_details_option_delta_plus">+%1$s %2$s</string>
+    <string name="product_details_missing_required">Select required options before adding.</string>
+
+    <string name="cart_header_item_zero">0 items</string>
+    <string name="cart_header_item_one">1 item</string>
+    <string name="cart_header_item_many">%1$d items</string>
+    <string name="cart_clear_action">Clear</string>
+    <string name="cart_clear_dialog_title">Clear Cart?</string>
+    <string name="cart_clear_dialog_message">All items in the active order for this business will be removed from this device.</string>
+    <string name="cart_clear_confirm">Clear Cart</string>
+    <string name="cart_remove_dialog_title">Remove Item?</string>
+    <string name="cart_remove_dialog_message">Remove %1$s from your cart?</string>
+    <string name="cart_remove_confirm">Remove</string>
+
+    <string name="cart_empty_v4_title">Your Cart Is Empty</string>
+    <string name="cart_empty_v4_message">Add items from the Sales screen to build an order and review totals.</string>
+    <string name="cart_restoring_label">Restoring saved cart…</string>
+    <string name="cart_persistence_error_title">Unable to Save Cart Changes</string>
+    <string name="cart_item_price_each">%1$s %2$s each</string>
+    <string name="cart_item_unavailable_warning">Unavailable — remove to continue</string>
+    <string name="cart_item_stock_exceeded">Only %1$d available in stock</string>
+    <string name="cart_item_price_changed_up">Catalog price increased to %1$s %2$s</string>
+    <string name="cart_item_price_changed_down">Catalog price decreased to %1$s %2$s</string>
+    <string name="cart_item_update_price_action">Update Price</string>
+    <string name="cart_item_captured_price_note">Captured: %1$s %2$s</string>
+
+    <string name="cart_summary_title">Order Summary</string>
+    <string name="cart_summary_subtotal">Subtotal</string>
+    <string name="cart_summary_discount">Discount</string>
+    <string name="cart_summary_tax">Tax</string>
+    <string name="cart_summary_tax_unconfigured">Not Configured</string>
+    <string name="cart_summary_tax_zero">0 %1$s (0%%)</string>
+    <string name="cart_summary_tax_inclusive">%1$s (Included)</string>
+    <string name="cart_summary_grand_total">Grand Total</string>
+    <string name="cart_summary_estimated_total">Estimated Pre-Tax Total</string>
+    <string name="cart_discount_policy_note">Discounts are disabled until Owner role authorization rules are connected.</string>
+    <string name="cart_config_incomplete_title">Financial Configuration Incomplete</string>
+    <string name="cart_config_incomplete_message">Authoritative tax and rounding rules have not been supplied by Kurt &amp; Jambo Owner yet. Totals are shown pre-tax and checkout is blocked to prevent unsafe charges.</string>
+    <string name="cart_financial_error_title">Order Calculation Error</string>
+    <string name="cart_continue_shopping">Continue</string>
+    <string name="cart_checkout_action">Checkout</string>
+    <string name="cart_checkout_blocked_unavailable">Remove unavailable items before checkout.</string>
+    <string name="cart_checkout_blocked_stock">Adjust quantities exceeding available stock.</string>
+    <string name="cart_checkout_blocked_config">Checkout requires authoritative Owner tax configuration.</string>
+
+    <string name="checkout_entry_title">Checkout</string>
+    <string name="checkout_entry_badge">Batch 5 Entry</string>
+    <string name="checkout_entry_notice_title">Payment Processing Pending</string>
+    <string name="checkout_entry_notice_message">Order review is complete, but cash tender, card, mobile money, bank transfer verification, and receipt printing will be implemented in Batch 5.</string>
+    <string name="checkout_entry_back_to_cart">Back to Cart</string>
+    <string name="cart_feedback_price_updated">Updated price for %1$s</string>
+    <string name="cart_feedback_removed">Removed %1$s</string>
+    <string name="cart_feedback_cleared">Cart cleared</string>
+    <string name="cart_feedback_stock_limit">Maximum available stock is %1$d</string>
+
+    <!-- Batch 5 Payment, Checkout, Sale Finalization & Receipts -->
+    <string name="checkout_title">Checkout</string>
+    <string name="checkout_local_badge">Cash Only</string>
+    <string name="checkout_offline_mode_label">Offline-ready local checkout</string>
+    <string name="checkout_amount_due_label">Amount Due</string>
+    <string name="checkout_items_summary">%1$d item(s) ready for payment</string>
+    <string name="checkout_debug_preview_note">Debug preview sale: saved locally only and blocked from Owner sync.</string>
+    <string name="checkout_config_blocked_note">Sales cannot be finalized until authoritative tax and rounding rules are supplied by Kurt &amp; Jambo Owner.</string>
+    <string name="checkout_payment_method_title">Payment Method</string>
+    <string name="checkout_method_ready_badge">Available</string>
+    <string name="checkout_method_unavailable_badge">Unavailable</string>
+    <string name="checkout_cash_received_title">Cash Received</string>
+    <string name="checkout_cash_input_label">Amount Received</string>
+    <string name="checkout_cash_input_hint">0.00</string>
+    <string name="checkout_cash_clear_cd">Clear cash amount</string>
+    <string name="checkout_quick_exact">Exact (%1$s)</string>
+    <string name="checkout_exact_cash_label">Exact Cash • No Change</string>
+    <string name="checkout_change_due_label">Change Due</string>
+    <string name="checkout_shortfall_error">Cash received is short by %1$s %2$s.</string>
+    <string name="checkout_finalizing">Saving sale securely…</string>
+    <string name="checkout_complete_cash_sale">Complete Cash Sale</string>
+
+    <string name="sale_success_title">Sale Completed</string>
+    <string name="sale_success_already_recorded">Sale Already Recorded</string>
+    <string name="sale_success_icon_cd">Sale completed</string>
+    <string name="sale_success_reference_label">Local Reference (Provisional)</string>
+    <string name="sale_success_total_paid">Total Paid</string>
+    <string name="sale_success_view_receipt">View Receipt</string>
+    <string name="sale_success_new_sale">New Sale</string>
+    <string name="sale_status_pending_sync">Completed Locally • Pending Owner Sync</string>
+    <string name="sale_status_local_debug">Completed Locally • Debug Preview</string>
+    <string name="sale_status_synced">Synced with Owner</string>
+
+    <string name="receipt_preview_title">Receipt Preview</string>
+    <string name="receipt_close_cd">Close receipt preview</string>
+    <string name="receipt_debug_preview_badge">DEBUG PREVIEW • NOT PRODUCTION</string>
+    <string name="receipt_local_ref_label">Local Ref (Provisional)</string>
+    <string name="receipt_ref_label">Receipt Ref</string>
+    <string name="receipt_date_label">Date</string>
+    <string name="receipt_cashier_label">Cashier</string>
+    <string name="receipt_items_count_label">Total Items</string>
+    <string name="receipt_payment_method_label">Payment Method</string>
+    <string name="receipt_amount_received_label">Amount Received</string>
+    <string name="receipt_change_due_label">Change Due</string>
+    <string name="receipt_thank_you">Thank you for dining with us!</string>
+    <string name="receipt_print_action">Print</string>
+    <string name="receipt_printing">Printing…</string>
+    <string name="receipt_share_action">Share</string>
 </resources>
 

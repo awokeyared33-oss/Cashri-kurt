@@ -1,10 +1,11 @@
 package com.example.domain.catalog
 
+import com.example.domain.finance.CurrencyConfig
 import java.text.NumberFormat
 import java.util.Locale
 
 /**
- * Integer minor-unit currency helper (1 ETB = 100 minor units).
+ * Integer minor-unit currency helper (defaults to ETB where 1 ETB = 100 minor units).
  * Financial values strictly avoid Float / Double arithmetic.
  */
 object MoneyFormatter {
@@ -14,6 +15,7 @@ object MoneyFormatter {
   fun formatMinorUnits(
     amountMinor: Long,
     locale: Locale = Locale.US,
+    currencyConfig: CurrencyConfig = CurrencyConfig.ETB,
   ): String {
     val safeNegative = amountMinor < 0L
     val absMinor = if (safeNegative) {
@@ -21,21 +23,90 @@ object MoneyFormatter {
     } else {
       amountMinor
     }
-    val major = absMinor / MINOR_UNITS_PER_MAJOR
-    val minor = absMinor % MINOR_UNITS_PER_MAJOR
+    val divisor = currencyConfig.minorUnitsPerMajor
+    val major = absMinor / divisor
+    val minor = absMinor % divisor
     val groupedMajor = NumberFormat.getIntegerInstance(locale).apply {
       isGroupingUsed = true
     }.format(major)
     val sign = if (safeNegative) "-" else ""
-    return if (minor == 0L) {
+    return if (currencyConfig.fractionDigits == 0 || minor == 0L) {
       "$sign$groupedMajor"
     } else {
-      val paddedMinor = minor.toString().padStart(2, '0')
+      val paddedMinor = minor.toString().padStart(currencyConfig.fractionDigits, '0')
       "$sign$groupedMajor.$paddedMinor"
     }
   }
 
-  fun majorToMinor(major: Long): Long = major * MINOR_UNITS_PER_MAJOR
+  fun majorToMinor(major: Long, currencyConfig: CurrencyConfig = CurrencyConfig.ETB): Long =
+    major * currencyConfig.minorUnitsPerMajor
+}
+
+/**
+ * Product variation / modifier option defined by an authoritative catalog source.
+ * Do not invent options for products whose Owner catalog contract omits modifiers.
+ */
+data class ProductModifierOption(
+  val id: String,
+  val name: String,
+  val priceDeltaMinor: Long = 0L,
+  val isAvailable: Boolean = true,
+)
+
+/**
+ * Product variation / modifier group (e.g., Size or Add-ons).
+ */
+data class ProductModifierGroup(
+  val id: String,
+  val name: String,
+  val isRequired: Boolean = false,
+  val allowMultiple: Boolean = false,
+  val options: List<ProductModifierOption> = emptyList(),
+)
+
+/**
+ * Captured selection of a supported product variation or modifier attached to a cart line.
+ */
+data class SelectedProductOption(
+  val groupId: String,
+  val groupName: String,
+  val optionId: String,
+  val optionName: String,
+  val priceDeltaMinor: Long = 0L,
+) {
+  companion object {
+    /**
+     * Produces a canonical, order-independent configuration key so identical modifier sets merge
+     * into the same cart line while differing configurations remain separate lines.
+     */
+    fun canonicalKey(options: List<SelectedProductOption>): String {
+      if (options.isEmpty()) return ""
+      return options
+        .sortedWith(compareBy({ it.groupId }, { it.optionId }))
+        .joinToString(separator = "|") { "${it.groupId}=${it.optionId}" }
+    }
+
+    fun summary(options: List<SelectedProductOption>): String {
+      if (options.isEmpty()) return ""
+      return options
+        .sortedWith(compareBy({ it.groupName }, { it.optionName }))
+        .joinToString(separator = " • ") { it.optionName }
+    }
+  }
+}
+
+/**
+ * Distinguishes unknown stock from tracked stock and out-of-stock states honestly.
+ */
+sealed class ProductStockState {
+  /** Authoritative stock tracking is disabled or stock quantity has not been provided. */
+  data object Unknown : ProductStockState()
+
+  /** Authoritative tracked stock is available with [quantity] units remaining. */
+  data class Available(val quantity: Int) : ProductStockState()
+
+  /** Authoritative tracked stock is exhausted (<= 0). */
+  data object OutOfStock : ProductStockState()
 }
 
 /**
@@ -50,7 +121,8 @@ data class CatalogCategory(
 )
 
 /**
- * Business-scoped product item displayed in the Sales grid and lightweight detail preview.
+ * Business-scoped product item displayed in the Sales grid and Product Details screen.
+ * [modifierGroups] defaults to empty because the current Owner catalog contract does not supply modifiers.
  */
 data class CatalogProduct(
   val id: String,
@@ -69,15 +141,31 @@ data class CatalogProduct(
   val isActive: Boolean = true,
   val trackStock: Boolean = false,
   val stockQuantity: Int? = null,
+  val isTaxable: Boolean = true,
+  val modifierGroups: List<ProductModifierGroup> = emptyList(),
 ) {
   val formattedPrice: String
     get() = MoneyFormatter.formatMinorUnits(unitPriceMinor)
 
+  val stockState: ProductStockState
+    get() = when {
+      !trackStock || stockQuantity == null -> ProductStockState.Unknown
+      stockQuantity <= 0 -> ProductStockState.OutOfStock
+      else -> ProductStockState.Available(stockQuantity)
+    }
+
   val isOutOfStock: Boolean
-    get() = trackStock && stockQuantity != null && stockQuantity <= 0
+    get() = stockState is ProductStockState.OutOfStock
 
   val canAddToCart: Boolean
-    get() = isActive && isAvailable && !isOutOfStock
+    get() = isActive && isAvailable && !isOutOfStock && unitPriceMinor >= 0L
+
+  val maxOrderableQuantity: Int?
+    get() = when (val state = stockState) {
+      is ProductStockState.Available -> state.quantity
+      ProductStockState.OutOfStock -> 0
+      ProductStockState.Unknown -> null
+    }
 }
 
 /**

@@ -48,6 +48,7 @@ fun KJProductPreviewDialog(
   product: CatalogProduct,
   onAddToCart: (CatalogProduct) -> Unit,
   onDismiss: () -> Unit,
+  onViewFullDetails: ((CatalogProduct) -> Unit)? = null,
 ) {
   Dialog(
     onDismissRequest = onDismiss,
@@ -164,6 +165,20 @@ fun KJProductPreviewDialog(
             },
             modifier = Modifier.testTag("product_preview_add_button"),
           )
+
+          if (onViewFullDetails != null) {
+            Spacer(modifier = Modifier.height(KJSpacing.Sm))
+            KJSecondaryButton(
+              text = stringResource(R.string.product_details_full_action),
+              onClick = {
+                onDismiss()
+                onViewFullDetails(product)
+              },
+              modifier = Modifier
+                .fillMaxWidth()
+                .testTag("product_preview_full_details_button"),
+            )
+          }
         }
       }
     }

@@ -24,13 +24,13 @@ import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.TrendingUp
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.FilterListOff
 import androidx.compose.material.icons.rounded.Inventory2
 import androidx.compose.material.icons.rounded.SearchOff
 import androidx.compose.material.icons.rounded.ShoppingBag
 import androidx.compose.material.icons.rounded.Storefront
-import androidx.compose.material.icons.rounded.TrendingUp
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -106,6 +106,7 @@ fun SalesScreen(
   onOpenSync: () -> Unit = {},
   onLoadDebugSamples: () -> Unit = {},
   onClearDebugSamples: () -> Unit = {},
+  onOpenProductDetails: ((CatalogProduct) -> Unit)? = null,
 ) {
   val context = LocalContext.current
   val snackbarHostState = remember { SnackbarHostState() }
@@ -142,6 +143,7 @@ fun SalesScreen(
       product = preview,
       onAddToCart = onAddToCart,
       onDismiss = onDismissProductPreview,
+      onViewFullDetails = onOpenProductDetails,
     )
   }
 
@@ -301,7 +303,7 @@ fun SalesScreen(
             icon = Icons.Rounded.ShoppingBag,
             trailingContent = {
               Icon(
-                imageVector = Icons.Rounded.TrendingUp,
+                imageVector = Icons.AutoMirrored.Rounded.TrendingUp,
                 contentDescription = null,
                 tint = KJColors.LightBlue,
                 modifier = Modifier.size(22.dp),

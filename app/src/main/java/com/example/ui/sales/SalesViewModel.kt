@@ -10,11 +10,13 @@ import com.example.data.local.OwnerCatalogGateway
 import com.example.data.local.SalesSummaryRepository
 import com.example.domain.auth.CashierSession
 import com.example.domain.cart.CartAddResult
+import com.example.domain.cart.CartMutationResult
 import com.example.domain.cart.CartRepository
 import com.example.domain.catalog.CatalogCategory
 import com.example.domain.catalog.CatalogProduct
 import com.example.domain.catalog.CatalogSyncStatus
 import com.example.domain.catalog.SalesSummarySnapshot
+import com.example.domain.catalog.SelectedProductOption
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -114,6 +116,9 @@ class SalesViewModel(
   val feedbackEvents: SharedFlow<SalesFeedbackEvent> = _feedbackEvents.asSharedFlow()
 
   init {
+    viewModelScope.launch {
+      cartRepository.bindBusiness(activeBusinessId)
+    }
     observeCartBadge()
     observeDailySummary()
     observeCatalogStreams()
@@ -273,6 +278,36 @@ class SalesViewModel(
         )
         CartAddResult.BusinessMismatch -> _feedbackEvents.emit(
           SalesFeedbackEvent.BusinessMismatch,
+        )
+      }
+    }
+  }
+
+  fun onAddConfiguredToCart(
+    product: CatalogProduct,
+    quantity: Int,
+    selectedOptions: List<SelectedProductOption>,
+  ) {
+    viewModelScope.launch {
+      when (
+        val result = cartRepository.addConfiguredProduct(
+          product = product,
+          activeBusinessId = activeBusinessId,
+          quantity = quantity,
+          selectedOptions = selectedOptions,
+        )
+      ) {
+        is CartMutationResult.Success -> _feedbackEvents.emit(
+          SalesFeedbackEvent.ProductAdded(product.name, result.newQuantity),
+        )
+        is CartMutationResult.Unavailable -> _feedbackEvents.emit(
+          SalesFeedbackEvent.ProductUnavailable(result.productName),
+        )
+        CartMutationResult.BusinessMismatch -> _feedbackEvents.emit(
+          SalesFeedbackEvent.BusinessMismatch,
+        )
+        else -> _feedbackEvents.emit(
+          SalesFeedbackEvent.ProductUnavailable(product.name),
         )
       }
     }
