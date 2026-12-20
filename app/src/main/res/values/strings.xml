@@ -273,5 +273,170 @@
     <string name="receipt_print_action">Print</string>
     <string name="receipt_printing">Printing…</string>
     <string name="receipt_share_action">Share</string>
+
+    <!-- Batch 6 Transaction History & Details -->
+    <string name="history_title">Sales History</string>
+    <string name="history_subtitle_local">Local offline records</string>
+    <string name="history_search_hint">Search ref, receipt, or cashier…</string>
+    <string name="history_summary_title">Finalized Sales</string>
+    <string name="history_summary_count_zero">0 finalized transactions</string>
+    <string name="history_summary_count_one">1 finalized transaction</string>
+    <string name="history_summary_count_many">%1$d finalized transactions</string>
+    <string name="history_summary_cash_label">Cash: %1$s %2$s</string>
+    <string name="history_summary_pending_label">%1$d pending sync</string>
+    <string name="history_summary_synced_label">%1$d synced</string>
+    <string name="history_debug_banner">Debug preview mode • Showing isolated preview sales only</string>
+
+    <string name="history_empty_title">No Sales Recorded Yet</string>
+    <string name="history_empty_message">Completed local sales will appear here automatically. Draft carts and failed attempts are excluded.</string>
+    <string name="history_empty_filtered_title">No Matching Transactions</string>
+    <string name="history_empty_filtered_search_message">No transactions matched \"%1$s\" in %2$s.</string>
+    <string name="history_empty_filtered_message">No finalized transactions found for %1$s.</string>
+    <string name="history_clear_filters">Clear Filters</string>
+    <string name="history_error_title">Unable to Load History</string>
+    <string name="history_error_message">Could not read finalized transactions from the local database right now.</string>
+    <string name="history_load_more">Load More Transactions</string>
+    <string name="history_item_count_one">1 item</string>
+    <string name="history_item_count_many">%1$d items</string>
+    <string name="history_payment_unknown">Unknown method</string>
+
+    <string name="history_status_completed_local">Completed locally</string>
+    <string name="history_status_pending_sync">Pending sync</string>
+    <string name="history_status_synced">Synced</string>
+    <string name="history_status_sync_rejected">Sync rejected</string>
+    <string name="history_status_sync_failed">Sync failed</string>
+    <string name="history_status_debug_preview">Debug preview</string>
+
+    <string name="history_filter_title">Filter Transactions</string>
+    <string name="history_filter_date_label">Date Range</string>
+    <string name="history_filter_payment_label">Payment Method</string>
+    <string name="history_filter_unavailable_label">Unavailable methods</string>
+    <string name="history_filter_done">Done</string>
+    <string name="history_custom_date_title">Custom Date Range</string>
+    <string name="history_custom_date_start">Start Date</string>
+    <string name="history_custom_date_end">End Date</string>
+    <string name="history_custom_date_pick">Select date</string>
+    <string name="history_custom_date_apply">Apply Range</string>
+    <string name="history_custom_date_inclusive_note">End date is inclusive through 23:59:59 local time.</string>
+
+    <string name="tx_detail_title">Transaction Details</string>
+    <string name="tx_detail_error_title">Transaction Unavailable</string>
+    <string name="tx_detail_local_status_label">Local Status</string>
+    <string name="tx_detail_local_finalized">Finalized locally</string>
+    <string name="tx_detail_sync_status_label">Owner Sync Status</string>
+    <string name="tx_detail_sync_pending_note">Saved offline in the local outbox. Waiting for authenticated Owner synchronization.</string>
+    <string name="tx_detail_sync_debug_note">Debug preview sale: isolated locally and blocked from Owner synchronization.</string>
+    <string name="tx_detail_sync_rejected_note">This sale was marked rejected by the Owner system.</string>
+    <string name="tx_detail_sync_accepted_note">Confirmed as synced with the Owner system.</string>
+    <string name="tx_detail_outbox_attempts">Outbox attempts: %1$d</string>
+    <string name="tx_detail_items_title">Purchased Items</string>
+    <string name="tx_detail_item_discount">Discount: -%1$s %2$s</string>
+    <string name="tx_detail_item_tax">Tax: %1$s %2$s</string>
+    <string name="tx_detail_item_taxable">Taxable</string>
+    <string name="tx_detail_item_nontaxable">Non-taxable</string>
+    <string name="tx_detail_financial_title">Financial Summary</string>
+    <string name="tx_detail_tax_not_configured">Not captured</string>
+    <string name="tx_detail_payment_title">Payment Record</string>
+    <string name="tx_detail_payment_ref_label">Payment Ref</string>
+    <string name="tx_detail_immutable_note">Finalized transaction snapshots are read-only and cannot be edited or deleted.</string>
+    <string name="tx_detail_view_receipt">View Receipt</string>
+    <string name="tx_detail_open_cd">Open transaction %1$s</string>
+
+    <!-- Batch 7 Owner Pairing & Offline Synchronization -->
+    <string name="sync_subtitle">Owner Connection &amp; Queue</string>
+    <string name="sync_conn_not_connected">Not Connected</string>
+    <string name="sync_conn_pairing">Pairing…</string>
+    <string name="sync_conn_connected">Connected</string>
+    <string name="sync_conn_auth_expired">Auth Expired</string>
+    <string name="sync_conn_unavailable">Unavailable</string>
+    <string name="sync_conn_rejected">Pairing Rejected</string>
+    <string name="sync_conn_verification_failed">Verification Failed</string>
+
+    <string name="sync_business_verification_label">Business Verification</string>
+    <string name="sync_ver_unverified">Unverified</string>
+    <string name="sync_ver_verified">Verified</string>
+    <string name="sync_ver_failed">Verification Failed</string>
+
+    <string name="sync_auth_status_label">Authentication</string>
+    <string name="sync_auth_unconfigured">Contract Pending</string>
+    <string name="sync_auth_debug_blocked">Debug Preview (Blocked)</string>
+    <string name="sync_auth_signed_out">Not Signed In</string>
+    <string name="sync_auth_authenticated">Authenticated</string>
+    <string name="sync_auth_expired">Expired</string>
+
+    <string name="sync_last_success_label">Last Successful Sync</string>
+    <string name="sync_never_synced">Never synced</string>
+    <string name="sync_paired_business_label">Paired Business</string>
+    <string name="sync_contract_unavailable_note">Owner pairing and sync contracts are not configured yet. Offline sales continue normally and remain saved locally.</string>
+
+    <string name="sync_queue_summary_title">Sales Outbox</string>
+    <string name="sync_queue_summary_subtitle">Local finalized sales awaiting or confirmed by Owner</string>
+    <string name="sync_count_pending">Pending</string>
+    <string name="sync_count_synced">Synced</string>
+    <string name="sync_count_failed">Failed</string>
+    <string name="sync_count_debug_blocked">Debug preview sales (blocked from sync)</string>
+
+    <string name="sync_catalog_title">Product Catalog Sync</string>
+    <string name="sync_catalog_last_updated">Updated: %1$s</string>
+    <string name="sync_catalog_never_updated">Not synced from Owner yet</string>
+    <string name="sync_catalog_unavailable">Contract Pending</string>
+    <string name="sync_catalog_not_synced">Pending</string>
+    <string name="sync_catalog_syncing">Syncing</string>
+    <string name="sync_catalog_synced">Up to Date</string>
+    <string name="sync_catalog_failed">Failed</string>
+    <string name="sync_catalog_debug">Local Only</string>
+
+    <string name="sync_action_connect">Connect to Owner</string>
+    <string name="sync_action_reconnect">Reconnect Owner</string>
+    <string name="sync_action_sync_now">Sync Now</string>
+    <string name="sync_action_retry_failed">Retry Failed</string>
+    <string name="sync_action_unpair">Disconnect Owner</string>
+    <string name="sync_offline_reassurance">All completed sales are stored safely on this device. Synchronization never deletes or modifies finalized sale snapshots.</string>
+
+    <string name="sync_pairing_dialog_title">Connect to Owner</string>
+    <string name="sync_pairing_contract_missing">Owner pairing cannot be completed yet because the genuine Owner integration contract has not been provided.</string>
+    <string name="sync_pairing_missing_items">Required before live pairing: approved QR/code format, authentication &amp; token protocol, business verification payload, and sync API endpoints.</string>
+    <string name="sync_pairing_dialog_prompt">Enter the approved Owner pairing payload to verify your business identity.</string>
+    <string name="sync_pairing_code_label">Pairing Payload</string>
+    <string name="sync_pairing_submit">Verify &amp; Connect</string>
+    <string name="sync_pairing_understood">Understood</string>
+
+    <string name="sync_unpair_dialog_title">Disconnect Owner?</string>
+    <string name="sync_unpair_dialog_message">Your stored Owner pairing and connection token will be wiped from this device. Saved offline sales and history will remain safe.</string>
+    <string name="sync_unpair_confirm">Disconnect</string>
+
+    <!-- Batch 8 Staff Identity, Access Control & Shift Operations -->
+    <string name="profile_screen_title">Profile &amp; Shift</string>
+    <string name="profile_business_label">Business</string>
+    <string name="profile_business_unassigned">Unassigned (Local Only)</string>
+    <string name="profile_connection_label">Owner Connection</string>
+
+    <string name="shift_card_title">Cashier Shift</string>
+    <string name="shift_none_active">No active shift</string>
+    <string name="shift_badge_open">Open</string>
+    <string name="shift_badge_closed">Closed</string>
+    <string name="shift_status_active_short">Active</string>
+    <string name="shift_started_label">Started</string>
+    <string name="shift_metric_sales">Cash Sales</string>
+    <string name="shift_metric_txns">Sales</string>
+    <string name="shift_action_start">Start Shift</string>
+    <string name="shift_action_end">End Shift</string>
+    <string name="shift_end_dialog_title">End Current Shift?</string>
+    <string name="shift_end_dialog_message">Shift %1$s will be closed with its current timestamp. Saved sales remain read-only and unmodified.</string>
+    <string name="shift_policy_note">Opening cash floats, expected drawer balances, and reconciliation rules require Owner financial policy.</string>
+    <string name="shift_history_title">Recent Shifts</string>
+    <string name="shift_history_metrics">%1$d sale(s) • %2$s %3$s cash • %4$d pending • %5$d synced</string>
+
+    <string name="profile_permissions_title">Protected Operations</string>
+    <string name="profile_permissions_subtitle">%1$d operations restricted (fail-closed)</string>
+    <string name="profile_permissions_view">View</string>
+    <string name="profile_permissions_dialog_title">Privileged Operations</string>
+    <string name="profile_permissions_dialog_intro">All privileged operations stay disabled until genuine Owner authorization rules are supplied. Failed or missing checks always deny access.</string>
+
+    <string name="profile_switch_cashier_action">Switch Cashier</string>
+    <string name="profile_switch_dialog_title">Switch Cashier?</string>
+    <string name="profile_switch_dialog_message">Your active session will be cleared immediately so the next cashier can sign in safely.</string>
+    <string name="profile_switch_dialog_message_open_shift">Your open shift will remain saved safely in the database. Your active session will be cleared immediately so the next cashier can sign in.</string>
+    <string name="profile_switch_confirm">Switch Cashier</string>
 </resources>
 

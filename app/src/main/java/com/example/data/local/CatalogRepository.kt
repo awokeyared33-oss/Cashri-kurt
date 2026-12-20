@@ -118,16 +118,26 @@ class RoomSalesSummaryRepository(
   private val dao: CatalogDao,
   private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
   private val clockMs: () -> Long = { System.currentTimeMillis() },
+  private val saleDao: SaleDao? = null,
 ) : SalesSummaryRepository {
 
   override fun observeTodaySummary(businessId: String): Flow<SalesSummarySnapshot> {
     if (businessId.isBlank()) return flowOf(SalesSummarySnapshot())
     val (startOfDay, endOfDay) = todayBoundsEpochMs(clockMs())
-    return dao.observeDailySalesSummary(
-      businessId = businessId,
-      startOfDayEpochMs = startOfDay,
-      endOfDayEpochMs = endOfDay,
-    )
+    val sourceFlow = if (saleDao != null) {
+      saleDao.observeAuthoritativeDailySalesSummary(
+        businessId = businessId,
+        startOfDayEpochMs = startOfDay,
+        endOfDayEpochMs = endOfDay,
+      )
+    } else {
+      dao.observeDailySalesSummary(
+        businessId = businessId,
+        startOfDayEpochMs = startOfDay,
+        endOfDayEpochMs = endOfDay,
+      )
+    }
+    return sourceFlow
       .map { aggregate ->
         SalesSummarySnapshot(
           totalAmountMinor = aggregate.totalAmountMinor,

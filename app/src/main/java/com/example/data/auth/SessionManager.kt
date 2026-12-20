@@ -121,6 +121,63 @@ class SessionManager(
     return true
   }
 
+  /**
+   * Clears the active cashier session immediately so the next cashier must authenticate fresh.
+   * Never leaves a previous cashier's session active during or after a failed switch.
+   */
+  fun prepareCashierSwitch() {
+    logout()
+  }
+
+  /**
+   * Safely switches cashier identity:
+   * 1. Clears the previous cashier's active session immediately.
+   * 2. Authenticates the next cashier through the configured [CashierAuthRepository].
+   * 3. Validates session expiry, build mode, and business identity before persisting.
+   * 4. Wipes the PIN buffer unconditionally in `finally`.
+   *
+   * On any failure, leaves the app in [SessionState.Unauthenticated] (fail-closed) so
+   * the next cashier can never inherit the previous cashier's session.
+   */
+  suspend fun switchCashier(
+    cashierId: String,
+    pin: CharArray,
+    expectedBusinessId: String? = null,
+  ): AuthResult {
+    return try {
+      logout()
+      val result = authRepository.authenticate(cashierId.trim(), pin)
+      if (result is AuthResult.Success) {
+        val next = result.session
+        val cleanExpectedBiz = expectedBusinessId?.trim().orEmpty()
+        if (cleanExpectedBiz.isNotBlank() && next.businessId?.trim() != cleanExpectedBiz) {
+          sessionStorage.clear()
+          _sessionState.value = SessionState.Invalid(SessionMessage.SESSION_INVALID)
+          return AuthResult.AccountUnavailable
+        }
+        val now = clockMs()
+        val policyExpiry = sessionPolicy.maxSessionDurationMs?.let { now + it }
+        val effectiveExpiry = next.expiresAtEpochMs ?: policyExpiry
+        val finalized = next.copy(
+          authenticatedAtEpochMs = now,
+          expiresAtEpochMs = effectiveExpiry,
+        )
+        if (!isSessionValid(finalized)) {
+          sessionStorage.clear()
+          _sessionState.value = SessionState.Invalid(SessionMessage.SESSION_INVALID)
+          return AuthResult.AccountUnavailable
+        }
+        sessionStorage.save(finalized)
+        _sessionState.value = SessionState.Authenticated(finalized)
+        AuthResult.Success(finalized)
+      } else {
+        result
+      }
+    } finally {
+      pin.fill('\u0000')
+    }
+  }
+
   fun logout() {
     sessionStorage.clear()
     _sessionState.value = SessionState.Unauthenticated

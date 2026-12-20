@@ -5,10 +5,57 @@ import androidx.room.Insert
 import androidx.room.OnConflictStrategy
 import androidx.room.Query
 import androidx.room.Transaction
+import kotlinx.coroutines.flow.Flow
 
 /**
- * Atomic, business-isolated Room DAO for Batch 5 sale finalization, payments, receipts, and sync outbox.
- * All queries are parameterized and scoped by `businessId`.
+ * Lightweight SQLite projection for Transaction History rows.
+ * Uses grouped subqueries so a sale can never be duplicated even if child rows multiply.
+ */
+data class TransactionHistoryRow(
+  val saleId: String,
+  val localReference: String,
+  val paymentReference: String?,
+  val businessId: String,
+  val cashierId: String,
+  val cashierDisplayName: String,
+  val createdAtEpochMs: Long,
+  val currencyCode: String,
+  val currencyFractionDigits: Int,
+  val grandTotalMinor: Long,
+  val paymentMethod: String?,
+  val itemCount: Int,
+  val saleStatus: String,
+  val syncStatus: String,
+  val isProvisionalReference: Boolean,
+)
+
+/**
+ * Aggregate projection over distinct finalized sales only (zero double-counting).
+ */
+data class TransactionSummaryRow(
+  val transactionCount: Int,
+  val totalSalesMinor: Long,
+  val cashSalesMinor: Long,
+  val pendingSyncCount: Int,
+  val syncedCount: Int,
+  val debugPreviewCount: Int,
+)
+
+/**
+ * Lightweight SQLite aggregate over `sync_outbox` for the Sync tab (strictly business-scoped).
+ */
+data class OutboxCountsRow(
+  val pendingCount: Int,
+  val inProgressCount: Int,
+  val syncedCount: Int,
+  val failedCount: Int,
+  val blockedDebugCount: Int,
+)
+
+/**
+ * Atomic, business-isolated Room DAO for Batch 5 sale finalization, payments, receipts,
+ * sync outbox, and Batch 6 transaction history / reporting queries.
+ * All queries are parameterized and strictly scoped by `businessId`.
  */
 @Dao
 interface SaleDao {
@@ -30,6 +77,15 @@ interface SaleDao {
     """,
   )
   suspend fun getSaleById(businessId: String, saleId: String): LocalSaleEntity?
+
+  @Query(
+    """
+    SELECT * FROM sales
+    WHERE businessId = :businessId AND localReference = :localReference
+    LIMIT 1
+    """,
+  )
+  suspend fun getSaleByReference(businessId: String, localReference: String): LocalSaleEntity?
 
   @Query(
     """
@@ -76,6 +132,216 @@ interface SaleDao {
     """,
   )
   suspend fun countPendingOutbox(businessId: String): Int
+
+  /**
+   * Bounded reactive query for Transaction History rows.
+   * - Enforces strict business isolation (`businessId = :businessId`).
+   * - Excludes draft, awaiting-tender, finalizing, and failed-local-persistence records.
+   * - Isolates debug preview sales (`BLOCKED_DEBUG_PREVIEW`) unless explicitly requested.
+   * - Groups payments and sale_items per saleId to mathematically prevent duplicate rows.
+   * - Escapes SQLite LIKE wildcards using `\`.
+   */
+  @Query(
+    """
+    SELECT
+      s.saleId AS saleId,
+      s.localReference AS localReference,
+      p.localPaymentReference AS paymentReference,
+      s.businessId AS businessId,
+      s.cashierId AS cashierId,
+      s.cashierDisplayName AS cashierDisplayName,
+      s.createdAtEpochMs AS createdAtEpochMs,
+      s.currencyCode AS currencyCode,
+      s.currencyFractionDigits AS currencyFractionDigits,
+      s.grandTotalMinor AS grandTotalMinor,
+      p.method AS paymentMethod,
+      COALESCE(si.itemCount, 0) AS itemCount,
+      s.saleStatus AS saleStatus,
+      s.syncStatus AS syncStatus,
+      s.isProvisionalReference AS isProvisionalReference
+    FROM sales s
+    LEFT JOIN (
+      SELECT
+        saleId,
+        MIN(method) AS method,
+        MIN(localPaymentReference) AS localPaymentReference
+      FROM payments
+      WHERE businessId = :businessId
+      GROUP BY saleId
+    ) p ON p.saleId = s.saleId
+    LEFT JOIN (
+      SELECT
+        saleId,
+        COALESCE(SUM(quantity), 0) AS itemCount
+      FROM sale_items
+      WHERE businessId = :businessId
+      GROUP BY saleId
+    ) si ON si.saleId = s.saleId
+    WHERE s.businessId = :businessId
+      AND s.saleStatus IN ('COMPLETED_LOCAL', 'PENDING_OWNER_SYNC', 'ACCEPTED_BY_OWNER', 'REJECTED_BY_OWNER')
+      AND (:includeDebugPreview = 1 OR s.syncStatus != 'BLOCKED_DEBUG_PREVIEW')
+      AND (:startEpochMs IS NULL OR s.createdAtEpochMs >= :startEpochMs)
+      AND (:endEpochMsExclusive IS NULL OR s.createdAtEpochMs < :endEpochMsExclusive)
+      AND (:paymentMethod IS NULL OR p.method = :paymentMethod)
+      AND (
+        :escapedQuery = ''
+        OR LOWER(s.localReference) LIKE '%' || LOWER(:escapedQuery) || '%' ESCAPE '\'
+        OR LOWER(COALESCE(p.localPaymentReference, '')) LIKE '%' || LOWER(:escapedQuery) || '%' ESCAPE '\'
+        OR LOWER(s.cashierDisplayName) LIKE '%' || LOWER(:escapedQuery) || '%' ESCAPE '\'
+        OR LOWER(s.cashierId) LIKE '%' || LOWER(:escapedQuery) || '%' ESCAPE '\'
+      )
+    ORDER BY s.createdAtEpochMs DESC, s.saleId DESC
+    LIMIT :limit OFFSET :offset
+    """,
+  )
+  fun observeTransactionHistory(
+    businessId: String,
+    escapedQuery: String,
+    startEpochMs: Long?,
+    endEpochMsExclusive: Long?,
+    paymentMethod: String?,
+    includeDebugPreview: Boolean,
+    limit: Int,
+    offset: Int = 0,
+  ): Flow<List<TransactionHistoryRow>>
+
+  /**
+   * Direct suspend page query used for deterministic pagination tests and incremental loading.
+   */
+  @Query(
+    """
+    SELECT
+      s.saleId AS saleId,
+      s.localReference AS localReference,
+      p.localPaymentReference AS paymentReference,
+      s.businessId AS businessId,
+      s.cashierId AS cashierId,
+      s.cashierDisplayName AS cashierDisplayName,
+      s.createdAtEpochMs AS createdAtEpochMs,
+      s.currencyCode AS currencyCode,
+      s.currencyFractionDigits AS currencyFractionDigits,
+      s.grandTotalMinor AS grandTotalMinor,
+      p.method AS paymentMethod,
+      COALESCE(si.itemCount, 0) AS itemCount,
+      s.saleStatus AS saleStatus,
+      s.syncStatus AS syncStatus,
+      s.isProvisionalReference AS isProvisionalReference
+    FROM sales s
+    LEFT JOIN (
+      SELECT
+        saleId,
+        MIN(method) AS method,
+        MIN(localPaymentReference) AS localPaymentReference
+      FROM payments
+      WHERE businessId = :businessId
+      GROUP BY saleId
+    ) p ON p.saleId = s.saleId
+    LEFT JOIN (
+      SELECT
+        saleId,
+        COALESCE(SUM(quantity), 0) AS itemCount
+      FROM sale_items
+      WHERE businessId = :businessId
+      GROUP BY saleId
+    ) si ON si.saleId = s.saleId
+    WHERE s.businessId = :businessId
+      AND s.saleStatus IN ('COMPLETED_LOCAL', 'PENDING_OWNER_SYNC', 'ACCEPTED_BY_OWNER', 'REJECTED_BY_OWNER')
+      AND (:includeDebugPreview = 1 OR s.syncStatus != 'BLOCKED_DEBUG_PREVIEW')
+      AND (:startEpochMs IS NULL OR s.createdAtEpochMs >= :startEpochMs)
+      AND (:endEpochMsExclusive IS NULL OR s.createdAtEpochMs < :endEpochMsExclusive)
+      AND (:paymentMethod IS NULL OR p.method = :paymentMethod)
+      AND (
+        :escapedQuery = ''
+        OR LOWER(s.localReference) LIKE '%' || LOWER(:escapedQuery) || '%' ESCAPE '\'
+        OR LOWER(COALESCE(p.localPaymentReference, '')) LIKE '%' || LOWER(:escapedQuery) || '%' ESCAPE '\'
+        OR LOWER(s.cashierDisplayName) LIKE '%' || LOWER(:escapedQuery) || '%' ESCAPE '\'
+        OR LOWER(s.cashierId) LIKE '%' || LOWER(:escapedQuery) || '%' ESCAPE '\'
+      )
+    ORDER BY s.createdAtEpochMs DESC, s.saleId DESC
+    LIMIT :limit OFFSET :offset
+    """,
+  )
+  suspend fun getTransactionHistoryPage(
+    businessId: String,
+    escapedQuery: String,
+    startEpochMs: Long?,
+    endEpochMsExclusive: Long?,
+    paymentMethod: String?,
+    includeDebugPreview: Boolean,
+    limit: Int,
+    offset: Int = 0,
+  ): List<TransactionHistoryRow>
+
+  /**
+   * Authoritative SQLite aggregate summary computed over distinct finalized sales.
+   * Excludes drafts, unfinalized checkouts, failed persistence attempts, and (when requested)
+   * debug preview records. Never loads all sales into memory.
+   */
+  @Query(
+    """
+    SELECT
+      COUNT(*) AS transactionCount,
+      COALESCE(SUM(s.grandTotalMinor), 0) AS totalSalesMinor,
+      COALESCE(SUM(CASE WHEN p.method = 'CASH' THEN s.grandTotalMinor ELSE 0 END), 0) AS cashSalesMinor,
+      COALESCE(SUM(CASE WHEN s.syncStatus IN ('PENDING', 'IN_PROGRESS', 'FAILED') THEN 1 ELSE 0 END), 0) AS pendingSyncCount,
+      COALESCE(SUM(CASE WHEN s.saleStatus = 'ACCEPTED_BY_OWNER' AND s.syncStatus = 'SYNCED' THEN 1 ELSE 0 END), 0) AS syncedCount,
+      COALESCE(SUM(CASE WHEN s.syncStatus = 'BLOCKED_DEBUG_PREVIEW' THEN 1 ELSE 0 END), 0) AS debugPreviewCount
+    FROM sales s
+    LEFT JOIN (
+      SELECT
+        saleId,
+        MIN(method) AS method,
+        MIN(localPaymentReference) AS localPaymentReference
+      FROM payments
+      WHERE businessId = :businessId
+      GROUP BY saleId
+    ) p ON p.saleId = s.saleId
+    WHERE s.businessId = :businessId
+      AND s.saleStatus IN ('COMPLETED_LOCAL', 'PENDING_OWNER_SYNC', 'ACCEPTED_BY_OWNER', 'REJECTED_BY_OWNER')
+      AND (:includeDebugPreview = 1 OR s.syncStatus != 'BLOCKED_DEBUG_PREVIEW')
+      AND (:startEpochMs IS NULL OR s.createdAtEpochMs >= :startEpochMs)
+      AND (:endEpochMsExclusive IS NULL OR s.createdAtEpochMs < :endEpochMsExclusive)
+      AND (:paymentMethod IS NULL OR p.method = :paymentMethod)
+      AND (
+        :escapedQuery = ''
+        OR LOWER(s.localReference) LIKE '%' || LOWER(:escapedQuery) || '%' ESCAPE '\'
+        OR LOWER(COALESCE(p.localPaymentReference, '')) LIKE '%' || LOWER(:escapedQuery) || '%' ESCAPE '\'
+        OR LOWER(s.cashierDisplayName) LIKE '%' || LOWER(:escapedQuery) || '%' ESCAPE '\'
+        OR LOWER(s.cashierId) LIKE '%' || LOWER(:escapedQuery) || '%' ESCAPE '\'
+      )
+    """,
+  )
+  fun observeTransactionSummary(
+    businessId: String,
+    escapedQuery: String,
+    startEpochMs: Long?,
+    endEpochMsExclusive: Long?,
+    paymentMethod: String?,
+    includeDebugPreview: Boolean,
+  ): Flow<TransactionSummaryRow>
+
+  /**
+   * Authoritative daily summary for the Sales screen "Today's Sales" header card.
+   * Strictly excludes drafts, failed local persistence, and debug preview sales.
+   */
+  @Query(
+    """
+    SELECT
+      COALESCE(SUM(grandTotalMinor), 0) AS totalAmountMinor,
+      COUNT(*) AS transactionCount
+    FROM sales
+    WHERE businessId = :businessId
+      AND saleStatus IN ('COMPLETED_LOCAL', 'PENDING_OWNER_SYNC', 'ACCEPTED_BY_OWNER', 'REJECTED_BY_OWNER')
+      AND syncStatus != 'BLOCKED_DEBUG_PREVIEW'
+      AND createdAtEpochMs >= :startOfDayEpochMs
+      AND createdAtEpochMs < :endOfDayEpochMs
+    """,
+  )
+  fun observeAuthoritativeDailySalesSummary(
+    businessId: String,
+    startOfDayEpochMs: Long,
+    endOfDayEpochMs: Long,
+  ): Flow<LocalDailySalesAggregate>
 
   @Insert(onConflict = OnConflictStrategy.ABORT)
   suspend fun insertSale(sale: LocalSaleEntity)
@@ -129,5 +395,264 @@ interface SaleDao {
       clearCartHeaderForBusiness(sale.businessId)
     }
     return true
+  }
+
+  // ---- Batch 7 Offline Synchronization Outbox Operations (Room v3 — zero schema changes) ----
+
+  @Query(
+    """
+    SELECT
+      COALESCE(SUM(CASE WHEN status = 'PENDING' THEN 1 ELSE 0 END), 0) AS pendingCount,
+      COALESCE(SUM(CASE WHEN status = 'IN_PROGRESS' THEN 1 ELSE 0 END), 0) AS inProgressCount,
+      COALESCE(SUM(CASE WHEN status = 'SYNCED' THEN 1 ELSE 0 END), 0) AS syncedCount,
+      COALESCE(SUM(CASE WHEN status = 'FAILED' THEN 1 ELSE 0 END), 0) AS failedCount,
+      COALESCE(SUM(CASE WHEN status = 'BLOCKED_DEBUG_PREVIEW' THEN 1 ELSE 0 END), 0) AS blockedDebugCount
+    FROM sync_outbox
+    WHERE businessId = :businessId AND entityType = 'SALE'
+    """,
+  )
+  fun observeOutboxCounts(businessId: String): Flow<OutboxCountsRow>
+
+  @Query(
+    """
+    SELECT * FROM sync_outbox
+    WHERE businessId = :businessId AND outboxId = :outboxId
+    LIMIT 1
+    """,
+  )
+  suspend fun getOutboxEntryById(businessId: String, outboxId: String): LocalSyncOutboxEntity?
+
+  @Query(
+    """
+    SELECT o.* FROM sync_outbox o
+    INNER JOIN sales s ON s.saleId = o.entityId AND s.businessId = o.businessId
+    WHERE o.businessId = :businessId
+      AND o.entityType = 'SALE'
+      AND o.status = 'PENDING'
+      AND s.saleStatus = 'PENDING_OWNER_SYNC'
+      AND s.syncStatus != 'BLOCKED_DEBUG_PREVIEW'
+    ORDER BY o.createdAtEpochMs ASC, o.outboxId ASC
+    LIMIT :limit
+    """,
+  )
+  suspend fun getClaimableOutboxEntries(
+    businessId: String,
+    limit: Int,
+  ): List<LocalSyncOutboxEntity>
+
+  @Query(
+    """
+    SELECT o.* FROM sync_outbox o
+    INNER JOIN sales s ON s.saleId = o.entityId AND s.businessId = o.businessId
+    WHERE o.businessId = :businessId
+      AND o.entityType = 'SALE'
+      AND o.status = 'FAILED'
+      AND o.attemptCount < :maxAttempts
+      AND s.saleStatus = 'PENDING_OWNER_SYNC'
+      AND s.syncStatus != 'BLOCKED_DEBUG_PREVIEW'
+    ORDER BY o.createdAtEpochMs ASC, o.outboxId ASC
+    LIMIT :limit
+    """,
+  )
+  suspend fun getRetryableFailedOutboxEntries(
+    businessId: String,
+    maxAttempts: Int,
+    limit: Int,
+  ): List<LocalSyncOutboxEntity>
+
+  @Query(
+    """
+    SELECT * FROM sync_outbox
+    WHERE businessId = :businessId
+      AND entityType = 'SALE'
+      AND status = 'IN_PROGRESS'
+      AND updatedAtEpochMs <= :staleBeforeEpochMs
+    LIMIT :limit
+    """,
+  )
+  suspend fun getStaleInProgressOutboxEntries(
+    businessId: String,
+    staleBeforeEpochMs: Long,
+    limit: Int = 50,
+  ): List<LocalSyncOutboxEntity>
+
+  @Query(
+    """
+    UPDATE sync_outbox
+    SET status = :newStatus,
+        attemptCount = :attemptCount,
+        updatedAtEpochMs = :updatedAtEpochMs
+    WHERE businessId = :businessId AND outboxId = :outboxId
+    """,
+  )
+  suspend fun updateOutboxState(
+    businessId: String,
+    outboxId: String,
+    newStatus: String,
+    attemptCount: Int,
+    updatedAtEpochMs: Long,
+  ): Int
+
+  @Query(
+    """
+    UPDATE sales
+    SET saleStatus = :newSaleStatus,
+        syncStatus = :newSyncStatus
+    WHERE businessId = :businessId AND saleId = :saleId
+    """,
+  )
+  suspend fun updateSaleSyncState(
+    businessId: String,
+    saleId: String,
+    newSaleStatus: String,
+    newSyncStatus: String,
+  ): Int
+
+  /**
+   * Process-death recovery: resets outbox & sale rows stranded in `IN_PROGRESS` back to `PENDING`
+   * without touching finalized totals, items, payments, or `saleStatus`.
+   */
+  @Transaction
+  suspend fun recoverStaleInProgressEntries(
+    businessId: String,
+    staleBeforeEpochMs: Long,
+    updatedAtEpochMs: Long,
+    limit: Int = 50,
+  ): Int {
+    val stale = getStaleInProgressOutboxEntries(businessId, staleBeforeEpochMs, limit)
+    var recovered = 0
+    for (entry in stale) {
+      val sale = getSaleById(businessId, entry.entityId) ?: continue
+      if (sale.syncStatus == "BLOCKED_DEBUG_PREVIEW" || sale.syncStatus == "SYNCED") continue
+      updateOutboxState(
+        businessId = businessId,
+        outboxId = entry.outboxId,
+        newStatus = "PENDING",
+        attemptCount = entry.attemptCount,
+        updatedAtEpochMs = updatedAtEpochMs,
+      )
+      updateSaleSyncState(
+        businessId = businessId,
+        saleId = sale.saleId,
+        newSaleStatus = sale.saleStatus,
+        newSyncStatus = "PENDING",
+      )
+      recovered++
+    }
+    return recovered
+  }
+
+  /**
+   * Atomically claims an eligible non-debug sale outbox item for upload and increments `attemptCount`.
+   * Returns `false` if already claimed, synced, rejected, blocked, or belonging to another business.
+   */
+  @Transaction
+  suspend fun claimOutboxEntryForUpload(
+    businessId: String,
+    outboxId: String,
+    updatedAtEpochMs: Long,
+  ): LocalSyncOutboxEntity? {
+    val entry = getOutboxEntryById(businessId, outboxId) ?: return null
+    if (entry.entityType != "SALE") return null
+    if (entry.status != "PENDING" && entry.status != "FAILED") return null
+
+    val sale = getSaleById(businessId, entry.entityId) ?: return null
+    if (sale.saleStatus != "PENDING_OWNER_SYNC") return null
+    if (sale.syncStatus == "BLOCKED_DEBUG_PREVIEW" ||
+      sale.syncStatus == "SYNCED" ||
+      sale.syncStatus == "IN_PROGRESS"
+    ) {
+      return null
+    }
+
+    val nextAttempt = entry.attemptCount + 1
+    updateOutboxState(
+      businessId = businessId,
+      outboxId = entry.outboxId,
+      newStatus = "IN_PROGRESS",
+      attemptCount = nextAttempt,
+      updatedAtEpochMs = updatedAtEpochMs,
+    )
+    updateSaleSyncState(
+      businessId = businessId,
+      saleId = sale.saleId,
+      newSaleStatus = sale.saleStatus,
+      newSyncStatus = "IN_PROGRESS",
+    )
+    return entry.copy(
+      status = "IN_PROGRESS",
+      attemptCount = nextAttempt,
+      updatedAtEpochMs = updatedAtEpochMs,
+    )
+  }
+
+  /**
+   * Atomically persists the Owner sync outcome on both `sync_outbox` and `sales`.
+   * NEVER mutates financial totals, line items, payments, or receipt timestamps.
+   */
+  @Transaction
+  suspend fun applySaleSyncOutcome(
+    businessId: String,
+    outboxId: String,
+    saleId: String,
+    newOutboxStatus: String,
+    newSaleStatus: String,
+    updatedAtEpochMs: Long,
+  ): Boolean {
+    val entry = getOutboxEntryById(businessId, outboxId) ?: return false
+    val sale = getSaleById(businessId, saleId) ?: return false
+    if (entry.entityId != saleId) return false
+    if (entry.status == "BLOCKED_DEBUG_PREVIEW" || sale.syncStatus == "BLOCKED_DEBUG_PREVIEW") {
+      return false
+    }
+    if (entry.status == "SYNCED" || sale.syncStatus == "SYNCED") {
+      return false
+    }
+    updateOutboxState(
+      businessId = businessId,
+      outboxId = outboxId,
+      newStatus = newOutboxStatus,
+      attemptCount = entry.attemptCount,
+      updatedAtEpochMs = updatedAtEpochMs,
+    )
+    updateSaleSyncState(
+      businessId = businessId,
+      saleId = saleId,
+      newSaleStatus = newSaleStatus,
+      newSyncStatus = newOutboxStatus,
+    )
+    return true
+  }
+
+  /**
+   * Explicitly re-queues retryable `FAILED` entries back to `PENDING` (skips permanently rejected
+   * sales, exhausted attempts, and `BLOCKED_DEBUG_PREVIEW` records).
+   */
+  @Transaction
+  suspend fun requeueFailedOutboxEntries(
+    businessId: String,
+    maxAttempts: Int,
+    updatedAtEpochMs: Long,
+    limit: Int = 50,
+  ): Int {
+    val retryable = getRetryableFailedOutboxEntries(businessId, maxAttempts, limit)
+    var requeued = 0
+    for (entry in retryable) {
+      updateOutboxState(
+        businessId = businessId,
+        outboxId = entry.outboxId,
+        newStatus = "PENDING",
+        attemptCount = entry.attemptCount,
+        updatedAtEpochMs = updatedAtEpochMs,
+      )
+      updateSaleSyncState(
+        businessId = businessId,
+        saleId = entry.entityId,
+        newSaleStatus = "PENDING_OWNER_SYNC",
+        newSyncStatus = "PENDING",
+      )
+      requeued++
+    }
+    return requeued
   }
 }

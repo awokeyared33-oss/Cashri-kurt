@@ -18,14 +18,17 @@ import androidx.sqlite.db.SupportSQLiteDatabase
     LocalSaleItemEntity::class,
     LocalPaymentEntity::class,
     LocalSyncOutboxEntity::class,
+    LocalStaffProfileEntity::class,
+    LocalShiftEntity::class,
   ],
-  version = 3,
+  version = 4,
   exportSchema = false,
 )
 abstract class KurtJamboDatabase : RoomDatabase() {
   abstract fun catalogDao(): CatalogDao
   abstract fun cartDao(): CartDao
   abstract fun saleDao(): SaleDao
+  abstract fun staffShiftDao(): StaffShiftDao
 
   companion object {
     const val DATABASE_NAME = "kurt_jambo_cashier.db"
@@ -232,6 +235,60 @@ abstract class KurtJamboDatabase : RoomDatabase() {
       }
     }
 
+    /**
+     * Explicit non-destructive migration from Batch 5–7 (v3) to Batch 8 (v4).
+     * Adds business-isolated `staff_profiles` and `cashier_shifts` tables without altering
+     * or deleting any existing catalog, cart, finalized sale, payment, or sync outbox records.
+     */
+    val MIGRATION_3_4: Migration = object : Migration(3, 4) {
+      override fun migrate(db: SupportSQLiteDatabase) {
+        db.execSQL(
+          """
+          CREATE TABLE IF NOT EXISTS `staff_profiles` (
+            `businessId` TEXT NOT NULL,
+            `staffId` TEXT NOT NULL,
+            `displayName` TEXT NOT NULL,
+            `roleLabel` TEXT NOT NULL,
+            `isActive` INTEGER NOT NULL,
+            `lastSeenAtEpochMs` INTEGER NOT NULL,
+            `updatedAtEpochMs` INTEGER NOT NULL,
+            PRIMARY KEY(`businessId`, `staffId`)
+          )
+          """.trimIndent(),
+        )
+        db.execSQL(
+          "CREATE INDEX IF NOT EXISTS `index_staff_profiles_businessId_isActive` ON `staff_profiles` (`businessId`, `isActive`)",
+        )
+
+        db.execSQL(
+          """
+          CREATE TABLE IF NOT EXISTS `cashier_shifts` (
+            `shiftId` TEXT NOT NULL,
+            `localReference` TEXT NOT NULL,
+            `businessId` TEXT NOT NULL,
+            `cashierId` TEXT NOT NULL,
+            `cashierDisplayNameSnapshot` TEXT NOT NULL,
+            `sessionSource` TEXT NOT NULL,
+            `status` TEXT NOT NULL,
+            `startedAtEpochMs` INTEGER NOT NULL,
+            `endedAtEpochMs` INTEGER,
+            `updatedAtEpochMs` INTEGER NOT NULL,
+            PRIMARY KEY(`shiftId`)
+          )
+          """.trimIndent(),
+        )
+        db.execSQL(
+          "CREATE UNIQUE INDEX IF NOT EXISTS `index_cashier_shifts_localReference` ON `cashier_shifts` (`localReference`)",
+        )
+        db.execSQL(
+          "CREATE INDEX IF NOT EXISTS `index_cashier_shifts_businessId_status_startedAtEpochMs` ON `cashier_shifts` (`businessId`, `status`, `startedAtEpochMs`)",
+        )
+        db.execSQL(
+          "CREATE INDEX IF NOT EXISTS `index_cashier_shifts_businessId_cashierId_startedAtEpochMs` ON `cashier_shifts` (`businessId`, `cashierId`, `startedAtEpochMs`)",
+        )
+      }
+    }
+
     @Volatile
     private var instance: KurtJamboDatabase? = null
 
@@ -242,7 +299,7 @@ abstract class KurtJamboDatabase : RoomDatabase() {
           KurtJamboDatabase::class.java,
           DATABASE_NAME,
         )
-          .addMigrations(MIGRATION_1_2, MIGRATION_2_3)
+          .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4)
           .build()
           .also { instance = it }
       }

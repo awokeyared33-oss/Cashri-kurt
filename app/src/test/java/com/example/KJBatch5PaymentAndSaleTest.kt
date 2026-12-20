@@ -727,7 +727,11 @@ class KJBatch5PaymentAndSaleTest {
     helper.writableDatabase.close()
 
     val migratedDb = Room.databaseBuilder(context, KurtJamboDatabase::class.java, dbName)
-      .addMigrations(KurtJamboDatabase.MIGRATION_1_2, KurtJamboDatabase.MIGRATION_2_3)
+      .addMigrations(
+        KurtJamboDatabase.MIGRATION_1_2,
+        KurtJamboDatabase.MIGRATION_2_3,
+        KurtJamboDatabase.MIGRATION_3_4,
+      )
       .allowMainThreadQueries()
       .build()
 

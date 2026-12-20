@@ -31,19 +31,40 @@ import androidx.navigation.compose.rememberNavController
 import com.example.BuildConfig
 import com.example.data.auth.SessionManager
 import com.example.data.cart.InMemoryCartRepository
+import com.example.data.history.TransactionHistoryRepository
 import com.example.data.local.CatalogRepository
 import com.example.data.local.SalesSummaryRepository
 import com.example.data.payment.SaleFinalizerRepository
+import com.example.data.staff.StaffAndShiftRepository
+import com.example.data.sync.OwnerSyncCoordinator
 import com.example.domain.auth.CashierSession
+import com.example.domain.auth.SessionSource
 import com.example.domain.auth.SessionState
 import com.example.domain.cart.CartRepository
 import com.example.domain.catalog.CatalogCategory
 import com.example.domain.catalog.CatalogProduct
 import com.example.domain.catalog.SalesSummarySnapshot
+import com.example.domain.history.ResolvedDateRange
+import com.example.domain.history.TransactionDetailRecord
+import com.example.domain.history.TransactionHistoryPage
+import com.example.domain.history.TransactionHistorySummary
+import com.example.domain.payment.PaymentMethod
+import com.example.domain.receipt.ReceiptDocument
 import com.example.domain.receipt.ReceiptPrinter
 import com.example.domain.receipt.ReceiptShareHelper
 import com.example.domain.receipt.ReceiptShareResult
 import com.example.domain.receipt.UnconfiguredReceiptPrinter
+import com.example.domain.staff.CashierShift
+import com.example.domain.staff.ShiftActionError
+import com.example.domain.staff.ShiftActionResult
+import com.example.domain.staff.ShiftSummary
+import com.example.domain.staff.StaffProfile
+import com.example.domain.sync.FailClosedOwnerPairingGateway
+import com.example.domain.sync.OwnerPairingResult
+import com.example.domain.sync.OwnerPairingSnapshot
+import com.example.domain.sync.SyncCountsSnapshot
+import com.example.domain.sync.SyncRunResult
+import com.example.domain.sync.UnavailableOwnerSyncTransport
 import com.example.ui.auth.LoginViewModel
 import com.example.ui.cart.CartViewModel
 import com.example.ui.checkout.CheckoutViewModel
@@ -51,16 +72,21 @@ import com.example.ui.components.KJBrandHeader
 import com.example.ui.components.KJCustomBottomNavigation
 import com.example.ui.components.KJLoadingIndicator
 import com.example.ui.components.KJReceiptPreviewDialog
+import com.example.ui.history.TransactionDetailsViewModel
+import com.example.ui.history.TransactionHistoryViewModel
+import com.example.ui.profile.ProfileViewModel
 import com.example.ui.sales.SalesViewModel
 import com.example.ui.screens.CartScreen
 import com.example.ui.screens.CheckoutScreen
 import com.example.ui.screens.LoginScreen
-import com.example.ui.screens.OrdersFoundationScreen
 import com.example.ui.screens.ProductDetailsScreen
-import com.example.ui.screens.ProfileFoundationScreen
+import com.example.ui.screens.ProfileScreen
 import com.example.ui.screens.SaleSuccessScreen
 import com.example.ui.screens.SalesScreen
-import com.example.ui.screens.SyncFoundationScreen
+import com.example.ui.screens.SyncScreen
+import com.example.ui.screens.TransactionDetailsScreen
+import com.example.ui.screens.TransactionHistoryScreen
+import com.example.ui.sync.SyncViewModel
 import com.example.ui.theme.KJColors
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flowOf
@@ -87,6 +113,104 @@ private object EmptySalesSummaryRepository : SalesSummaryRepository {
     flowOf(SalesSummarySnapshot())
 }
 
+private object EmptyTransactionHistoryRepository : TransactionHistoryRepository {
+  override fun observeHistory(
+    businessId: String,
+    query: String,
+    dateRange: ResolvedDateRange,
+    paymentMethod: PaymentMethod?,
+    includeDebugPreview: Boolean,
+    limit: Int,
+  ): Flow<TransactionHistoryPage> = flowOf(TransactionHistoryPage(emptyList(), false, 0))
+
+  override suspend fun getHistoryPage(
+    businessId: String,
+    query: String,
+    dateRange: ResolvedDateRange,
+    paymentMethod: PaymentMethod?,
+    includeDebugPreview: Boolean,
+    limit: Int,
+    offset: Int,
+  ): TransactionHistoryPage = TransactionHistoryPage(emptyList(), false, 0)
+
+  override fun observeSummary(
+    businessId: String,
+    query: String,
+    dateRange: ResolvedDateRange,
+    paymentMethod: PaymentMethod?,
+    includeDebugPreview: Boolean,
+  ): Flow<TransactionHistorySummary> = flowOf(TransactionHistorySummary())
+
+  override suspend fun getTransactionDetail(
+    businessId: String,
+    saleId: String,
+    includeDebugPreview: Boolean,
+  ): TransactionDetailRecord? = null
+
+  override suspend fun getTransactionDetailByReference(
+    businessId: String,
+    localReference: String,
+    includeDebugPreview: Boolean,
+  ): TransactionDetailRecord? = null
+
+  override suspend fun getReceiptForTransaction(
+    businessId: String,
+    saleId: String,
+    includeDebugPreview: Boolean,
+  ): ReceiptDocument? = null
+}
+
+private object EmptyOwnerSyncCoordinator : OwnerSyncCoordinator {
+  override val isPairingContractConfigured: Boolean = false
+  override val isSyncContractConfigured: Boolean = false
+  override val unavailableContractReason: String =
+    FailClosedOwnerPairingGateway.DEFAULT_UNAVAILABLE_REASON
+
+  override fun observeCounts(businessId: String): Flow<SyncCountsSnapshot> =
+    flowOf(SyncCountsSnapshot())
+
+  override fun observeSnapshot(): Flow<OwnerPairingSnapshot> =
+    flowOf(OwnerPairingSnapshot())
+
+  override suspend fun loadSnapshot(): OwnerPairingSnapshot = OwnerPairingSnapshot()
+
+  override suspend fun recoverStaleEntries(businessId: String): Int = 0
+
+  override suspend fun pairWithOwner(
+    activeSession: CashierSession?,
+    pairingPayload: String,
+  ): OwnerPairingResult = OwnerPairingResult.Unavailable(unavailableContractReason)
+
+  override suspend fun unpair(activeSession: CashierSession?) = Unit
+
+  override suspend fun syncNow(activeSession: CashierSession?): SyncRunResult =
+    if (activeSession?.source == SessionSource.DEBUG_PREVIEW) {
+      SyncRunResult.BlockedDebugSession("Debug preview sessions cannot sync sales to the Owner system.")
+    } else {
+      SyncRunResult.Unavailable(UnavailableOwnerSyncTransport.DEFAULT_UNAVAILABLE_REASON)
+    }
+
+  override suspend fun retryFailed(activeSession: CashierSession?): SyncRunResult =
+    syncNow(activeSession)
+}
+
+private object EmptyStaffAndShiftRepository : StaffAndShiftRepository {
+  override suspend fun recordAuthenticatedStaff(session: CashierSession) = Unit
+  override fun observeStaffForBusiness(businessId: String, limit: Int): Flow<List<StaffProfile>> =
+    flowOf(emptyList())
+  override fun observeActiveShift(session: CashierSession?): Flow<CashierShift?> = flowOf(null)
+  override fun observeActiveShiftSummary(session: CashierSession?): Flow<ShiftSummary?> = flowOf(null)
+  override fun observeRecentShiftSummaries(
+    session: CashierSession?,
+    limit: Int,
+  ): Flow<List<ShiftSummary>> = flowOf(emptyList())
+  override suspend fun getActiveShift(session: CashierSession?): CashierShift? = null
+  override suspend fun startShift(session: CashierSession?): ShiftActionResult =
+    ShiftActionResult.Failure(ShiftActionError.PERSISTENCE_FAILED, "Shift storage is not configured.")
+  override suspend fun endShift(session: CashierSession?, shiftId: String): ShiftActionResult =
+    ShiftActionResult.Failure(ShiftActionError.PERSISTENCE_FAILED, "Shift storage is not configured.")
+}
+
 /**
  * Top-level authenticated/unauthenticated gate for Kurt & Jambo Cashier.
  * Ensures the protected cashier workspace is NEVER rendered before authentication succeeds.
@@ -100,6 +224,9 @@ fun KJAppRoot(
   salesSummaryRepository: SalesSummaryRepository? = null,
   cartRepository: CartRepository? = null,
   saleFinalizer: SaleFinalizerRepository? = null,
+  transactionHistoryRepository: TransactionHistoryRepository? = null,
+  ownerSyncCoordinator: OwnerSyncCoordinator? = null,
+  staffAndShiftRepository: StaffAndShiftRepository? = null,
   receiptPrinter: ReceiptPrinter = UnconfiguredReceiptPrinter,
 ) {
   val sessionState by sessionManager.sessionState.collectAsStateWithLifecycle()
@@ -157,10 +284,16 @@ fun KJAppRoot(
           cartRepository?.clear()
           sessionManager.logout()
         },
+        onSwitchCashierConfirmed = {
+          sessionManager.prepareCashierSwitch()
+        },
         catalogRepository = catalogRepository,
         salesSummaryRepository = salesSummaryRepository,
         cartRepository = cartRepository,
         saleFinalizer = saleFinalizer,
+        transactionHistoryRepository = transactionHistoryRepository,
+        ownerSyncCoordinator = ownerSyncCoordinator,
+        staffAndShiftRepository = staffAndShiftRepository,
         receiptPrinter = receiptPrinter,
         modifier = modifier,
       )
@@ -171,8 +304,8 @@ fun KJAppRoot(
 /**
  * Reusable Kurt & Jambo Cashier application shell.
  * Handles edge-to-edge system bar insets, Navigation Compose backstack state restoration,
- * live cart count badge, Product Details, Checkout, Sale Success, Receipt preview overlays,
- * and the raised bottom nav.
+ * live cart count badge, Product Details, Checkout, Sale Success, Transaction History & Details,
+ * Owner Sync, Profile & Shift Operations, Receipt preview overlays, and the raised bottom nav.
  */
 @Composable
 fun KJAppShell(
@@ -180,16 +313,23 @@ fun KJAppShell(
   navController: NavHostController = rememberNavController(),
   activeSession: CashierSession? = null,
   onLogoutConfirmed: (() -> Unit)? = null,
+  onSwitchCashierConfirmed: (() -> Unit)? = null,
   catalogRepository: CatalogRepository? = null,
   salesSummaryRepository: SalesSummaryRepository? = null,
   cartRepository: CartRepository? = null,
   saleFinalizer: SaleFinalizerRepository? = null,
+  transactionHistoryRepository: TransactionHistoryRepository? = null,
+  ownerSyncCoordinator: OwnerSyncCoordinator? = null,
+  staffAndShiftRepository: StaffAndShiftRepository? = null,
   receiptPrinter: ReceiptPrinter = UnconfiguredReceiptPrinter,
 ) {
   val context = LocalContext.current
   val effectiveCatalogRepo = catalogRepository ?: EmptyCatalogRepository
   val effectiveSummaryRepo = salesSummaryRepository ?: EmptySalesSummaryRepository
   val effectiveCartRepo = remember(cartRepository) { cartRepository ?: InMemoryCartRepository() }
+  val effectiveHistoryRepo = transactionHistoryRepository ?: EmptyTransactionHistoryRepository
+  val effectiveSyncCoordinator = ownerSyncCoordinator ?: EmptyOwnerSyncCoordinator
+  val effectiveStaffShiftRepo = staffAndShiftRepository ?: EmptyStaffAndShiftRepository
 
   val cartItemCount by effectiveCartRepo.totalItemCount.collectAsStateWithLifecycle()
 
@@ -214,14 +354,16 @@ fun KJAppShell(
   )
   val checkoutUiState by checkoutViewModel.uiState.collectAsStateWithLifecycle()
 
-  var activeProductDetails by remember { mutableStateOf<CatalogProduct?>(null) }
-  var isCheckoutVisible by remember { mutableStateOf(false) }
+  var activeProductDetails by remember(activeSession?.sessionId) { mutableStateOf<CatalogProduct?>(null) }
+  var isCheckoutVisible by remember(activeSession?.sessionId) { mutableStateOf(false) }
+  var activeTransactionSaleId by remember(activeSession?.sessionId) { mutableStateOf<String?>(null) }
 
   val backStackEntry by navController.currentBackStackEntryAsState()
   val currentDestination = KJDestination.fromRoute(backStackEntry?.destination?.route)
 
   val navigateToTab: (KJDestination) -> Unit = { destination ->
     activeProductDetails = null
+    activeTransactionSaleId = null
     if (isCheckoutVisible) {
       isCheckoutVisible = false
       if (checkoutUiState.completedSale != null) {
@@ -310,15 +452,81 @@ fun KJAppShell(
           )
         }
         composable(KJDestination.ROUTE_ORDERS) {
-          OrdersFoundationScreen()
+          val historyViewModel: TransactionHistoryViewModel = viewModel(
+            key = "history_vm_${activeSession?.sessionId ?: "anonymous"}",
+            factory = TransactionHistoryViewModel.Factory(
+              repository = effectiveHistoryRepo,
+              activeSession = activeSession,
+            ),
+          )
+          val historyUiState by historyViewModel.uiState.collectAsStateWithLifecycle()
+          TransactionHistoryScreen(
+            uiState = historyUiState,
+            onSearchQueryChange = historyViewModel::onSearchQueryChange,
+            onClearSearch = historyViewModel::onClearSearch,
+            onDatePresetSelected = historyViewModel::onDatePresetSelected,
+            onApplyCustomDateRange = historyViewModel::onApplyCustomDateRange,
+            onDismissCustomDateDialog = historyViewModel::onDismissCustomDateDialog,
+            onPaymentMethodSelected = historyViewModel::onPaymentMethodFilterSelected,
+            onToggleFilterSheet = historyViewModel::onToggleFilterSheet,
+            onClearAllFilters = historyViewModel::onClearAllFilters,
+            onTransactionClick = { saleId -> activeTransactionSaleId = saleId },
+            onLoadMore = historyViewModel::onLoadMore,
+            onRetry = historyViewModel::onRetry,
+          )
         }
         composable(KJDestination.ROUTE_SYNC) {
-          SyncFoundationScreen(activeSession = activeSession)
+          val syncViewModel: SyncViewModel = viewModel(
+            key = "sync_vm_${activeSession?.sessionId ?: "anonymous"}",
+            factory = SyncViewModel.Factory(
+              coordinator = effectiveSyncCoordinator,
+              activeSession = activeSession,
+            ),
+          )
+          val syncUiState by syncViewModel.uiState.collectAsStateWithLifecycle()
+          SyncScreen(
+            uiState = syncUiState,
+            onConnectClick = syncViewModel::onOpenPairingDialog,
+            onDismissPairingDialog = syncViewModel::onDismissPairingDialog,
+            onPairingPayloadChange = syncViewModel::onPairingPayloadChange,
+            onSubmitPairing = syncViewModel::onSubmitPairing,
+            onSyncNow = syncViewModel::onSyncNow,
+            onRetryFailed = syncViewModel::onRetryFailed,
+            onRequestUnpair = syncViewModel::onRequestUnpair,
+            onDismissUnpairDialog = syncViewModel::onDismissUnpairDialog,
+            onConfirmUnpair = syncViewModel::onConfirmUnpair,
+          )
         }
         composable(KJDestination.ROUTE_PROFILE) {
-          ProfileFoundationScreen(
-            activeSession = activeSession,
-            onLogoutConfirmed = onLogoutConfirmed,
+          val profileViewModel: ProfileViewModel = viewModel(
+            key = "profile_vm_${activeSession?.sessionId ?: "anonymous"}",
+            factory = ProfileViewModel.Factory(
+              staffAndShiftRepository = effectiveStaffShiftRepo,
+              ownerSyncCoordinator = effectiveSyncCoordinator,
+              activeSession = activeSession,
+            ),
+          )
+          val profileUiState by profileViewModel.uiState.collectAsStateWithLifecycle()
+          ProfileScreen(
+            uiState = profileUiState,
+            onStartShift = profileViewModel::onStartShift,
+            onRequestEndShift = profileViewModel::onRequestEndShift,
+            onDismissEndShiftDialog = profileViewModel::onDismissEndShiftDialog,
+            onConfirmEndShift = profileViewModel::onConfirmEndShift,
+            onOpenPermissionsDialog = profileViewModel::onOpenPermissionsDialog,
+            onDismissPermissionsDialog = profileViewModel::onDismissPermissionsDialog,
+            onRequestSwitchCashier = profileViewModel::onRequestSwitchCashier,
+            onDismissSwitchCashierDialog = profileViewModel::onDismissSwitchCashierDialog,
+            onConfirmSwitchCashier = {
+              profileViewModel.onDismissSwitchCashierDialog()
+              (onSwitchCashierConfirmed ?: onLogoutConfirmed)?.invoke()
+            },
+            onRequestLogout = profileViewModel::onRequestLogout,
+            onDismissLogoutDialog = profileViewModel::onDismissLogoutDialog,
+            onConfirmLogout = {
+              profileViewModel.onDismissLogoutDialog()
+              onLogoutConfirmed?.invoke()
+            },
           )
         }
       }
@@ -405,7 +613,57 @@ fun KJAppShell(
         }
       }
 
-      if (activeProductDetails == null && !isCheckoutVisible) {
+      // Full-screen Batch 6 Transaction Details & Receipt Re-preview (hides bottom nav while active)
+      activeTransactionSaleId?.let { selectedSaleId ->
+        val detailsViewModel: TransactionDetailsViewModel = viewModel(
+          key = "tx_detail_vm_${activeSession?.sessionId ?: "anonymous"}_$selectedSaleId",
+          factory = TransactionDetailsViewModel.Factory(
+            saleId = selectedSaleId,
+            repository = effectiveHistoryRepo,
+            activeSession = activeSession,
+            receiptPrinter = receiptPrinter,
+          ),
+        )
+        val detailsUiState by detailsViewModel.uiState.collectAsStateWithLifecycle()
+        val detailReceipt = detailsUiState.receipt
+        val shareDetailReceipt: () -> Unit = {
+          if (detailReceipt != null) {
+            when (val shareResult = ReceiptShareHelper.shareReceiptText(context, detailReceipt)) {
+              ReceiptShareResult.Launched -> detailsViewModel.clearFeedback()
+              is ReceiptShareResult.Unavailable -> detailsViewModel.onShareFeedback(
+                shareResult.message,
+                isError = true,
+              )
+            }
+          }
+        }
+
+        TransactionDetailsScreen(
+          uiState = detailsUiState,
+          onBack = { activeTransactionSaleId = null },
+          onRetry = detailsViewModel::loadDetail,
+          onViewReceipt = detailsViewModel::onOpenReceipt,
+          onPrintReceipt = detailsViewModel::onPrintReceipt,
+          onShareReceipt = shareDetailReceipt,
+          modifier = Modifier
+            .fillMaxSize()
+            .windowInsetsPadding(WindowInsets.safeDrawing),
+        )
+
+        if (detailsUiState.isReceiptDialogVisible && detailReceipt != null) {
+          KJReceiptPreviewDialog(
+            receipt = detailReceipt,
+            onDismiss = detailsViewModel::onDismissReceipt,
+            onPrint = detailsViewModel::onPrintReceipt,
+            onShare = shareDetailReceipt,
+            isPrinting = detailsUiState.isPrinting,
+            feedbackMessage = detailsUiState.receiptFeedback,
+            isFeedbackError = detailsUiState.isFeedbackError,
+          )
+        }
+      }
+
+      if (activeProductDetails == null && !isCheckoutVisible && activeTransactionSaleId == null) {
         KJCustomBottomNavigation(
           destinations = KJDestination.entries,
           selectedDestination = currentDestination,

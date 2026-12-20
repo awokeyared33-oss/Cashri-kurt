@@ -1,0 +1,646 @@
+package com.example.data.sync
+
+import com.example.data.local.CatalogRepository
+import com.example.data.local.SaleDao
+import com.example.data.payment.SaleFinalizerRepository
+import com.example.data.security.OwnerPairingStorage
+import com.example.domain.auth.CashierSession
+import com.example.domain.auth.SessionSource
+import com.example.domain.payment.SaleStatus
+import com.example.domain.payment.SyncOutboxStatus
+import com.example.domain.sync.BusinessIdentityCheck
+import com.example.domain.sync.BusinessIdentityVerifier
+import com.example.domain.sync.BusinessVerificationStatus
+import com.example.domain.sync.CatalogSyncResult
+import com.example.domain.sync.FailClosedOwnerPairingGateway
+import com.example.domain.sync.OwnerConnectionStatus
+import com.example.domain.sync.OwnerPairingGateway
+import com.example.domain.sync.OwnerPairingRecord
+import com.example.domain.sync.OwnerPairingRequest
+import com.example.domain.sync.OwnerPairingResult
+import com.example.domain.sync.OwnerPairingSnapshot
+import com.example.domain.sync.OwnerSyncTransport
+import com.example.domain.sync.SaleSyncAck
+import com.example.domain.sync.SaleSyncPayload
+import com.example.domain.sync.SyncCountsSnapshot
+import com.example.domain.sync.SyncMetadataRecord
+import com.example.domain.sync.SyncRetryPolicy
+import com.example.domain.sync.SyncRunResult
+import com.example.domain.sync.SyncStateTransitionGuard
+import com.example.domain.sync.UnavailableOwnerSyncTransport
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.flow.flowOn
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.withContext
+
+/**
+ * Coordinates Owner pairing state, encrypted connection metadata, business verification,
+ * durable offline outbox synchronization, and validated catalog updates.
+ */
+interface OwnerSyncCoordinator {
+  val isPairingContractConfigured: Boolean
+  val isSyncContractConfigured: Boolean
+  val unavailableContractReason: String?
+
+  fun observeCounts(businessId: String): Flow<SyncCountsSnapshot>
+  fun observeSnapshot(): Flow<OwnerPairingSnapshot>
+  suspend fun loadSnapshot(): OwnerPairingSnapshot
+  suspend fun recoverStaleEntries(businessId: String): Int
+  suspend fun pairWithOwner(activeSession: CashierSession?, pairingPayload: String): OwnerPairingResult
+  suspend fun unpair(activeSession: CashierSession?)
+  suspend fun syncNow(activeSession: CashierSession?): SyncRunResult
+  suspend fun retryFailed(activeSession: CashierSession?): SyncRunResult
+}
+
+/**
+ * Room- and Keystore-backed offline-first synchronization coordinator.
+ *
+ * Guarantees:
+ * - Fail-closed behavior when Owner contracts are unconfigured (zero fake successes).
+ * - Strict single-business isolation across session, pairing, outgoing sales, and incoming catalog.
+ * - `DEBUG_PREVIEW` sessions and `BLOCKED_DEBUG_PREVIEW` sales can never be uploaded.
+ * - Mutex-serialized runs prevent concurrent duplicate uploads.
+ * - Process-death recovery resets stale `IN_PROGRESS` entries back to `PENDING`.
+ * - Bounded FIFO batches and bounded integer exponential backoff (no background polling).
+ * - Immutable finalized sale snapshots are never modified during sync or catalog refresh.
+ */
+class RoomOwnerSyncCoordinator(
+  private val saleDao: SaleDao,
+  private val saleFinalizer: SaleFinalizerRepository,
+  private val catalogRepository: CatalogRepository,
+  private val pairingStorage: OwnerPairingStorage,
+  private val pairingGateway: OwnerPairingGateway = FailClosedOwnerPairingGateway,
+  private val syncTransport: OwnerSyncTransport = UnavailableOwnerSyncTransport,
+  private val retryPolicy: SyncRetryPolicy = SyncRetryPolicy(),
+  private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
+  private val clockMs: () -> Long = { System.currentTimeMillis() },
+) : OwnerSyncCoordinator {
+
+  private val syncMutex = Mutex()
+  private val snapshotFlow = MutableStateFlow(OwnerPairingSnapshot())
+  @Volatile
+  private var snapshotLoaded = false
+
+  override val isPairingContractConfigured: Boolean
+    get() = pairingGateway.isContractConfigured
+
+  override val isSyncContractConfigured: Boolean
+    get() = syncTransport.isConfigured
+
+  override val unavailableContractReason: String?
+    get() = pairingGateway.unavailableContractReason ?: syncTransport.unavailableReason
+
+  override fun observeCounts(businessId: String): Flow<SyncCountsSnapshot> {
+    val cleanId = businessId.trim()
+    if (cleanId.isBlank()) return flowOf(SyncCountsSnapshot())
+    return saleDao.observeOutboxCounts(cleanId)
+      .map { row ->
+        SyncCountsSnapshot(
+          pendingCount = row.pendingCount,
+          inProgressCount = row.inProgressCount,
+          syncedCount = row.syncedCount,
+          failedCount = row.failedCount,
+          blockedDebugCount = row.blockedDebugCount,
+        )
+      }
+      .flowOn(ioDispatcher)
+  }
+
+  override fun observeSnapshot(): Flow<OwnerPairingSnapshot> = snapshotFlow.asStateFlow()
+
+  override suspend fun loadSnapshot(): OwnerPairingSnapshot = withContext(ioDispatcher) {
+    val loaded = pairingStorage.load()
+    snapshotLoaded = true
+    snapshotFlow.value = loaded
+    loaded
+  }
+
+  override suspend fun recoverStaleEntries(businessId: String): Int = withContext(ioDispatcher) {
+    val cleanId = businessId.trim()
+    if (cleanId.isBlank()) return@withContext 0
+    val now = clockMs()
+    val staleBefore = now - retryPolicy.staleInProgressMs
+    saleDao.recoverStaleInProgressEntries(
+      businessId = cleanId,
+      staleBeforeEpochMs = staleBefore,
+      updatedAtEpochMs = now,
+      limit = retryPolicy.batchSize.coerceAtLeast(1) * 2,
+    )
+  }
+
+  override suspend fun pairWithOwner(
+    activeSession: CashierSession?,
+    pairingPayload: String,
+  ): OwnerPairingResult = withContext(ioDispatcher) {
+    if (activeSession == null || activeSession.sessionId.isBlank()) {
+      return@withContext OwnerPairingResult.Rejected(
+        "Sign in with an Owner-authenticated cashier session before pairing.",
+      )
+    }
+    if (activeSession.source != SessionSource.OWNER_AUTHENTICATED) {
+      return@withContext OwnerPairingResult.Rejected(
+        "Debug preview sessions cannot pair with the Owner application.",
+      )
+    }
+    val sessionBusinessId = activeSession.businessId?.trim().orEmpty()
+    if (sessionBusinessId.isBlank()) {
+      return@withContext OwnerPairingResult.BusinessVerificationFailed(
+        "Active cashier session does not have a verified business ID.",
+      )
+    }
+    if (!pairingGateway.isContractConfigured) {
+      return@withContext OwnerPairingResult.Unavailable(
+        pairingGateway.unavailableContractReason
+          ?: FailClosedOwnerPairingGateway.DEFAULT_UNAVAILABLE_REASON,
+      )
+    }
+
+    val now = clockMs()
+    val result = try {
+      pairingGateway.pair(
+        OwnerPairingRequest(
+          pairingPayload = pairingPayload,
+          activeSession = activeSession,
+          requestedAtEpochMs = now,
+        ),
+      )
+    } catch (_: Exception) {
+      return@withContext OwnerPairingResult.Unavailable(
+        "Unable to reach the Owner pairing service. Please try again.",
+      )
+    }
+
+    when (result) {
+      is OwnerPairingResult.Paired -> {
+        val record = result.pairingRecord
+        if (!BusinessIdentityVerifier.verifyRecordBelongsToBusiness(
+            expectedBusinessId = sessionBusinessId,
+            recordBusinessId = record.pairedBusinessId,
+          )
+        ) {
+          return@withContext OwnerPairingResult.BusinessVerificationFailed(
+            "Paired Owner business does not match your active cashier business.",
+          )
+        }
+        if (record.verificationStatus != BusinessVerificationStatus.VERIFIED) {
+          return@withContext OwnerPairingResult.BusinessVerificationFailed(
+            "Owner business identity verification failed.",
+          )
+        }
+        val currentMeta = ensureSnapshotLoaded().syncMetadata
+        val next = OwnerPairingSnapshot(
+          pairingRecord = record,
+          connectionToken = result.connectionToken,
+          syncMetadata = currentMeta.copy(lastSyncErrorSummary = null),
+        )
+        pairingStorage.save(next)
+        snapshotFlow.value = next
+        result
+      }
+
+      is OwnerPairingResult.AuthExpired,
+      is OwnerPairingResult.BusinessVerificationFailed,
+      is OwnerPairingResult.Rejected,
+      is OwnerPairingResult.Unavailable,
+      is OwnerPairingResult.InProgress,
+      -> result
+    }
+  }
+
+  override suspend fun unpair(activeSession: CashierSession?) = withContext(ioDispatcher) {
+    val current = ensureSnapshotLoaded()
+    val record = current.pairingRecord
+    if (record != null) {
+      runCatching {
+        pairingGateway.unpair(record, current.connectionToken)
+      }
+    }
+    pairingStorage.clearPairingKeepMetadata()
+    snapshotFlow.value = current.copy(
+      pairingRecord = null,
+      connectionToken = null,
+    )
+  }
+
+  override suspend fun syncNow(activeSession: CashierSession?): SyncRunResult =
+    executeSync(activeSession = activeSession, includeFailedRetry = false)
+
+  override suspend fun retryFailed(activeSession: CashierSession?): SyncRunResult =
+    executeSync(activeSession = activeSession, includeFailedRetry = true)
+
+  private suspend fun executeSync(
+    activeSession: CashierSession?,
+    includeFailedRetry: Boolean,
+  ): SyncRunResult {
+    if (!syncMutex.tryLock()) {
+      return SyncRunResult.AlreadyRunning
+    }
+    return try {
+      withContext(ioDispatcher) {
+        val now = clockMs()
+        if (activeSession == null || activeSession.sessionId.isBlank()) {
+          return@withContext SyncRunResult.AuthRequired(
+            "Sign in with an Owner-authenticated cashier session before syncing.",
+          )
+        }
+        if (activeSession.source != SessionSource.OWNER_AUTHENTICATED) {
+          return@withContext SyncRunResult.BlockedDebugSession(
+            "Debug preview sessions cannot sync sales to the Owner system.",
+          )
+        }
+        if (!syncTransport.isConfigured) {
+          return@withContext SyncRunResult.Unavailable(
+            syncTransport.unavailableReason
+              ?: UnavailableOwnerSyncTransport.DEFAULT_UNAVAILABLE_REASON,
+          )
+        }
+
+        val currentSnapshot = ensureSnapshotLoaded()
+        val identityCheck = BusinessIdentityVerifier.verifyForSync(
+          activeSession = activeSession,
+          pairingRecord = currentSnapshot.pairingRecord,
+          nowEpochMs = now,
+        )
+        val verifiedBusinessId = when (identityCheck) {
+          is BusinessIdentityCheck.Verified -> identityCheck.businessId
+          is BusinessIdentityCheck.Rejected -> {
+            return@withContext when (identityCheck.status) {
+              OwnerConnectionStatus.BUSINESS_VERIFICATION_FAILED ->
+                SyncRunResult.BusinessVerificationFailed(identityCheck.reason)
+              OwnerConnectionStatus.AUTH_EXPIRED,
+              OwnerConnectionStatus.NOT_CONNECTED,
+              OwnerConnectionStatus.PAIRING_REJECTED,
+              -> SyncRunResult.AuthRequired(identityCheck.reason)
+              else -> SyncRunResult.Unavailable(identityCheck.reason)
+            }
+          }
+        }
+
+        // Process-death recovery for stale IN_PROGRESS entries
+        saleDao.recoverStaleInProgressEntries(
+          businessId = verifiedBusinessId,
+          staleBeforeEpochMs = now - retryPolicy.staleInProgressMs,
+          updatedAtEpochMs = now,
+          limit = retryPolicy.batchSize.coerceAtLeast(1) * 2,
+        )
+
+        // Optionally re-queue retryable FAILED entries respecting bounded exponential backoff
+        if (includeFailedRetry) {
+          val retryCandidates = saleDao.getRetryableFailedOutboxEntries(
+            businessId = verifiedBusinessId,
+            maxAttempts = retryPolicy.maxAttempts,
+            limit = retryPolicy.batchSize,
+          )
+          for (entry in retryCandidates) {
+            if (retryPolicy.isEligibleForRetryNow(
+                attemptCount = entry.attemptCount,
+                lastUpdatedAtEpochMs = entry.updatedAtEpochMs,
+                nowEpochMs = now,
+              )
+            ) {
+              val sale = saleDao.getSaleById(verifiedBusinessId, entry.entityId) ?: continue
+              if (sale.saleStatus == SaleStatus.PENDING_OWNER_SYNC.name &&
+                sale.syncStatus != SyncOutboxStatus.BLOCKED_DEBUG_PREVIEW.name
+              ) {
+                saleDao.updateOutboxState(
+                  businessId = verifiedBusinessId,
+                  outboxId = entry.outboxId,
+                  newStatus = SyncOutboxStatus.PENDING.name,
+                  attemptCount = entry.attemptCount,
+                  updatedAtEpochMs = now,
+                )
+                saleDao.updateSaleSyncState(
+                  businessId = verifiedBusinessId,
+                  saleId = sale.saleId,
+                  newSaleStatus = sale.saleStatus,
+                  newSyncStatus = SyncOutboxStatus.PENDING.name,
+                )
+              }
+            }
+          }
+        }
+
+        val queue = saleDao.getClaimableOutboxEntries(
+          businessId = verifiedBusinessId,
+          limit = retryPolicy.batchSize,
+        )
+
+        var acceptedCount = 0
+        var duplicateAcceptedCount = 0
+        var failedCount = 0
+        var rejectedCount = 0
+        var lastError: String? = null
+        var authFailedReason: String? = null
+        var mismatchReason: String? = null
+
+        for (queued in queue) {
+          val claimed = saleDao.claimOutboxEntryForUpload(
+            businessId = verifiedBusinessId,
+            outboxId = queued.outboxId,
+            updatedAtEpochMs = clockMs(),
+          ) ?: continue
+
+          val finalizedSale = saleFinalizer.getFinalizedSale(verifiedBusinessId, claimed.entityId)
+          if (finalizedSale == null ||
+            !BusinessIdentityVerifier.verifyRecordBelongsToBusiness(
+              expectedBusinessId = verifiedBusinessId,
+              recordBusinessId = finalizedSale.businessId,
+            ) ||
+            !SyncStateTransitionGuard.isSaleEligibleForUpload(
+              saleStatus = finalizedSale.saleStatus,
+              syncStatus = SyncOutboxStatus.PENDING,
+            )
+          ) {
+            saleDao.applySaleSyncOutcome(
+              businessId = verifiedBusinessId,
+              outboxId = claimed.outboxId,
+              saleId = claimed.entityId,
+              newOutboxStatus = SyncOutboxStatus.FAILED.name,
+              newSaleStatus = SaleStatus.REJECTED_BY_OWNER.name,
+              updatedAtEpochMs = clockMs(),
+            )
+            rejectedCount++
+            lastError = "A queued sale failed local integrity verification."
+            continue
+          }
+
+          val payload = SaleSyncPayload.fromFinalizedSale(claimed.outboxId, finalizedSale)
+          val ack = try {
+            syncTransport.uploadSale(
+              businessId = verifiedBusinessId,
+              connectionToken = currentSnapshot.connectionToken,
+              payload = payload,
+            )
+          } catch (_: Exception) {
+            SaleSyncAck.TransientFailure("Connection interrupted during upload.")
+          }
+
+          when (ack) {
+            is SaleSyncAck.Accepted -> {
+              saleDao.applySaleSyncOutcome(
+                businessId = verifiedBusinessId,
+                outboxId = claimed.outboxId,
+                saleId = finalizedSale.saleId,
+                newOutboxStatus = SyncOutboxStatus.SYNCED.name,
+                newSaleStatus = SaleStatus.ACCEPTED_BY_OWNER.name,
+                updatedAtEpochMs = clockMs(),
+              )
+              acceptedCount++
+            }
+
+            is SaleSyncAck.DuplicateAccepted -> {
+              saleDao.applySaleSyncOutcome(
+                businessId = verifiedBusinessId,
+                outboxId = claimed.outboxId,
+                saleId = finalizedSale.saleId,
+                newOutboxStatus = SyncOutboxStatus.SYNCED.name,
+                newSaleStatus = SaleStatus.ACCEPTED_BY_OWNER.name,
+                updatedAtEpochMs = clockMs(),
+              )
+              duplicateAcceptedCount++
+            }
+
+            is SaleSyncAck.Rejected -> {
+              saleDao.applySaleSyncOutcome(
+                businessId = verifiedBusinessId,
+                outboxId = claimed.outboxId,
+                saleId = finalizedSale.saleId,
+                newOutboxStatus = SyncOutboxStatus.FAILED.name,
+                newSaleStatus = SaleStatus.REJECTED_BY_OWNER.name,
+                updatedAtEpochMs = clockMs(),
+              )
+              rejectedCount++
+              lastError = sanitizeErrorSummary(ack.reason, "Owner rejected one or more sales.")
+            }
+
+            is SaleSyncAck.TransientFailure -> {
+              saleDao.applySaleSyncOutcome(
+                businessId = verifiedBusinessId,
+                outboxId = claimed.outboxId,
+                saleId = finalizedSale.saleId,
+                newOutboxStatus = SyncOutboxStatus.FAILED.name,
+                newSaleStatus = SaleStatus.PENDING_OWNER_SYNC.name,
+                updatedAtEpochMs = clockMs(),
+              )
+              failedCount++
+              lastError = sanitizeErrorSummary(ack.reason, "Temporary connection issue. Sales stay saved locally.")
+            }
+
+            is SaleSyncAck.AuthFailed -> {
+              saleDao.applySaleSyncOutcome(
+                businessId = verifiedBusinessId,
+                outboxId = claimed.outboxId,
+                saleId = finalizedSale.saleId,
+                newOutboxStatus = SyncOutboxStatus.PENDING.name,
+                newSaleStatus = SaleStatus.PENDING_OWNER_SYNC.name,
+                updatedAtEpochMs = clockMs(),
+              )
+              authFailedReason = sanitizeErrorSummary(ack.reason, "Owner authentication expired.")
+              break
+            }
+
+            is SaleSyncAck.BusinessMismatch -> {
+              saleDao.applySaleSyncOutcome(
+                businessId = verifiedBusinessId,
+                outboxId = claimed.outboxId,
+                saleId = finalizedSale.saleId,
+                newOutboxStatus = SyncOutboxStatus.PENDING.name,
+                newSaleStatus = SaleStatus.PENDING_OWNER_SYNC.name,
+                updatedAtEpochMs = clockMs(),
+              )
+              mismatchReason = sanitizeErrorSummary(ack.reason, "Business identity verification failed.")
+              break
+            }
+          }
+        }
+
+        if (authFailedReason != null) {
+          val expiredPairing = currentSnapshot.pairingRecord?.copy(
+            expiresAtEpochMs = clockMs(),
+          )
+          saveSnapshot(
+            currentSnapshot.copy(
+              pairingRecord = expiredPairing,
+              syncMetadata = currentSnapshot.syncMetadata.copy(
+                lastSyncAttemptEpochMs = clockMs(),
+                lastSyncErrorSummary = authFailedReason,
+              ),
+            ),
+          )
+          return@withContext SyncRunResult.AuthRequired(authFailedReason)
+        }
+
+        if (mismatchReason != null) {
+          val failedPairing = currentSnapshot.pairingRecord?.copy(
+            verificationStatus = BusinessVerificationStatus.MISMATCH_FAILED,
+          )
+          saveSnapshot(
+            currentSnapshot.copy(
+              pairingRecord = failedPairing,
+              syncMetadata = currentSnapshot.syncMetadata.copy(
+                lastSyncAttemptEpochMs = clockMs(),
+                lastSyncErrorSummary = mismatchReason,
+              ),
+            ),
+          )
+          return@withContext SyncRunResult.BusinessVerificationFailed(mismatchReason)
+        }
+
+        // Pull catalog updates safely (strictly single-business verified; never modifies historical sales)
+        var catalogUpdatedCount = 0
+        var catalogSyncEpochMs = currentSnapshot.syncMetadata.lastCatalogSyncEpochMs
+        val catalogResult = try {
+          syncTransport.fetchCatalog(
+            businessId = verifiedBusinessId,
+            connectionToken = currentSnapshot.connectionToken,
+            sinceEpochMs = currentSnapshot.syncMetadata.lastCatalogSyncEpochMs,
+          )
+        } catch (_: Exception) {
+          CatalogSyncResult.Failed("Unable to refresh catalog from Owner.")
+        }
+
+        when (catalogResult) {
+          is CatalogSyncResult.Updated -> {
+            val payload = catalogResult.payload
+            val allCategoriesMatch = payload.categories.all {
+              BusinessIdentityVerifier.verifyRecordBelongsToBusiness(verifiedBusinessId, it.businessId)
+            }
+            val allProductsMatch = payload.products.all {
+              BusinessIdentityVerifier.verifyRecordBelongsToBusiness(verifiedBusinessId, it.businessId)
+            }
+            val envelopeMatches = BusinessIdentityVerifier.verifyRecordBelongsToBusiness(
+              expectedBusinessId = verifiedBusinessId,
+              recordBusinessId = payload.businessId,
+            )
+            if (!envelopeMatches || !allCategoriesMatch || !allProductsMatch) {
+              val msg = "Catalog update rejected due to business identity mismatch."
+              saveSnapshot(
+                currentSnapshot.copy(
+                  pairingRecord = currentSnapshot.pairingRecord?.copy(
+                    verificationStatus = BusinessVerificationStatus.MISMATCH_FAILED,
+                  ),
+                  syncMetadata = currentSnapshot.syncMetadata.copy(
+                    lastSyncAttemptEpochMs = clockMs(),
+                    lastSyncErrorSummary = msg,
+                  ),
+                ),
+              )
+              return@withContext SyncRunResult.BusinessVerificationFailed(msg)
+            }
+            catalogRepository.saveCatalog(
+              categories = payload.categories,
+              products = payload.products,
+              updatedAtEpochMs = payload.serverTimestampEpochMs,
+            )
+            catalogUpdatedCount = payload.products.size
+            catalogSyncEpochMs = clockMs()
+          }
+
+          CatalogSyncResult.NoChanges -> {
+            catalogSyncEpochMs = clockMs()
+          }
+
+          is CatalogSyncResult.AuthFailed -> {
+            val msg = sanitizeErrorSummary(catalogResult.reason, "Owner authentication expired.")
+            saveSnapshot(
+              currentSnapshot.copy(
+                pairingRecord = currentSnapshot.pairingRecord?.copy(expiresAtEpochMs = clockMs()),
+                syncMetadata = currentSnapshot.syncMetadata.copy(
+                  lastSyncAttemptEpochMs = clockMs(),
+                  lastSyncErrorSummary = msg,
+                ),
+              ),
+            )
+            return@withContext SyncRunResult.AuthRequired(msg)
+          }
+
+          is CatalogSyncResult.BusinessMismatch -> {
+            val msg = sanitizeErrorSummary(catalogResult.reason, "Business verification failed.")
+            saveSnapshot(
+              currentSnapshot.copy(
+                pairingRecord = currentSnapshot.pairingRecord?.copy(
+                  verificationStatus = BusinessVerificationStatus.MISMATCH_FAILED,
+                ),
+                syncMetadata = currentSnapshot.syncMetadata.copy(
+                  lastSyncAttemptEpochMs = clockMs(),
+                  lastSyncErrorSummary = msg,
+                ),
+              ),
+            )
+            return@withContext SyncRunResult.BusinessVerificationFailed(msg)
+          }
+
+          is CatalogSyncResult.Unavailable -> {
+            lastError = lastError ?: sanitizeErrorSummary(
+              catalogResult.reason,
+              "Catalog sync unavailable.",
+            )
+          }
+
+          is CatalogSyncResult.Failed -> {
+            failedCount++
+            lastError = sanitizeErrorSummary(catalogResult.reason, "Catalog refresh failed.")
+          }
+        }
+
+        val finishedAt = clockMs()
+        val hasFailures = failedCount > 0 || rejectedCount > 0
+        val updatedMeta = SyncMetadataRecord(
+          lastSuccessfulSyncEpochMs = if (!hasFailures) {
+            finishedAt
+          } else {
+            currentSnapshot.syncMetadata.lastSuccessfulSyncEpochMs
+          },
+          lastCatalogSyncEpochMs = catalogSyncEpochMs,
+          lastSyncAttemptEpochMs = finishedAt,
+          lastSyncErrorSummary = if (hasFailures) lastError else null,
+          lastRejectedCount = currentSnapshot.syncMetadata.lastRejectedCount + rejectedCount,
+        )
+        saveSnapshot(currentSnapshot.copy(syncMetadata = updatedMeta))
+
+        if (hasFailures) {
+          SyncRunResult.PartialFailure(
+            acceptedCount = acceptedCount + duplicateAcceptedCount,
+            failedCount = failedCount,
+            rejectedCount = rejectedCount,
+            message = lastError ?: "Some items could not be synchronized. Saved sales remain safe.",
+          )
+        } else {
+          SyncRunResult.Completed(
+            acceptedCount = acceptedCount,
+            duplicateAcceptedCount = duplicateAcceptedCount,
+            catalogUpdatedCount = catalogUpdatedCount,
+            syncedAtEpochMs = finishedAt,
+          )
+        }
+      }
+    } finally {
+      syncMutex.unlock()
+    }
+  }
+
+  private fun ensureSnapshotLoaded(): OwnerPairingSnapshot {
+    if (!snapshotLoaded) {
+      val loaded = pairingStorage.load()
+      snapshotLoaded = true
+      snapshotFlow.value = loaded
+    }
+    return snapshotFlow.value
+  }
+
+  private fun saveSnapshot(snapshot: OwnerPairingSnapshot) {
+    pairingStorage.save(snapshot)
+    snapshotFlow.value = snapshot
+  }
+
+  private fun sanitizeErrorSummary(raw: String, fallback: String): String {
+    val cleaned = raw.trim().take(160)
+    return cleaned.ifBlank { fallback }
+  }
+}

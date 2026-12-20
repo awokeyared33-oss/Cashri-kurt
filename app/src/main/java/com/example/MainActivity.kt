@@ -9,11 +9,17 @@ import androidx.activity.enableEdgeToEdge
 import com.example.data.auth.FailClosedOwnerAuthRepository
 import com.example.data.auth.SessionManager
 import com.example.data.cart.RoomCartRepository
+import com.example.data.history.RoomTransactionHistoryRepository
 import com.example.data.local.KurtJamboDatabase
 import com.example.data.local.RoomCatalogRepository
 import com.example.data.local.RoomSalesSummaryRepository
 import com.example.data.payment.RoomSaleRepository
+import com.example.data.security.KeystoreOwnerPairingStorage
 import com.example.data.security.KeystoreSessionStorage
+import com.example.data.staff.RoomStaffAndShiftRepository
+import com.example.data.sync.RoomOwnerSyncCoordinator
+import com.example.domain.sync.FailClosedOwnerPairingGateway
+import com.example.domain.sync.UnavailableOwnerSyncTransport
 import com.example.ui.navigation.KJAppRoot
 import com.example.ui.theme.KurtJamboCashierTheme
 
@@ -35,13 +41,27 @@ class MainActivity : ComponentActivity() {
 
     val database = KurtJamboDatabase.getInstance(applicationContext)
     val catalogRepository = RoomCatalogRepository(database.catalogDao())
-    val salesSummaryRepository = RoomSalesSummaryRepository(database.catalogDao())
+    val salesSummaryRepository = RoomSalesSummaryRepository(
+      dao = database.catalogDao(),
+      saleDao = database.saleDao(),
+    )
     val cartRepository = RoomCartRepository(database.cartDao())
     val saleRepository = RoomSaleRepository(
       saleDao = database.saleDao(),
       cartRepository = cartRepository,
       isDebugBuild = BuildConfig.DEBUG,
     )
+    val transactionHistoryRepository = RoomTransactionHistoryRepository(database.saleDao())
+    val ownerPairingStorage = KeystoreOwnerPairingStorage(applicationContext)
+    val ownerSyncCoordinator = RoomOwnerSyncCoordinator(
+      saleDao = database.saleDao(),
+      saleFinalizer = saleRepository,
+      catalogRepository = catalogRepository,
+      pairingStorage = ownerPairingStorage,
+      pairingGateway = FailClosedOwnerPairingGateway,
+      syncTransport = UnavailableOwnerSyncTransport,
+    )
+    val staffAndShiftRepository = RoomStaffAndShiftRepository(database.staffShiftDao())
 
     sessionManager = SessionManager(
       authRepository = FailClosedOwnerAuthRepository(),
@@ -58,6 +78,9 @@ class MainActivity : ComponentActivity() {
           salesSummaryRepository = salesSummaryRepository,
           cartRepository = cartRepository,
           saleFinalizer = saleRepository,
+          transactionHistoryRepository = transactionHistoryRepository,
+          ownerSyncCoordinator = ownerSyncCoordinator,
+          staffAndShiftRepository = staffAndShiftRepository,
         )
       }
     }
