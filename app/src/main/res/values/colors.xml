@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="kj_primary_blue">#FF173A8A</color>
+    <color name="kj_deep_navy">#FF101D46</color>
+    <color name="kj_secondary_blue">#FF3159B7</color>
+    <color name="kj_light_blue">#FFEAF1FF</color>
+    <color name="kj_white">#FFFFFFFF</color>
+    <color name="kj_background">#FFF7F9FC</color>
+    <color name="kj_main_text">#FF17213A</color>
+    <color name="kj_secondary_text">#FF7C8496</color>
+    <color name="kj_border">#FFE8ECF3</color>
+    <color name="kj_success">#FF1DAD78</color>
+    <color name="kj_warning">#FFE9A23B</color>
+    <color name="kj_danger">#FFE05252</color>
+</resources>

@@ -1,0 +1,155 @@
+<resources>
+    <string name="app_name">Kurt &amp; Jambo Cashier</string>
+
+    <!-- Brand Identity -->
+    <string name="brand_name">Kurt &amp; Jambo</string>
+    <string name="brand_restaurant">Restaurant</string>
+    <string name="brand_role_cashier">CASHIER</string>
+    <string name="brand_tagline">Serve &#8226; Sell &#8226; Grow</string>
+    <string name="brand_logo_cd">Kurt and Jambo Restaurant emblem</string>
+    <string name="brand_app_version">v1.0 &#124; Kurt &amp; Jambo Restaurant</string>
+
+    <!-- Bottom Navigation -->
+    <string name="nav_sales">Sales</string>
+    <string name="nav_cart">Cart</string>
+    <string name="nav_orders">Orders</string>
+    <string name="nav_sync">Sync</string>
+    <string name="nav_profile">Profile</string>
+
+    <!-- Shared Labels -->
+    <string name="action_retry">Retry</string>
+    <string name="action_cancel">Cancel</string>
+    <string name="action_search_hint">Search products…</string>
+    <string name="status_foundation_ready">Foundation Ready</string>
+    <string name="status_not_connected">Not Connected</string>
+    <string name="status_pending_batch">Scheduled Next Batch</string>
+    <string name="label_currency_etb">ETB</string>
+    <string name="label_loading">Loading…</string>
+    <string name="cd_filter_button">Filter items</string>
+    <string name="cd_menu_button">Menu</string>
+    <string name="cd_cashier_avatar">Cashier profile</string>
+    <string name="cd_search_icon">Search</string>
+
+    <!-- Batch 2 Login & Session -->
+    <string name="login_welcome_back">Welcome Back!</string>
+    <string name="login_subtitle">Sign in to continue</string>
+    <string name="login_cashier_id_hint">Cashier ID</string>
+    <string name="login_cashier_id_cd">Cashier ID field</string>
+    <string name="login_pin_hint">PIN</string>
+    <string name="login_pin_cd">PIN field</string>
+    <string name="login_show_pin_cd">Show PIN</string>
+    <string name="login_hide_pin_cd">Hide PIN</string>
+    <string name="login_action">Login</string>
+    <string name="login_signing_in">Signing in…</string>
+    <string name="login_status_connected">Connected</string>
+    <string name="login_status_connection_unavailable">Connection unavailable</string>
+    <string name="login_status_auth_unavailable">Owner auth not configured</string>
+    <string name="login_footer_version">v%1$s &#124; Kurt &amp; Jambo Restaurant</string>
+    <string name="login_footer_security">Protected local session &#8226; Fail-closed security</string>
+    <string name="login_debug_preview_access">Dev Preview Access (Debug Only)</string>
+
+    <string name="login_error_empty_cashier_id">Please enter your Cashier ID.</string>
+    <string name="login_error_invalid_cashier_id">Use 2–24 letters, numbers, dashes, or underscores.</string>
+    <string name="login_error_empty_pin">Please enter your PIN.</string>
+    <string name="login_error_pin_numeric">PIN must contain numbers only.</string>
+    <string name="login_error_pin_short">PIN must be at least 4 digits.</string>
+    <string name="login_error_pin_long">PIN must be 8 digits or fewer.</string>
+    <string name="login_error_invalid_credentials">Invalid Cashier ID or PIN.</string>
+    <string name="login_error_account_unavailable">This cashier account is unavailable.</string>
+    <string name="login_error_connection_unavailable">Cannot reach Kurt &amp; Jambo Owner right now.</string>
+    <string name="login_error_auth_unavailable">Owner authentication is not configured yet. Real credentials require Owner integration.</string>
+    <string name="login_session_expired">Your session expired. Please sign in again.</string>
+    <string name="login_session_invalid">Your session is no longer valid. Please sign in again.</string>
+
+    <string name="logout_action">Logout</string>
+    <string name="logout_dialog_title">Sign Out?</string>
+    <string name="logout_dialog_message">You will return to the login screen and your active cashier session will be cleared from this device.</string>
+    <string name="logout_confirm_action">Sign Out</string>
+
+    <string name="session_badge_debug">Debug Preview &#8226; Not Production</string>
+    <string name="session_badge_owner">Owner Verified</string>
+    <string name="session_id_prefix">ID: %1$s</string>
+    <string name="session_sync_blocked_note">Development preview sessions cannot authorize Owner synchronization.</string>
+
+    <!-- Batch 1 Foundation Screens (Honest Placeholders) -->
+    <string name="sales_title">Sales Terminal</string>
+    <string name="sales_summary_label">Catalog &amp; POS Workspace</string>
+    <string name="sales_summary_subtitle">Batch 1 visual foundation active</string>
+    <string name="sales_empty_title">Product Catalog Pending</string>
+    <string name="sales_empty_message">The Kurt &amp; Jambo menu grid, live search, categories, and cart additions will be implemented in Batch 3.</string>
+    <string name="sales_chip_all">All</string>
+    <string name="sales_chip_food">Food</string>
+    <string name="sales_chip_drinks">Drinks</string>
+    <string name="sales_chip_desserts">Desserts</string>
+
+    <string name="cart_title">Your Cart</string>
+    <string name="cart_empty_title">Cart Engine Not Yet Active</string>
+    <string name="cart_empty_message">Quantity controls, stock validation, and integer minor-unit ETB totals will be implemented in Batch 4.</string>
+    <string name="cart_button_browse">Go to Sales</string>
+
+    <string name="orders_title">Sales History</string>
+    <string name="orders_empty_title">No Transactions Recorded</string>
+    <string name="orders_empty_message">Offline-first sale records, date filtering, search, and receipt previews will be implemented in Batches 5 and 6.</string>
+
+    <string name="sync_title">Owner Sync</string>
+    <string name="sync_status_card_title">Kurt &amp; Jambo Owner</string>
+    <string name="sync_status_disconnected">Disconnected &#8226; Contract Pending</string>
+    <string name="sync_status_detail">Owner pairing, API contract, and authenticated synchronization will be wired in Batch 7.</string>
+
+    <string name="profile_title">Profile &amp; Sync</string>
+    <string name="profile_role_label">Cashier Workspace</string>
+    <string name="profile_shift_inactive">Sign-In Pending</string>
+    <string name="profile_detail_message">Cashier authentication (Batch 2), shift details, printer configuration, and localization settings (Batch 8) will appear here.</string>
+    <string name="profile_printer_title">Thermal Printer</string>
+    <string name="profile_printer_status">Not Configured</string>
+    <string name="profile_design_system_title">Design System Tokens</string>
+    <string name="profile_design_system_subtitle">Official brand palette locked (dynamic color off)</string>
+
+    <!-- Batch 3 Sales Screen & Local Product Catalog -->
+    <string name="sales_greeting">Hello, %1$s</string>
+    <string name="sales_greeting_fallback">Hello, Cashier</string>
+    <string name="sales_greeting_subtitle">Ready to serve today</string>
+    <string name="sales_today_summary_title">Today\'s Sales</string>
+    <string name="sales_summary_tx_count_zero">0 local sales recorded</string>
+    <string name="sales_summary_tx_count_one">1 local sale recorded</string>
+    <string name="sales_summary_tx_count_many">%1$d local sales recorded</string>
+    <string name="sales_offline_browsing_badge">Local Catalog</string>
+    <string name="sales_debug_sample_banner">Debug sample catalog • Not production data</string>
+    <string name="sales_debug_load_samples">Load Sample Menu</string>
+    <string name="sales_debug_clear_samples">Clear Sample Menu</string>
+
+    <string name="sales_empty_catalog_title">No Products in Catalog</string>
+    <string name="sales_empty_catalog_message">Your local product catalog is empty. Products will appear here once synced from Kurt &amp; Jambo Owner.</string>
+    <string name="sales_empty_search_title">No Matching Products</string>
+    <string name="sales_empty_search_message">No products matched \"%1$s\". Try a different name, code, or clear your search.</string>
+    <string name="sales_empty_category_title">No Items in %1$s</string>
+    <string name="sales_empty_category_message">This category currently has no products assigned.</string>
+    <string name="sales_clear_search">Clear Search</string>
+    <string name="sales_show_all_categories">View All Items</string>
+    <string name="sales_error_title">Unable to Load Catalog</string>
+    <string name="sales_error_message">Could not read the local product catalog right now. Please try again.</string>
+
+    <string name="sales_filter_sheet_title">Catalog Filters</string>
+    <string name="sales_filter_available_only">Available items only</string>
+    <string name="sales_filter_available_hint">Hide unavailable or out-of-stock products</string>
+    <string name="sales_filter_done">Done</string>
+    <string name="cd_clear_search">Clear search</string>
+
+    <string name="product_unavailable_badge">Unavailable</string>
+    <string name="product_out_of_stock_badge">Out of Stock</string>
+    <string name="product_in_stock_badge">Available</string>
+    <string name="product_low_stock_badge">%1$d left</string>
+    <string name="product_code_label">Code: %1$s</string>
+    <string name="product_add_to_cart">Add to Cart</string>
+    <string name="product_add_button_cd">Add %1$s to cart</string>
+    <string name="product_unavailable_button_cd">%1$s is unavailable</string>
+    <string name="product_added_feedback">Added %1$s (%2$d in cart)</string>
+    <string name="product_unavailable_feedback">%1$s is currently unavailable</string>
+    <string name="product_preview_close_cd">Close product preview</string>
+
+    <string name="cart_items_count_one">1 item in cart</string>
+    <string name="cart_items_count_many">%1$d items in cart</string>
+    <string name="cart_bridge_note">Batch 3 cart foundation active. Quantity controls, tax calculation, and checkout will be implemented in Batch 4.</string>
+    <string name="cart_clear_preview_items">Clear Items</string>
+</resources>
+
