@@ -170,6 +170,7 @@ interface StaffShiftDao {
     ) p ON p.saleId = s.saleId
     WHERE s.businessId = :businessId
       AND s.cashierId = :cashierId
+      AND s.sessionSource = :sessionSource
       AND s.saleStatus IN ('COMPLETED_LOCAL', 'PENDING_OWNER_SYNC', 'ACCEPTED_BY_OWNER', 'REJECTED_BY_OWNER')
       AND (:includeDebugPreview = 1 OR s.syncStatus != 'BLOCKED_DEBUG_PREVIEW')
       AND s.createdAtEpochMs >= :startedAtEpochMs
@@ -179,6 +180,7 @@ interface StaffShiftDao {
   fun observeShiftSalesSummary(
     businessId: String,
     cashierId: String,
+    sessionSource: String,
     startedAtEpochMs: Long,
     endedAtEpochMs: Long?,
     includeDebugPreview: Boolean,
@@ -203,6 +205,7 @@ interface StaffShiftDao {
     ) p ON p.saleId = s.saleId
     WHERE s.businessId = :businessId
       AND s.cashierId = :cashierId
+      AND s.sessionSource = :sessionSource
       AND s.saleStatus IN ('COMPLETED_LOCAL', 'PENDING_OWNER_SYNC', 'ACCEPTED_BY_OWNER', 'REJECTED_BY_OWNER')
       AND (:includeDebugPreview = 1 OR s.syncStatus != 'BLOCKED_DEBUG_PREVIEW')
       AND s.createdAtEpochMs >= :startedAtEpochMs
@@ -212,6 +215,7 @@ interface StaffShiftDao {
   suspend fun getShiftSalesSummary(
     businessId: String,
     cashierId: String,
+    sessionSource: String,
     startedAtEpochMs: Long,
     endedAtEpochMs: Long?,
     includeDebugPreview: Boolean,

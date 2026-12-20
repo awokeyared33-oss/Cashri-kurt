@@ -20,6 +20,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.BarChart
 import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.Person
 import androidx.compose.material.icons.rounded.PlayArrow
@@ -87,6 +88,7 @@ fun ProfileScreen(
   onDismissLogoutDialog: () -> Unit,
   onConfirmLogout: () -> Unit,
   modifier: Modifier = Modifier,
+  onOpenReports: (() -> Unit)? = null,
 ) {
   val session = uiState.activeSession
 
@@ -423,6 +425,53 @@ fun ProfileScreen(
                 )
               }
               ShiftHistoryItemRow(summary = summary)
+            }
+          }
+        }
+
+        if (onOpenReports != null) {
+          KJInfoCard(modifier = Modifier.testTag("profile_reports_card")) {
+            Row(
+              modifier = Modifier.fillMaxWidth(),
+              verticalAlignment = Alignment.CenterVertically,
+              horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+              Row(
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier.weight(1f),
+              ) {
+                Box(
+                  modifier = Modifier
+                    .size(38.dp)
+                    .clip(RoundedCornerShape(KJCornerRadius.Small))
+                    .background(KJColors.LightBlue),
+                  contentAlignment = Alignment.Center,
+                ) {
+                  Icon(
+                    imageVector = Icons.Rounded.BarChart,
+                    contentDescription = null,
+                    tint = KJColors.PrimaryBlue,
+                    modifier = Modifier.size(20.dp),
+                  )
+                }
+                Spacer(modifier = Modifier.width(KJSpacing.Md))
+                Column {
+                  Text(
+                    text = stringResource(R.string.reports_entry_card_title),
+                    style = MaterialTheme.typography.titleSmall.copy(color = KJColors.DeepNavy),
+                  )
+                  Text(
+                    text = stringResource(R.string.reports_entry_card_subtitle),
+                    style = MaterialTheme.typography.bodySmall,
+                  )
+                }
+              }
+              TextButton(
+                onClick = onOpenReports,
+                modifier = Modifier.testTag("profile_open_reports_button"),
+              ) {
+                Text(stringResource(R.string.reports_entry_open_action))
+              }
             }
           }
         }

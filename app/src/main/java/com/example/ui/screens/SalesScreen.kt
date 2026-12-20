@@ -50,7 +50,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalResources
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
@@ -108,25 +108,25 @@ fun SalesScreen(
   onClearDebugSamples: () -> Unit = {},
   onOpenProductDetails: ((CatalogProduct) -> Unit)? = null,
 ) {
-  val context = LocalContext.current
+  val resources = LocalResources.current
   val snackbarHostState = remember { SnackbarHostState() }
   val formattedDate = remember {
     SimpleDateFormat("MMM d, yyyy", Locale.getDefault()).format(Date())
   }
 
-  LaunchedEffect(feedbackEvents) {
+  LaunchedEffect(feedbackEvents, resources) {
     feedbackEvents.collect { event ->
       val message = when (event) {
-        is SalesFeedbackEvent.ProductAdded -> context.getString(
+        is SalesFeedbackEvent.ProductAdded -> resources.getString(
           R.string.product_added_feedback,
           event.productName,
           event.newQuantity,
         )
-        is SalesFeedbackEvent.ProductUnavailable -> context.getString(
+        is SalesFeedbackEvent.ProductUnavailable -> resources.getString(
           R.string.product_unavailable_feedback,
           event.productName,
         )
-        SalesFeedbackEvent.BusinessMismatch -> context.getString(
+        SalesFeedbackEvent.BusinessMismatch -> resources.getString(
           R.string.sales_error_message,
         )
       }

@@ -1,7 +1,7 @@
 # Kurt & Jambo Cashier — Master Project Status
 
 **Last Updated:** 2026-12-20  
-**Current Completed Batch:** Batch 8 — Staff Management, Cashier Access Control, Shift Operations & Operational Security (Local Groundwork & Fail-Closed Controls Complete; Live Owner Policies Blocked on `KJ-BLK-001`, Printer Blocked on `KJ-BLK-002`)
+**Current Completed Batch:** Batch 10 (Final) — Final Application Audit, Defect Remediation, Security Verification, Performance Optimization & Release Readiness (Local Source Complete; External Blockers Open: `KJ-BLK-001`, `KJ-BLK-002`, `KJ-CFG-004`, `KJ-VIS-001`)
 
 | Batch | Scope | Status | Evidence |
 | --- | --- | --- | --- |
@@ -14,5 +14,5 @@
 | Batch 6 | Transaction History & Transaction Details | Complete (Verified) | `:app:assembleDebug` (26M / 26,772,399 bytes), `:app:compileReleaseKotlin` & `:app:lintVitalRelease` passed; `:app:testDebugUnitTest --rerun` passed (79/79); `KURT_JAMBO_CASHIER_BATCH_6_IMPLEMENTATION_REPORT.md` |
 | Batch 7 | Owner Pairing, Verification & Offline Sync | Groundwork Complete / Live Sync Blocked (`KJ-BLK-001`) | `:app:assembleDebug` (26M / 27,050,534 bytes), `:app:compileReleaseKotlin` & `:app:compileReleaseJavaWithJavac` passed; `:app:testDebugUnitTest --rerun` passed (96/96); 0 lint errors in Batch 7 files; `KURT_JAMBO_CASHIER_BATCH_7_IMPLEMENTATION_REPORT.md` |
 | Batch 8 | Staff, Access Control, Shifts & Profile Security | Local Groundwork Complete / Live Policies Blocked (`KJ-BLK-001`), Printer Blocked (`KJ-BLK-002`) | `:app:assembleDebug` (26M / 27,063,062 bytes), `:app:compileReleaseKotlin` & `:app:compileReleaseJavaWithJavac` passed; `:app:testDebugUnitTest --rerun` passed (108/108); Room v3→v4 `MIGRATION_3_4` verified; 0 lint findings in Batch 8 files; `KURT_JAMBO_CASHIER_BATCH_8_IMPLEMENTATION_REPORT.md` |
-| Batch 9 | Full Integration & Visual Polish | Pending | Not started |
-| Batch 10 | Final Verification & Release Reports | Pending | Not started |
+| Batch 9 | Advanced Reporting, Sales Analytics, Product Performance & POS Operations | Complete (Offline-First Verified) / Live Policies Blocked (`KJ-BLK-001`), Printer Blocked (`KJ-BLK-002`) | `compile_applet` (27,277,938 bytes, +214,876 B vs Batch 8), `:app:compileReleaseKotlin` & `:app:compileReleaseJavaWithJavac` passed; `:app:testDebugUnitTest` passed (118/118); Room stays v4; 0 lint errors/warnings in Batch 9 & shift files (2 Hints); `KURT_JAMBO_CASHIER_BATCH_9_IMPLEMENTATION_REPORT.md` |
+| Batch 10 | Final Audit, Remediation, Security, Performance & Release Readiness | Complete (Local Source Ready) / External Blockers Open (`KJ-BLK-001`, `KJ-BLK-002`, `KJ-CFG-004`, `KJ-VIS-001`) | `compile_applet` (27,277,938 B), `:app:compileReleaseKotlin` & `:app:compileReleaseJavaWithJavac` passed; `:app:testDebugUnitTest --rerun` passed (125/125); `:app:lintDebug` passed (0 errors, 0 hints, 81 warnings); `v1→v4` SQLite migration verified; `KURT_JAMBO_CASHIER_FINAL_RELEASE_READINESS_REPORT.md` |

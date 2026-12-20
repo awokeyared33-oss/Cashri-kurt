@@ -14,6 +14,7 @@ import com.example.data.local.KurtJamboDatabase
 import com.example.data.local.RoomCatalogRepository
 import com.example.data.local.RoomSalesSummaryRepository
 import com.example.data.payment.RoomSaleRepository
+import com.example.data.reporting.RoomReportingRepository
 import com.example.data.security.KeystoreOwnerPairingStorage
 import com.example.data.security.KeystoreSessionStorage
 import com.example.data.staff.RoomStaffAndShiftRepository
@@ -52,6 +53,7 @@ class MainActivity : ComponentActivity() {
       isDebugBuild = BuildConfig.DEBUG,
     )
     val transactionHistoryRepository = RoomTransactionHistoryRepository(database.saleDao())
+    val reportingRepository = RoomReportingRepository(database.reportingDao())
     val ownerPairingStorage = KeystoreOwnerPairingStorage(applicationContext)
     val ownerSyncCoordinator = RoomOwnerSyncCoordinator(
       saleDao = database.saleDao(),
@@ -79,6 +81,7 @@ class MainActivity : ComponentActivity() {
           cartRepository = cartRepository,
           saleFinalizer = saleRepository,
           transactionHistoryRepository = transactionHistoryRepository,
+          reportingRepository = reportingRepository,
           ownerSyncCoordinator = ownerSyncCoordinator,
           staffAndShiftRepository = staffAndShiftRepository,
         )

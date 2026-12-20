@@ -29,6 +29,7 @@ abstract class KurtJamboDatabase : RoomDatabase() {
   abstract fun cartDao(): CartDao
   abstract fun saleDao(): SaleDao
   abstract fun staffShiftDao(): StaffShiftDao
+  abstract fun reportingDao(): ReportingDao
 
   companion object {
     const val DATABASE_NAME = "kurt_jambo_cashier.db"

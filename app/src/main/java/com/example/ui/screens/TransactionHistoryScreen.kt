@@ -26,6 +26,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ReceiptLong
+import androidx.compose.material.icons.rounded.BarChart
 import androidx.compose.material.icons.rounded.CalendarToday
 import androidx.compose.material.icons.rounded.ChevronRight
 import androidx.compose.material.icons.rounded.Close
@@ -41,6 +42,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -107,6 +109,7 @@ fun TransactionHistoryScreen(
   onLoadMore: () -> Unit,
   onRetry: () -> Unit,
   modifier: Modifier = Modifier,
+  onOpenReports: (() -> Unit)? = null,
 ) {
   val currency = uiState.summary.currencyConfig.code
 
@@ -153,10 +156,24 @@ fun TransactionHistoryScreen(
           title = stringResource(R.string.history_title),
           subtitle = stringResource(R.string.history_subtitle_local),
           trailingContent = {
-            KJStatusIndicator(
-              label = uiState.activeDateLabel,
-              tone = KJStatusTone.INFO,
-            )
+            Row(verticalAlignment = Alignment.CenterVertically) {
+              if (onOpenReports != null) {
+                IconButton(
+                  onClick = onOpenReports,
+                  modifier = Modifier.testTag("history_open_reports_button"),
+                ) {
+                  Icon(
+                    imageVector = Icons.Rounded.BarChart,
+                    contentDescription = stringResource(R.string.reports_open_cd),
+                    tint = KJColors.PrimaryBlue,
+                  )
+                }
+              }
+              KJStatusIndicator(
+                label = uiState.activeDateLabel,
+                tone = KJStatusTone.INFO,
+              )
+            }
           },
         )
       }
@@ -747,10 +764,10 @@ private fun CustomDateRangeDialog(
 ) {
   val context = LocalContext.current
   var startEpochMs by remember(initialStartEpochMs) {
-    mutableStateOf(TransactionDateBoundary.startOfLocalDay(initialStartEpochMs))
+    mutableLongStateOf(TransactionDateBoundary.startOfLocalDay(initialStartEpochMs))
   }
   var endEpochMs by remember(initialEndEpochMs) {
-    mutableStateOf(TransactionDateBoundary.startOfLocalDay(initialEndEpochMs))
+    mutableLongStateOf(TransactionDateBoundary.startOfLocalDay(initialEndEpochMs))
   }
 
   val openPicker: (Long, (Long) -> Unit) -> Unit = { currentEpoch, onPicked ->

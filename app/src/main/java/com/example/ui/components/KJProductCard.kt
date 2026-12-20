@@ -33,6 +33,7 @@ import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalResources
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
@@ -61,13 +62,14 @@ private val drawableIdCache = ConcurrentHashMap<String, Int>()
 @Composable
 fun rememberProductDrawableResId(imageResName: String?): Int {
   val context = LocalContext.current
-  return remember(imageResName, context.packageName) {
+  val resources = LocalResources.current
+  return remember(imageResName, context.packageName, resources) {
     if (imageResName.isNullOrBlank()) {
       0
     } else {
       val cacheKey = "${context.packageName}:$imageResName"
       drawableIdCache.getOrPut(cacheKey) {
-        context.resources.getIdentifier(imageResName, "drawable", context.packageName)
+        resources.getIdentifier(imageResName, "drawable", context.packageName)
       }
     }
   }

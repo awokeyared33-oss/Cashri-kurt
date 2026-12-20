@@ -104,6 +104,7 @@ class RoomStaffAndShiftRepository(
           dao.observeShiftSalesSummary(
             businessId = activeShift.businessId,
             cashierId = activeShift.cashierId,
+            sessionSource = activeShift.sessionSource.name,
             startedAtEpochMs = activeShift.startedAtEpochMs,
             endedAtEpochMs = activeShift.endedAtEpochMs,
             includeDebugPreview = includeDebug,
@@ -138,6 +139,7 @@ class RoomStaffAndShiftRepository(
         val agg = dao.getShiftSalesSummary(
           businessId = shift.businessId,
           cashierId = shift.cashierId,
+          sessionSource = shift.sessionSource.name,
           startedAtEpochMs = shift.startedAtEpochMs,
           endedAtEpochMs = shift.endedAtEpochMs,
           includeDebugPreview = shift.isDebugPreviewShift,

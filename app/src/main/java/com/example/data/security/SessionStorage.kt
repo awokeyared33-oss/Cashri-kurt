@@ -8,6 +8,7 @@ import com.example.domain.auth.CashierSession
 import com.example.domain.auth.SessionSource
 import org.json.JSONObject
 import java.security.KeyStore
+import java.util.Arrays
 import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
@@ -49,8 +50,9 @@ class KeystoreSessionStorage(
   private val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
 
   override fun save(session: CashierSession) {
+    var payload: ByteArray? = null
     try {
-      val payload = encodeSession(session).toByteArray(Charsets.UTF_8)
+      payload = encodeSession(session).toByteArray(Charsets.UTF_8)
       val cipher = Cipher.getInstance(TRANSFORMATION)
       cipher.init(Cipher.ENCRYPT_MODE, getOrCreateSecretKey())
       val iv = cipher.iv
@@ -62,23 +64,31 @@ class KeystoreSessionStorage(
     } catch (_: Exception) {
       // Fail closed: avoid leaving partially written or plaintext session records
       clear()
+    } finally {
+      payload?.let { Arrays.fill(it, 0.toByte()) }
     }
   }
 
   override fun load(): CashierSession? {
     val ivEncoded = prefs.getString(KEY_IV, null) ?: return null
     val payloadEncoded = prefs.getString(KEY_PAYLOAD, null) ?: return null
+    var plainBytes: ByteArray? = null
     return try {
       val iv = Base64.decode(ivEncoded, Base64.NO_WRAP)
       val ciphertext = Base64.decode(payloadEncoded, Base64.NO_WRAP)
       val cipher = Cipher.getInstance(TRANSFORMATION)
       val key = getOrCreateSecretKey()
       cipher.init(Cipher.DECRYPT_MODE, key, GCMParameterSpec(GCM_TAG_LENGTH_BITS, iv))
-      val plainBytes = cipher.doFinal(ciphertext)
-      decodeSession(String(plainBytes, Charsets.UTF_8))
+      plainBytes = cipher.doFinal(ciphertext)
+      decodeSession(String(plainBytes, Charsets.UTF_8)) ?: run {
+        clear()
+        null
+      }
     } catch (_: Exception) {
       clear()
       null
+    } finally {
+      plainBytes?.let { Arrays.fill(it, 0.toByte()) }
     }
   }
 

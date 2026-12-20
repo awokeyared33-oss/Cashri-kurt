@@ -35,6 +35,7 @@ import com.example.data.history.TransactionHistoryRepository
 import com.example.data.local.CatalogRepository
 import com.example.data.local.SalesSummaryRepository
 import com.example.data.payment.SaleFinalizerRepository
+import com.example.data.reporting.ReportingRepository
 import com.example.data.staff.StaffAndShiftRepository
 import com.example.data.sync.OwnerSyncCoordinator
 import com.example.domain.auth.CashierSession
@@ -72,15 +73,25 @@ import com.example.ui.components.KJBrandHeader
 import com.example.ui.components.KJCustomBottomNavigation
 import com.example.ui.components.KJLoadingIndicator
 import com.example.ui.components.KJReceiptPreviewDialog
+import com.example.domain.reporting.CashierPerformancePage
+import com.example.domain.reporting.ProductPerformancePage
+import com.example.domain.reporting.ProductPerformanceSort
+import com.example.domain.reporting.ReportExportTransactionRow
+import com.example.domain.reporting.SalesPeriodSummary
+import com.example.domain.reporting.SalesTrendReport
+import com.example.domain.reporting.ShiftPerformancePage
+import com.example.domain.reporting.TrendGranularity
 import com.example.ui.history.TransactionDetailsViewModel
 import com.example.ui.history.TransactionHistoryViewModel
 import com.example.ui.profile.ProfileViewModel
+import com.example.ui.reporting.ReportsViewModel
 import com.example.ui.sales.SalesViewModel
 import com.example.ui.screens.CartScreen
 import com.example.ui.screens.CheckoutScreen
 import com.example.ui.screens.LoginScreen
 import com.example.ui.screens.ProductDetailsScreen
 import com.example.ui.screens.ProfileScreen
+import com.example.ui.screens.ReportsScreen
 import com.example.ui.screens.SaleSuccessScreen
 import com.example.ui.screens.SalesScreen
 import com.example.ui.screens.SyncScreen
@@ -88,6 +99,7 @@ import com.example.ui.screens.TransactionDetailsScreen
 import com.example.ui.screens.TransactionHistoryScreen
 import com.example.ui.sync.SyncViewModel
 import com.example.ui.theme.KJColors
+import java.util.TimeZone
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flowOf
 
@@ -211,6 +223,49 @@ private object EmptyStaffAndShiftRepository : StaffAndShiftRepository {
     ShiftActionResult.Failure(ShiftActionError.PERSISTENCE_FAILED, "Shift storage is not configured.")
 }
 
+private object EmptyReportingRepository : ReportingRepository {
+  override suspend fun getPeriodSummary(
+    businessId: String,
+    dateRange: ResolvedDateRange,
+  ): SalesPeriodSummary = SalesPeriodSummary()
+
+  override suspend fun getSalesTrend(
+    businessId: String,
+    dateRange: ResolvedDateRange,
+    granularity: TrendGranularity,
+    timeZone: TimeZone,
+    maxSourceRows: Int,
+  ): SalesTrendReport = SalesTrendReport(granularity = granularity)
+
+  override suspend fun getProductPerformance(
+    businessId: String,
+    dateRange: ResolvedDateRange,
+    sort: ProductPerformanceSort,
+    limit: Int,
+    offset: Int,
+  ): ProductPerformancePage = ProductPerformancePage()
+
+  override suspend fun getCashierPerformance(
+    businessId: String,
+    dateRange: ResolvedDateRange,
+    limit: Int,
+    offset: Int,
+  ): CashierPerformancePage = CashierPerformancePage()
+
+  override suspend fun getShiftPerformance(
+    businessId: String,
+    dateRange: ResolvedDateRange,
+    limit: Int,
+    offset: Int,
+  ): ShiftPerformancePage = ShiftPerformancePage()
+
+  override suspend fun getTransactionsForExport(
+    businessId: String,
+    dateRange: ResolvedDateRange,
+    limit: Int,
+  ): Pair<List<ReportExportTransactionRow>, Boolean> = emptyList<ReportExportTransactionRow>() to false
+}
+
 /**
  * Top-level authenticated/unauthenticated gate for Kurt & Jambo Cashier.
  * Ensures the protected cashier workspace is NEVER rendered before authentication succeeds.
@@ -225,6 +280,7 @@ fun KJAppRoot(
   cartRepository: CartRepository? = null,
   saleFinalizer: SaleFinalizerRepository? = null,
   transactionHistoryRepository: TransactionHistoryRepository? = null,
+  reportingRepository: ReportingRepository? = null,
   ownerSyncCoordinator: OwnerSyncCoordinator? = null,
   staffAndShiftRepository: StaffAndShiftRepository? = null,
   receiptPrinter: ReceiptPrinter = UnconfiguredReceiptPrinter,
@@ -292,6 +348,7 @@ fun KJAppRoot(
         cartRepository = cartRepository,
         saleFinalizer = saleFinalizer,
         transactionHistoryRepository = transactionHistoryRepository,
+        reportingRepository = reportingRepository,
         ownerSyncCoordinator = ownerSyncCoordinator,
         staffAndShiftRepository = staffAndShiftRepository,
         receiptPrinter = receiptPrinter,
@@ -319,6 +376,7 @@ fun KJAppShell(
   cartRepository: CartRepository? = null,
   saleFinalizer: SaleFinalizerRepository? = null,
   transactionHistoryRepository: TransactionHistoryRepository? = null,
+  reportingRepository: ReportingRepository? = null,
   ownerSyncCoordinator: OwnerSyncCoordinator? = null,
   staffAndShiftRepository: StaffAndShiftRepository? = null,
   receiptPrinter: ReceiptPrinter = UnconfiguredReceiptPrinter,
@@ -328,6 +386,7 @@ fun KJAppShell(
   val effectiveSummaryRepo = salesSummaryRepository ?: EmptySalesSummaryRepository
   val effectiveCartRepo = remember(cartRepository) { cartRepository ?: InMemoryCartRepository() }
   val effectiveHistoryRepo = transactionHistoryRepository ?: EmptyTransactionHistoryRepository
+  val effectiveReportingRepo = reportingRepository ?: EmptyReportingRepository
   val effectiveSyncCoordinator = ownerSyncCoordinator ?: EmptyOwnerSyncCoordinator
   val effectiveStaffShiftRepo = staffAndShiftRepository ?: EmptyStaffAndShiftRepository
 
@@ -357,6 +416,7 @@ fun KJAppShell(
   var activeProductDetails by remember(activeSession?.sessionId) { mutableStateOf<CatalogProduct?>(null) }
   var isCheckoutVisible by remember(activeSession?.sessionId) { mutableStateOf(false) }
   var activeTransactionSaleId by remember(activeSession?.sessionId) { mutableStateOf<String?>(null) }
+  var isReportsVisible by remember(activeSession?.sessionId) { mutableStateOf(false) }
 
   val backStackEntry by navController.currentBackStackEntryAsState()
   val currentDestination = KJDestination.fromRoute(backStackEntry?.destination?.route)
@@ -364,6 +424,7 @@ fun KJAppShell(
   val navigateToTab: (KJDestination) -> Unit = { destination ->
     activeProductDetails = null
     activeTransactionSaleId = null
+    isReportsVisible = false
     if (isCheckoutVisible) {
       isCheckoutVisible = false
       if (checkoutUiState.completedSale != null) {
@@ -387,10 +448,11 @@ fun KJAppShell(
       .background(KJColors.Background),
     containerColor = KJColors.Background,
     contentWindowInsets = WindowInsets(0, 0, 0, 0),
-  ) { _ ->
+  ) { innerPadding ->
     Box(
       modifier = Modifier
         .fillMaxSize()
+        .padding(innerPadding)
         .background(KJColors.Background),
     ) {
       NavHost(
@@ -473,6 +535,7 @@ fun KJAppShell(
             onTransactionClick = { saleId -> activeTransactionSaleId = saleId },
             onLoadMore = historyViewModel::onLoadMore,
             onRetry = historyViewModel::onRetry,
+            onOpenReports = { isReportsVisible = true },
           )
         }
         composable(KJDestination.ROUTE_SYNC) {
@@ -527,6 +590,7 @@ fun KJAppShell(
               profileViewModel.onDismissLogoutDialog()
               onLogoutConfirmed?.invoke()
             },
+            onOpenReports = { isReportsVisible = true },
           )
         }
       }
@@ -663,7 +727,40 @@ fun KJAppShell(
         }
       }
 
-      if (activeProductDetails == null && !isCheckoutVisible && activeTransactionSaleId == null) {
+      // Full-screen Batch 9 Reports & Analytics overlay (hides bottom nav while active)
+      if (isReportsVisible) {
+        val reportsViewModel: ReportsViewModel = viewModel(
+          key = "reports_vm_${activeSession?.sessionId ?: "anonymous"}",
+          factory = ReportsViewModel.Factory(
+            repository = effectiveReportingRepo,
+            activeSession = activeSession,
+          ),
+        )
+        val reportsUiState by reportsViewModel.uiState.collectAsStateWithLifecycle()
+        ReportsScreen(
+          uiState = reportsUiState,
+          onBack = { isReportsVisible = false },
+          onSectionSelected = reportsViewModel::onSectionSelected,
+          onDatePresetSelected = reportsViewModel::onDatePresetSelected,
+          onApplyCustomDateRange = reportsViewModel::onApplyCustomDateRange,
+          onDismissCustomDateDialog = reportsViewModel::onDismissCustomDateDialog,
+          onGranularitySelected = reportsViewModel::onGranularitySelected,
+          onProductSortSelected = reportsViewModel::onProductSortSelected,
+          onLoadMoreProducts = reportsViewModel::onLoadMoreProducts,
+          onLoadMoreCashiers = reportsViewModel::onLoadMoreCashiers,
+          onLoadMoreShifts = reportsViewModel::onLoadMoreShifts,
+          onRefresh = reportsViewModel::refresh,
+          onOpenExportDialog = reportsViewModel::onOpenExportDialog,
+          onDismissExportDialog = reportsViewModel::onDismissExportDialog,
+          onBuildExportPayload = reportsViewModel::buildExportPayload,
+          onExportSaveResult = reportsViewModel::onSaveResult,
+          modifier = Modifier
+            .fillMaxSize()
+            .windowInsetsPadding(WindowInsets.safeDrawing),
+        )
+      }
+
+      if (activeProductDetails == null && !isCheckoutVisible && activeTransactionSaleId == null && !isReportsVisible) {
         KJCustomBottomNavigation(
           destinations = KJDestination.entries,
           selectedDestination = currentDestination,

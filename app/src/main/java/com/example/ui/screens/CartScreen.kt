@@ -46,7 +46,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.layout.ContentScale
-import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalResources
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
@@ -107,16 +107,16 @@ fun CartScreen(
   modifier: Modifier = Modifier,
   feedbackEvents: Flow<CartFeedbackEvent> = emptyFlow(),
 ) {
-  val context = LocalContext.current
+  val resources = LocalResources.current
   val snackbarHostState = remember { SnackbarHostState() }
 
-  LaunchedEffect(feedbackEvents) {
+  LaunchedEffect(feedbackEvents, resources) {
     feedbackEvents.collect { event ->
       val msg = when (event) {
-        is CartFeedbackEvent.ItemRemoved -> context.getString(R.string.cart_feedback_removed, event.productName)
-        CartFeedbackEvent.CartCleared -> context.getString(R.string.cart_feedback_cleared)
-        is CartFeedbackEvent.PriceUpdated -> context.getString(R.string.cart_feedback_price_updated, event.productName)
-        is CartFeedbackEvent.StockLimitReached -> context.getString(R.string.cart_feedback_stock_limit, event.available)
+        is CartFeedbackEvent.ItemRemoved -> resources.getString(R.string.cart_feedback_removed, event.productName)
+        CartFeedbackEvent.CartCleared -> resources.getString(R.string.cart_feedback_cleared)
+        is CartFeedbackEvent.PriceUpdated -> resources.getString(R.string.cart_feedback_price_updated, event.productName)
+        is CartFeedbackEvent.StockLimitReached -> resources.getString(R.string.cart_feedback_stock_limit, event.available)
         is CartFeedbackEvent.ErrorMessage -> event.message
       }
       snackbarHostState.currentSnackbarData?.dismiss()

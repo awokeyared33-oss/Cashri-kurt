@@ -2,8 +2,10 @@
 <data-extraction-rules>
     <cloud-backup>
         <exclude domain="sharedpref" path="kj_secure_session_prefs.xml" />
+        <exclude domain="sharedpref" path="kj_owner_pairing_prefs.xml" />
     </cloud-backup>
     <device-transfer>
         <exclude domain="sharedpref" path="kj_secure_session_prefs.xml" />
+        <exclude domain="sharedpref" path="kj_owner_pairing_prefs.xml" />
     </device-transfer>
 </data-extraction-rules>

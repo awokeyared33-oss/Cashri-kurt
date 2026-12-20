@@ -438,5 +438,44 @@
     <string name="profile_switch_dialog_message">Your active session will be cleared immediately so the next cashier can sign in safely.</string>
     <string name="profile_switch_dialog_message_open_shift">Your open shift will remain saved safely in the database. Your active session will be cleared immediately so the next cashier can sign in.</string>
     <string name="profile_switch_confirm">Switch Cashier</string>
+
+    <!-- Batch 9 Reporting, Analytics & Export -->
+    <string name="reports_title">Reports &amp; Analytics</string>
+    <string name="reports_subtitle">Offline production sales only</string>
+    <string name="reports_open_cd">Open sales reports and analytics</string>
+    <string name="reports_entry_card_title">Sales Reports &amp; Export</string>
+    <string name="reports_entry_card_subtitle">Analytics, top products, shifts &amp; CSV export</string>
+    <string name="reports_entry_open_action">Open</string>
+    <string name="reports_period_gross_title">Gross Sales (%1$s)</string>
+    <string name="reports_tx_count_subtitle">%1$d finalized transaction(s)</string>
+    <string name="reports_kpi_avg_ticket">Avg Transaction</string>
+    <string name="reports_kpi_cash_sales">Cash Sales</string>
+    <string name="reports_kpi_pending_sync">Pending Sync</string>
+    <string name="reports_kpi_synced">Synced</string>
+    <string name="reports_trend_title">Sales Trend</string>
+    <string name="reports_trend_truncated_note">Trend capped at first %1$d finalized sales in range for lightweight memory use.</string>
+    <string name="reports_top_products_title">Best-Selling Products</string>
+    <string name="reports_cashiers_title">Sales by Cashier</string>
+    <string name="reports_shifts_title">Sales by Shift</string>
+    <string name="reports_empty_title">No Sales in This Period</string>
+    <string name="reports_empty_message">No finalized production sales were recorded for the selected date range.</string>
+    <string name="reports_empty_products_title">No Product Sales</string>
+    <string name="reports_empty_products_message">No historical sale items were recorded in this period.</string>
+    <string name="reports_empty_cashiers_title">No Cashier Activity</string>
+    <string name="reports_empty_cashiers_message">No finalized sales by cashier were found in this period.</string>
+    <string name="reports_empty_shifts_title">No Shifts Found</string>
+    <string name="reports_empty_shifts_message">No production shifts started during the selected date range.</string>
+    <string name="reports_error_title">Unable to Load Reports</string>
+    <string name="reports_load_more">Load More</string>
+    <string name="reports_debug_excluded_banner">Debug preview mode: preview sales are excluded from production reports and exports.</string>
+    <string name="reports_mixed_currency_note">Mixed currencies found. Showing primary currency %1$s (%2$d sale(s) in other currencies excluded from sums).</string>
+    <string name="reports_omitted_metrics_note">Tax breakdowns, profit/COGS/margin, refunds, voids, non-cash rails, stock deductions, and drawer reconciliation are omitted until Owner policies are configured.</string>
+    <string name="reports_export_title">Export Report</string>
+    <string name="reports_export_period_label">Period: %1$s</string>
+    <string name="reports_export_type_label">Report Type</string>
+    <string name="reports_export_format_label">Output Format</string>
+    <string name="reports_export_save_action">Save to Device</string>
+    <string name="reports_export_share_action">Share Report</string>
+    <string name="reports_export_security_note">Exports contain finalized local sales data only. No credentials, PINs, tokens, or other businesses\' records are included.</string>
 </resources>
 
