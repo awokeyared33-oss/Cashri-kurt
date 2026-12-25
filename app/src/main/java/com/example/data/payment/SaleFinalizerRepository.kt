@@ -420,6 +420,10 @@ class RoomSaleRepository(
       cartRepository.refreshFromDatabase()
 
       val finalizedDomain = toDomain(saleEntity, itemEntities, paymentEntity)
+        ?: return@withLock SaleFinalizationResult.Failure(
+          SaleFinalizationFailureReason.PERSISTENCE_FAILED,
+          "Persisted payment method is unrecognized.",
+        )
       SaleFinalizationResult.Success(
         sale = finalizedDomain,
         receipt = ReceiptDocument.fromFinalizedSale(finalizedDomain),
@@ -459,7 +463,8 @@ class RoomSaleRepository(
     sale: LocalSaleEntity,
     items: List<LocalSaleItemEntity>,
     payment: LocalPaymentEntity,
-  ): FinalizedSale {
+  ): FinalizedSale? {
+    val paymentMethod = PaymentMethod.fromCodeOrNull(payment.method) ?: return null
     val currency = CurrencyConfig(
       code = sale.currencyCode,
       fractionDigits = sale.currencyFractionDigits,
@@ -516,8 +521,7 @@ class RoomSaleRepository(
         paymentId = payment.paymentId,
         saleId = payment.saleId,
         businessId = payment.businessId,
-        method = runCatching { PaymentMethod.valueOf(payment.method) }
-          .getOrDefault(PaymentMethod.CASH),
+        method = paymentMethod,
         amountDueMinor = payment.amountDueMinor,
         amountReceivedMinor = payment.amountReceivedMinor,
         changeDueMinor = payment.changeDueMinor,

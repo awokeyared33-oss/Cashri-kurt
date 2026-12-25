@@ -365,7 +365,7 @@ class RoomReportingRepository(
     val visible = if (isTruncated) rows.take(boundedLimit) else rows
     val mapped = visible.map { r ->
       val methodLabel = r.paymentMethod?.let { code ->
-        PaymentMethod.entries.firstOrNull { it.code == code }?.displayLabel ?: code
+        PaymentMethod.fromCodeOrNull(code)?.displayLabel ?: code
       } ?: "Unknown"
       ReportExportTransactionRow(
         localReference = r.localReference,

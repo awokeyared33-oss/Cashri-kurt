@@ -247,7 +247,7 @@ class RoomTransactionHistoryRepository(
     val payment = saleDao.getPaymentsForSale(cleanBiz, sale.saleId).firstOrNull() ?: return null
     val outbox = saleDao.getOutboxEntryForSale(cleanBiz, sale.saleId)
 
-    val domainSale = toFinalizedSale(sale, items, payment)
+    val domainSale = toFinalizedSale(sale, items, payment) ?: return null
     val outboxInfo = outbox?.let {
       OutboxRecordInfo(
         status = runCatching { SyncOutboxStatus.valueOf(it.status) }.getOrDefault(SyncOutboxStatus.PENDING),
@@ -274,7 +274,7 @@ class RoomTransactionHistoryRepository(
       fractionDigits = currencyFractionDigits,
     ),
     grandTotalMinor = grandTotalMinor,
-    paymentMethod = paymentMethod?.let { code -> PaymentMethod.entries.firstOrNull { it.code == code } },
+    paymentMethod = PaymentMethod.fromCodeOrNull(paymentMethod),
     itemCount = itemCount,
     saleStatus = runCatching { SaleStatus.valueOf(saleStatus) }.getOrDefault(SaleStatus.COMPLETED_LOCAL),
     syncStatus = runCatching { SyncOutboxStatus.valueOf(syncStatus) }.getOrDefault(SyncOutboxStatus.PENDING),
@@ -295,7 +295,9 @@ class RoomTransactionHistoryRepository(
     sale: LocalSaleEntity,
     items: List<LocalSaleItemEntity>,
     payment: LocalPaymentEntity,
-  ): FinalizedSale = FinalizedSale(
+  ): FinalizedSale? {
+    val paymentMethod = PaymentMethod.fromCodeOrNull(payment.method) ?: return null
+    return FinalizedSale(
     saleId = sale.saleId,
     idempotencyKey = sale.idempotencyKey,
     localReference = sale.localReference,
@@ -350,8 +352,7 @@ class RoomTransactionHistoryRepository(
       paymentId = payment.paymentId,
       saleId = payment.saleId,
       businessId = payment.businessId,
-      method = runCatching { PaymentMethod.entries.firstOrNull { it.code == payment.method } }
-        .getOrNull() ?: PaymentMethod.CASH,
+      method = paymentMethod,
       amountDueMinor = payment.amountDueMinor,
       amountReceivedMinor = payment.amountReceivedMinor,
       changeDueMinor = payment.changeDueMinor,
@@ -363,6 +364,7 @@ class RoomTransactionHistoryRepository(
       createdAtEpochMs = payment.createdAtEpochMs,
     ),
   )
+  }
 
   private companion object {
     val FINALIZED_SALE_STATUSES = setOf(

@@ -62,6 +62,18 @@ enum class PaymentMethod(
     isAvailableInBatch5 = false,
     unavailableReason = "Customer credit requires Owner authorization policy.",
   ),
+  ;
+
+  companion object {
+    /**
+     * Strict fail-closed lookup by exact persisted Cashier [code].
+     * Never defaults unknown, blank, wrong-case, or whitespace-padded values to [CASH].
+     */
+    fun fromCodeOrNull(rawCode: String?): PaymentMethod? {
+      if (rawCode.isNullOrEmpty()) return null
+      return entries.firstOrNull { it.code == rawCode }
+    }
+  }
 }
 
 /**

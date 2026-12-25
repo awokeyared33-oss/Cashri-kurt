@@ -1,7 +1,7 @@
 # Kurt & Jambo — Cashier-Authored Owner–Cashier Integration Contract & DTO Specification (Harmonized Draft)
 
 **Document ID:** `KURT_JAMBO_CASHIER_OWNER_INTEGRATION_CONTRACT_V1_0_DRAFT`  
-**Revision:** `C3.1` (Numbering & Evidence Harmonization against authoritative Phase B records)  
+**Revision:** `C3.2` (Reconciled with reported Owner O1–O5 updates & Cashier fail-closed payment hardening; preserves authoritative Phase B controlled totals)  
 **Contract Version:** `1.0.0-draft`  
 **Status:** **`DRAFT — PENDING OWNER ROOM v12 SOURCE AUDIT (D-16) & FORMAL STAKEHOLDER SIGN-OFF (D-01–D-15)`**  
 **Phase C Authorization:** **NOT AUTHORIZED** — This draft does **NOT** authorize live pairing, networking, synchronization, transport selection, tax activation, schema migration, or commercial release.  
@@ -16,8 +16,8 @@
 
 | Side | Workspace Status | Evidence Classification |
 |---|---|---|
-| **Kurt & Jambo Cashier** | Present — directly inspected | Verified against live Kotlin source, Gradle files, manifests, backup XMLs, KSP-exported Room schemas (`4.json`, `5.json`), and C1–C2 build/test outputs. |
-| **Kurt & Jambo Owner** | **Absent — NOT in workspace** (`NO_OWNER_B2_REPORT_IN_WORKSPACE`) | **Every Owner-side fact in this document is `REPORTED — NOT DIRECTLY VERIFIED`.** Neither Owner source (`LanSecureChannel.kt`, `CatalogSyncResponse`, push/offline DTOs, `ServerSocket` framing) nor Owner Room `v12` schema JSON (`12.json`) exists here. No Owner-side verification is claimed until `D-16` is executed against the actual Owner repository. |
+| **Kurt & Jambo Cashier** | Present — directly inspected | Verified against live Kotlin source, Gradle files, manifests, backup XMLs, KSP-exported Room schemas (`4.json`, `5.json`), and build/test outputs. |
+| **Kurt & Jambo Owner** | **Absent — NOT in workspace** (`NO_OWNER_B2_REPORT_IN_WORKSPACE`) | **Every Owner-side fact in this document is `REPORTED — NOT DIRECTLY VERIFIED`.** Neither Owner source (`LanSecureChannel.kt`, `CatalogSyncResponse`, push/offline DTOs, `ServerSocket` framing, exact-money utility, transaction validator) nor Owner Room `v12` schema JSON (`12.json`) exists here. Owner O1–O5 updates (`cash`, `telebirr`, `cbe`, `credit`, `split` lowercase fail-closed payment IDs, exact-money utility, transaction validator, bounded server protections, improved device authorization/revocation, reported `86/86` regression tests) were supplied in the joint compatibility task brief only and remain unverified against Owner source until `D-16` is executed. |
 
 ### 1.2 Verified Cashier Baseline Metrics (Post-Batch C1–C3)
 
@@ -102,8 +102,8 @@ Source of truth: `KURT_JAMBO_JOINT_OWNER_CASHIER_C01_C13_MATRIX.md` (line 5), `K
 ## 4. Contract Specifications by Authoritative ID (`C01–C13`)
 
 ### 4.1 `C01` — Discovery, Pairing & Device Handshake (`MISSING` | Decision `D-04` `PENDING`)
-- **Actual Cashier Kotlin Implementation:** `OwnerPairingGateway` / `FailClosedOwnerPairingGateway`, `OwnerPairingRecord`, `OwnerPairingSnapshot` (`OwnerConnectionModels.kt:45-92,127-169`), `KeystoreOwnerPairingStorage` AES-256-GCM (`OwnerPairingStorage.kt:61-262`), `RoomOwnerSyncCoordinator.pairWithOwner` / `unpair` (`OwnerSyncEngine.kt:137-229`). Zero discovery, QR, or mDNS code.
-- **Owner Implementation:** **`REPORTED — NOT DIRECTLY VERIFIED`:** Frozen at Room `v12` with live pairing disabled; no QR/mDNS/endpoint format supplied.
+- **Actual Cashier Kotlin Implementation:** `OwnerPairingGateway` / `FailClosedOwnerPairingGateway`, `OwnerPairingRecord`, `OwnerPairingSnapshot` (`OwnerConnectionModels.kt:45-92,127-169`), `KeystoreOwnerPairingStorage` AES-256-GCM (`OwnerPairingStorage.kt:61-262`), `RoomOwnerSyncCoordinator.pairWithOwner` / `unpair` (`OwnerSyncEngine.kt:137-229`). Zero discovery, QR, or mDNS code. **`deviceId` is currently MISSING** across `OwnerPairingRecord`, `OwnerPairingRequest`, `OwnerPairingStorage`, `SaleSyncPayload`, and Room `v5`.
+- **Owner Implementation:** **`REPORTED — NOT DIRECTLY VERIFIED`:** Frozen at Room `v12` with live pairing disabled; Owner O1–O5 brief reports improved device authorization and revocation, but no QR/mDNS/endpoint format or revocation wire payload has been supplied.
 - **Proposed Wire DTO (Separate From Actual Kotlin):**
   - *Pairing Request (Cashier → Owner, proposed JSON):* `{ "contractVersion": "1.0.0", "pairingPayload": "string", "deviceId": "uuid-per-install", "deviceName": "string", "cashierId": "2..24 chars", "appVersionName": "string", "requestedAtEpochMs": 0 }`
   - *Pairing Response (Owner → Cashier, proposed JSON):* `{ "pairedBusinessId": "string", "branchId": "string|null", "pairedBusinessName": "string|null", "pairedOwnerId": "string", "pairedAtEpochMs": 0, "lastVerifiedEpochMs": 0, "expiresAtEpochMs": 0|null, "connectionToken": "REDACTED", "verificationStatus": "UNVERIFIED|VERIFIED|MISMATCH_FAILED" }`
@@ -131,8 +131,8 @@ Source of truth: `KURT_JAMBO_JOINT_OWNER_CASHIER_C01_C13_MATRIX.md` (line 5), `K
 
 ### 4.3 `C03` — Authentication, Credential Exchange & Session Lifecycle / TTL (`CONFLICT` | Decisions `D-02`, `D-03` `PENDING`)
 - **Actual Cashier Kotlin Implementation:** `FailClosedOwnerAuthRepository`, `LoginInputValidator` (PIN 4–8 digits, ID `^[A-Za-z0-9][A-Za-z0-9_-]{1,23}$`), `UnspecifiedOwnerSessionPolicy` (`maxSessionDurationMs = null`, `AuthModels.kt:37-44`), `SessionManager` (`SessionManager.kt:22-196`), `PinHashVerifier` PBKDF2-HMAC-SHA256 `120,000` iter with `CharArray` wipe (`PinHashVerifier.kt:13-94`), `KeystoreSessionStorage` (`SessionStorage.kt:46-161`).
-- **Owner Implementation:** **`REPORTED — NOT DIRECTLY VERIFIED`:** `LanSecureChannel.kt` enforces a hardcoded **15-minute session TTL**; login/refresh/revocation endpoint shapes not supplied.
-- **Conflict:** Applying a 15-minute transport TTL directly to `CashierSession.expiresAtEpochMs` would force mid-checkout logouts. `D-02` evaluates single 15-min TTL vs decoupled 3-tier TTL (channel vs cashier idle/shift vs pairing) vs short access + refresh token. `D-03` resolves online-only PIN check vs Keystore-stored salted PBKDF2 verifier hash for offline sign-in + brute-force lockout/cooldown.
+- **Owner Implementation:** **`REPORTED — NOT DIRECTLY VERIFIED`:** `LanSecureChannel.kt` enforces a hardcoded **15-minute session TTL**; Owner O1–O5 brief reports improved device authorization and revocation, but login/refresh/revocation endpoint shapes and wire codes have not been supplied.
+- **Conflict & Revocation Gap:** Applying a 15-minute transport TTL directly to `CashierSession.expiresAtEpochMs` would force mid-checkout logouts. Additionally, `BusinessIdentityVerifier` enforces `pairingRecord.isRevoked`, **but `SaleSyncAck` lacks a distinct `DeviceRevoked` / `PairingRevoked` variant** — `OwnerSyncEngine.kt` on `AuthFailed` currently sets `expiresAtEpochMs = clockMs()` instead of flipping `isRevoked = true` and clearing `connectionToken`. `D-02` evaluates single 15-min TTL vs decoupled 3-tier TTL (channel vs cashier idle/shift vs pairing) vs short access + refresh token. `D-03` resolves online-only PIN check vs Keystore-stored salted PBKDF2 verifier hash for offline sign-in + brute-force lockout/cooldown.
 
 ### 4.4 `C04` — Business Identity & Multi-Tenant Isolation (`MISSING` | Decision `D-05` `PENDING`)
 - **Actual Cashier Kotlin Implementation:** `businessId` column & index enforced on all 11 Room `v5` tables; `BusinessVerificationStatus` (`UNVERIFIED`, `VERIFIED`, `MISMATCH_FAILED`) and `BusinessIdentityVerifier` (`OwnerConnectionModels.kt:24-28,188-271`); enforced in `RoomOwnerSyncCoordinator` (`OwnerSyncEngine.kt:182-195,265-283,350-359,511-535`).
@@ -146,7 +146,7 @@ Source of truth: `KURT_JAMBO_JOINT_OWNER_CASHIER_C01_C13_MATRIX.md` (line 5), `K
 
 ### 4.5 `C05` — Money Representation, Minor-Unit Conversion & Rounding (`CONFLICT` | Decision `D-07` `PENDING`)
 - **Actual Cashier Kotlin Implementation:** **100% integer `Long` minor units** (`CurrencyConfig("ETB", 2)`), `BigInteger` intermediates, 5 `FinancialRoundingMode` values (`HALF_UP`, `HALF_EVEN`, `HALF_DOWN`, `DOWN`, `UP`); zero `Float`/`Double` in `FinancialEngine.kt` or `SaleFinalizerRepository.kt`.
-- **Owner Implementation:** **`REPORTED — NOT DIRECTLY VERIFIED`:** Owner stores money as **`Double` ETB** (`Long` minor-unit santim proposed, unapproved).
+- **Owner Implementation:** **`REPORTED — NOT DIRECTLY VERIFIED`:** Prior Phase B reports indicated Owner stored money as `Double` ETB; **Owner O1–O5 task brief reports a new exact-money utility**, but its exact representation, wire format, rounding mode, and overflow bounds are not in this workspace (`D-16` pending).
 - **Proposed Wire Standard (`D-07`, `PENDING`):** Compare `Long` integer minor units (santim, `1 ETB = 100 santim`), exact decimal string, and `Double` (unsafe for accounting). If a transition adapter converts legacy `Double` → `Long`, it must use `BigDecimal.valueOf(value)` (reject `NaN`, `Infinity`, negative, `scale() > fractionDigits` unless rounding is approved with audit log), `movePointRight(fractionDigits).toBigIntegerExact()`, and cap `<= 9_999_999_999_999L`. **Never** use `(amount * 100).toLong()`.
 - **Pending Approvals:** Wire unit, rounding mode (`HALF_UP` vs `HALF_EVEN`), currency scope (`ETB` only vs multi-currency), and max single-line/order cap.
 
@@ -180,19 +180,21 @@ Source of truth: `KURT_JAMBO_JOINT_OWNER_CASHIER_C01_C13_MATRIX.md` (line 5), `K
 ### 4.8 `C08` — Transaction Submission, DTO Schema & Idempotency (`CONFLICT` | Decision `D-12` `PENDING`)
 - **Actual Cashier Kotlin Implementation:** `SaleSyncPayload` (`23` fields) + `SaleSyncLineItemPayload` (`13` fields) (`OwnerSyncModels.kt:13-98`):
   - *Header (23 fields present in Kotlin):* `outboxId`, `saleId`, `idempotencyKey`, `businessId`, `localReference`, `cashierId`, `createdAtEpochMs`, `currencyCode`, `currencyFractionDigits`, `subtotalMinor`, `discountAmountMinor`, `taxableBaseMinor`, `taxAmountMinor`, `taxMode`, `taxRateBasisPoints`, `grandTotalMinor`, `roundingMode`, `paymentMethodCode`, `paymentAmountDueMinor`, `paymentAmountReceivedMinor`, `paymentChangeDueMinor`, `localPaymentReference`, `items[]`.
-  - *Line Item (13 fields present in Kotlin):* `saleItemId`, `productId`, `productNameSnapshot`, `productCodeSnapshot?`, `categoryNameSnapshot`, `configurationSummary`, `quantity`, `unitPriceSnapshotMinor`, `lineSubtotalMinor`, `discountAllocationMinor`, `taxAllocationMinor`, `finalLineTotalMinor`, `isTaxable`.
+  - *Line Item (13 fields present in Kotlin):* `saleItemId`, `productId`, `productNameSnapshot`, `productCodeSnapshot?` (**note:** currently hardcoded `null` in `SaleFinalizerRepository.kt:327` because `CartLineItem` omits `productCode`), `categoryNameSnapshot`, `configurationSummary`, `quantity`, `unitPriceSnapshotMinor`, `lineSubtotalMinor`, `discountAllocationMinor`, `taxAllocationMinor`, `finalLineTotalMinor`, `isTaxable`.
+  - *Payment Identifiers & Fail-Closed Hardening (C3.2):* Persisted Cashier `PaymentMethod` codes remain uppercase (`CASH`, `CARD`, `BANK_TRANSFER`, `MOBILE_MONEY`, `CREDIT`). `PaymentMethod.fromCodeOrNull(...)` now enforces exact fail-closed parsing in `SaleFinalizerRepository` and `TransactionHistoryRepository` (removing prior silent coercion to `CASH`). An isolated `OwnerPaymentMethodCodec` (`OwnerPaymentMethodCodec.kt`) models Owner's 5 lowercase wire codes without altering `SaleSyncPayload.paymentMethodCode`: only `CASH ↔ cash` and `CREDIT ↔ credit` map 1:1; `CARD`, `MOBILE_MONEY`, `BANK_TRANSFER`, `telebirr`, `cbe`, and `split` fail closed pending approval.
+  - *SQL Hardcoding & Split-Payment Hazard:* `SaleDao.kt:285`, `ReportingDao.kt:149,181,270,313`, and `StaffShiftDao.kt:181,216,267` hardcode `p.method = 'CASH'` and aggregate with `MIN(method)` per `saleId`. Enabling multi-row `split` payments without updating those queries would misclassify `cashSalesMinor`.
   - *Present in Room `v5` but omitted from current `SaleSyncPayload`:* `discountLabel`, `taxLabel`, `cashierDisplayName`, `isProvisionalReference`, `encodedSelectedOptions`.
-  - *Absent in Room `v5` `sales`:* `shiftId` (`KJ-DB-005`), `ownerReference` persistence (returned in `SaleSyncAck` but dropped in `OwnerSyncEngine.kt:385-407`), `customerId` (`0` hits), `refund*`.
-- **Owner Implementation:** **`REPORTED — NOT DIRECTLY VERIFIED`:** Transaction push/offline DTOs lack `customerId`, discount, and refund fields, and store money as `Double` ETB.
-- **Proposed Wire Additions (Separate From Actual Kotlin — Pending `D-12` / `D-09` / `D-05` / `D-14`):** `contractVersion`, `branchId?`, `isProvisionalReference`, `cashierDisplayName`, `shiftId?`, `taxPolicyType`, `taxLabel?`, `discountType`, `discountRateBps?`, `discountLabel?`, `discountAuthorizedBy?`, `encodedSelectedOptions?`, optional `customerId?` (`C12` / `D-14`), and decision on single `CASH` payment vs multi-tender `payments[]`.
-- **Required Server-Side Invariants:** Non-empty `items` with `quantity > 0`; exact line sums equal `subtotalMinor`, `discountAmountMinor`, `taxAmountMinor`, and `grandTotalMinor`; `paymentAmountDueMinor == grandTotalMinor`; `paymentAmountReceivedMinor - paymentAmountDueMinor == paymentChangeDueMinor >= 0`; strict deduplication on **`UNIQUE(businessId, idempotencyKey)`** returning `DuplicateAccepted` with original `ownerReference`.
+  - *Absent in Room `v5` `sales`:* `shiftId` (`KJ-DB-005`), `deviceId`, `ownerReference` persistence (returned in `SaleSyncAck` but dropped in `OwnerSyncEngine.kt:385-407`), `customerId` (`0` hits), `refund*`.
+- **Owner Implementation:** **`REPORTED — NOT DIRECTLY VERIFIED`:** Owner O1–O5 brief reports explicit lowercase payment identifiers **`cash`, `telebirr`, `cbe`, `credit`, `split`** (unknown values fail closed), a new **transaction validator**, and **bounded server protections**. Exact wire DTO shapes (including `customerId`, discount, refund, split breakdown, and `Double` vs exact-money serialization) remain uninspected in source (`D-16`).
+- **Proposed Wire Additions (Separate From Actual Kotlin — Pending `D-12` / `D-09` / `D-05` / `D-14`):** `contractVersion`, `branchId?`, `deviceId?`, `isProvisionalReference`, `cashierDisplayName`, `shiftId?`, `taxPolicyType`, `taxLabel?`, `discountType`, `discountRateBps?`, `discountLabel?`, `discountAuthorizedBy?`, `encodedSelectedOptions?`, optional `customerId?` (`C12` / `D-14`), and explicit decision on Owner lowercase payment wire codes + single vs multi-tender `payments[]` (`split`).
+- **Required Server-Side Invariants:** Non-empty `items` with `quantity > 0`; exact line sums equal `subtotalMinor`, `discountAmountMinor`, `taxAmountMinor`, and `grandTotalMinor`; `paymentAmountDueMinor == grandTotalMinor`; `paymentAmountReceivedMinor - paymentAmountDueMinor == paymentChangeDueMinor >= 0`; strict payment identifier validation failing closed on unknown values; strict deduplication on **`UNIQUE(businessId, idempotencyKey)`** returning `DuplicateAccepted` with original `ownerReference`. (Note: Cashier Room `v5` enforces global `UNIQUE(idempotencyKey)`, which is stricter than composite.)
 
 ### 4.9 `C09` — Offline Queue, Retry, Recovery & Conflict Resolution (`PROPOSED` | Decision `D-06` `PENDING`)
-- **Actual Cashier Kotlin Implementation (Complete Local Engine):** `sync_outbox` (`UNIQUE idempotencyKey`), `Mutex`-serialized `RoomOwnerSyncCoordinator`, crash recovery (`staleInProgressMs = 120_000L`), FIFO batch (`batchSize = 20`), pure-integer exponential backoff (`maxAttempts = 5`, `baseBackoffMs = 30_000L`, `30s → 60s → 120s → 240s → 480s`, cap `maxBackoffMs = 900_000L`), immediate batch halt on `AuthFailed`/`BusinessMismatch`, zero background polling.
+- **Actual Cashier Kotlin Implementation (Complete Local Engine):** `sync_outbox` (`UNIQUE idempotencyKey`), `Mutex`-serialized `RoomOwnerSyncCoordinator`, crash recovery (`staleInProgressMs = 120_000L`), FIFO batch (`batchSize = 20`), pure-integer exponential backoff (`maxAttempts = 5`, `baseBackoffMs = 30_000L`, `30s → 60s → 120s → 240s → 480s`, cap `maxBackoffMs = 900_000L`), immediate batch halt on `AuthFailed`/`BusinessMismatch`, zero background polling. `LocalSyncOutboxEntity.payloadSummary` is summary-only; payloads are rebuilt at upload time from immutable `sales`/`sale_items`/`payments`.
 - **Allowed Outbox Transitions (`SyncStateTransitionGuard`):** `PENDING → IN_PROGRESS | FAILED`; `IN_PROGRESS → SYNCED | FAILED | PENDING` (crash recovery); `FAILED → PENDING | IN_PROGRESS`; `SYNCED` & `BLOCKED_DEBUG_PREVIEW` are terminal.
-- **Owner Implementation:** **`REPORTED — NOT DIRECTLY VERIFIED`:** Frozen at Room `v12`, live sync disabled; batch/ack/dedup endpoint uninspected.
-- **Proposed `SaleSyncAck`:** `Accepted(ownerReference?, acceptedAtEpochMs)`, `DuplicateAccepted(ownerReference?, acceptedAtEpochMs)`, `Rejected(reason)`, `TransientFailure(reason)`, `AuthFailed(reason)`, `BusinessMismatch(reason)`.
-- **Open Operational Items (`D-06`, `PENDING`):** Single vs batch (`max 20`), manual vs opportunistic foreground trigger, timeout alignment (`120 s`), clock-skew handling (never drop legitimate offline sales for clock drift), escalation after `maxAttempts = 5`, and persisting `ack.ownerReference`.
+- **Owner Implementation:** **`REPORTED — NOT DIRECTLY VERIFIED`:** Frozen at Room `v12`, live sync disabled; Owner O1–O5 brief reports bounded server protections, but batch/ack/dedup/revocation endpoints remain uninspected.
+- **Proposed `SaleSyncAck`:** `Accepted(ownerReference?, acceptedAtEpochMs)`, `DuplicateAccepted(ownerReference?, acceptedAtEpochMs)`, `Rejected(reason)`, `TransientFailure(reason)`, `AuthFailed(reason)`, `BusinessMismatch(reason)`, plus proposed **`DeviceRevoked(reason)`** *(missing today — needed to flip `isRevoked = true` and wipe `connectionToken`)*.
+- **Open Operational Items (`D-06`, `PENDING`):** Single vs batch (`max 20`), manual vs opportunistic foreground trigger, timeout alignment (`120 s`), clock-skew handling (never drop legitimate offline sales for clock drift), escalation after `maxAttempts = 5`, persisting `ack.ownerReference`, and handling `DeviceRevoked`.
 
 ### 4.10 `C10` — Refunds, Voids & Reversals (`MISSING` | Decision `D-13` `PENDING`)
 - **Actual Cashier Kotlin Implementation:** **Not implemented** (`0` `processRefund`/`voidSale` methods); sales strictly immutable; `PROCESS_REFUND` & `VOID_FINALIZED_SALE` denied fail-closed. Only pure read-only helper `FinancialEngine.calculateCappedLineRefundMinor(...)` exists (`FinancialEngine.kt:738-764`).
@@ -239,17 +241,29 @@ CREATE INDEX IF NOT EXISTS `index_sales_businessId_shiftId` ON `sales` (`busines
 -- 2. Owner reference persistence (C08 / C09 / D-06 / D-12 ack.ownerReference):
 ALTER TABLE `sales` ADD COLUMN `ownerReference` TEXT DEFAULT NULL;
 
--- 3. Multi-branch scoping (ONLY if C04 / D-05 selects multi-branch):
+-- 3. Device identity (C01 / C08 / D-04 / D-12 — if approved for per-install auditing/revocation):
+-- ALTER TABLE `sales` ADD COLUMN `deviceId` TEXT DEFAULT NULL;
+
+-- 4. Multi-branch scoping (ONLY if C04 / D-05 selects multi-branch):
 -- ALTER TABLE `sales` ADD COLUMN `branchId` TEXT DEFAULT NULL;
 
--- 4. Catalog sync enhancements (ONLY if C06 / C07 / D-09 / D-11 approve):
-ALTER TABLE `products` ADD COLUMN `discountEligible` INTEGER NOT NULL DEFAULT 1;
--- Optional separate table: catalog_sync_metadata (catalogVersion, lastFullSyncEpochMs)
+-- 5. Explicit tax policy snapshot (ONLY if C06 / D-08 requires distinguishing ZERO_TAX vs CONFIGURED on sales):
+-- ALTER TABLE `sales` ADD COLUMN `taxPolicyType` TEXT DEFAULT NULL;
 
--- 5. Optional customerId (ONLY if C12 / D-14 selects Option B or C):
+-- 6. Catalog sync enhancements (ONLY if C06 / C07 / D-09 / D-11 approve):
+ALTER TABLE `products` ADD COLUMN `discountEligible` INTEGER NOT NULL DEFAULT 1;
+-- Optional separate table: catalog_sync_metadata (businessId, catalogVersion, lastFullSyncEpochMs)
+-- Optional cart_items.productCode snapshot to populate sale_items.productCodeSnapshot.
+-- Optional modifierGroups storage if Owner catalog supplies modifiers.
+
+-- 7. Payment identifiers & multi-tender/split strategy (C08 / D-12):
+-- Update hardcoded p.method = 'CASH' and MIN(method) queries in SaleDao, ReportingDao, StaffShiftDao
+-- before enabling 'split' or changing stored wire codes.
+
+-- 8. Optional customerId (ONLY if C12 / D-14 selects Option B or C):
 -- ALTER TABLE `sales` ADD COLUMN `customerId` TEXT DEFAULT NULL;
 
--- 6. Optional refund/void tables (ONLY if C10 / D-13 selects Option B in v1.0).
+-- 9. Optional refund/void tables (ONLY if C10 / D-13 selects Option B in v1.0).
 ```
 
 ---
