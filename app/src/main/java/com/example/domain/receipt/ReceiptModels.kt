@@ -13,6 +13,7 @@ import com.example.domain.payment.SyncOutboxStatus
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import java.util.TimeZone
 
 data class ReceiptLineItem(
   val productName: String,
@@ -55,6 +56,7 @@ data class ReceiptDocument(
   val saleStatus: SaleStatus,
   val syncStatus: SyncOutboxStatus,
   val isDebugPreviewSale: Boolean,
+  val timeZoneId: String? = null,
 ) {
   val formattedSubtotal: String
     get() = MoneyFormatter.formatMinorUnits(subtotalMinor, currencyConfig = currencyConfig)
@@ -87,11 +89,17 @@ data class ReceiptDocument(
       }
     }
 
+  internal fun resolvedTimeZone(): TimeZone =
+    timeZoneId?.let { TimeZone.getTimeZone(it) } ?: TimeZone.getDefault()
+
+  fun formatTimestamp(timeZone: TimeZone = resolvedTimeZone()): String {
+    val formatter = SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.US)
+    formatter.timeZone = timeZone
+    return formatter.format(Date(timestampEpochMs))
+  }
+
   val formattedTimestamp: String
-    get() {
-      val formatter = SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.US)
-      return formatter.format(Date(timestampEpochMs))
-    }
+    get() = formatTimestamp()
 
   companion object {
     const val DEFAULT_BRAND_NAME = "Kurt & Jambo Restaurant"
@@ -101,6 +109,7 @@ data class ReceiptDocument(
       businessDisplayName: String = DEFAULT_BRAND_NAME,
       businessAddress: String? = null,
       businessContact: String? = null,
+      timeZone: TimeZone? = null,
     ): ReceiptDocument {
       val lineItems = sale.items.map { item ->
         ReceiptLineItem(
@@ -139,6 +148,7 @@ data class ReceiptDocument(
         saleStatus = sale.saleStatus,
         syncStatus = sale.syncStatus,
         isDebugPreviewSale = sale.syncStatus == SyncOutboxStatus.BLOCKED_DEBUG_PREVIEW,
+        timeZoneId = timeZone?.id,
       )
     }
   }
@@ -151,7 +161,10 @@ data class ReceiptDocument(
 object ReceiptFormatter {
   private const val DIVIDER = "--------------------------------"
 
-  fun formatPlainText(receipt: ReceiptDocument): String = buildString {
+  fun formatPlainText(
+    receipt: ReceiptDocument,
+    timeZone: TimeZone? = null,
+  ): String = buildString {
     val currency = receipt.currencyConfig.code
     appendLine(receipt.businessDisplayName)
     receipt.businessAddress?.let { appendLine(it) }
@@ -162,7 +175,7 @@ object ReceiptFormatter {
     appendLine(DIVIDER)
     val refLabel = if (receipt.isProvisionalReference) "Local Ref (Provisional)" else "Receipt Ref"
     appendLine("$refLabel: ${receipt.localReference}")
-    appendLine("Date: ${receipt.formattedTimestamp}")
+    appendLine("Date: ${receipt.formatTimestamp(timeZone ?: receipt.resolvedTimeZone())}")
     appendLine("Cashier: ${receipt.cashierDisplayName} (${receipt.cashierId})")
     appendLine(DIVIDER)
     for (item in receipt.items) {
