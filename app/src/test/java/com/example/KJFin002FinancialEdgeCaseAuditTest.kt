@@ -109,9 +109,7 @@ class KJFin002FinancialEdgeCaseAuditTest {
     // Line B: taxable=false, discountEligible=true,    500.00 ETB ( 50_000 minor)
     // Discount: Fixed 500.00 ETB (applies solely to eligible Line B)
     // Tax: 15% EXCLUSIVE, applyAfterDiscount = true
-    // Intersection-expected: taxableBase=100_000, tax=15_000, grandTotal=115_000
-    // Current FinancialEngine: allocatedDiscount = 50_000 * 100_000 / 50_000 = 100_000
-    //   -> taxableBase=0, tax=0, grandTotal=100_000 (150.00 ETB tax undercharge if reachable!)
+    // Phase A fixed intersection math: taxableBase=100_000, tax=15_000, grandTotal=115_000
     val result = FinancialEngine.calculateOrder(
       lines = listOf(
         FinancialLineInput("A", unitPriceMinor = 100_000L, quantity = 1, currencyCode = "ETB", isTaxable = true, discountEligible = false),
@@ -129,12 +127,18 @@ class KJFin002FinancialEdgeCaseAuditTest {
     val b = result.breakdown
     assertEquals(150_000L, b.subtotalMinor)
     assertEquals(50_000L, b.discountEligibleSubtotalMinor)
+    assertEquals(0L, b.taxableAndDiscountEligibleSubtotalMinor)
     assertEquals(50_000L, b.discountAmountMinor)
     assertEquals(100_000L, b.afterDiscountMinor)
-    // Documents the exact current KJ-FIN-002 misallocation (0L instead of 100_000L):
-    assertEquals(0L, b.taxableBaseMinor)
-    assertEquals(0L, b.taxAmountMinor)
-    assertEquals(100_000L, b.grandTotalMinor)
+    assertEquals(100_000L, b.taxableBaseMinor)
+    assertEquals(15_000L, b.taxAmountMinor)
+    assertEquals(115_000L, b.grandTotalMinor)
+    assertEquals(0L, b.lineBreakdowns[0].discountAllocationMinor)
+    assertEquals(15_000L, b.lineBreakdowns[0].taxAllocationMinor)
+    assertEquals(115_000L, b.lineBreakdowns[0].finalLineTotalMinor)
+    assertEquals(50_000L, b.lineBreakdowns[1].discountAllocationMinor)
+    assertEquals(0L, b.lineBreakdowns[1].taxAllocationMinor)
+    assertEquals(0L, b.lineBreakdowns[1].finalLineTotalMinor)
   }
 
   @Test
@@ -142,8 +146,7 @@ class KJFin002FinancialEdgeCaseAuditTest {
     // Line A: taxable=true, discountEligible=false, 500.00 ETB
     // Line B: taxable=false, discountEligible=true,  500.00 ETB
     // taxableSubtotalMinor == discountEligibleSubtotalMinor == 50_000L, yet subsets share ZERO lines.
-    // Intersection-expected: taxableBase=50_000, tax(15%)=7_500, grandTotal=87_500
-    // Current FinancialEngine shortcut subtracts entire 20_000 discount from taxableBase -> 30_000.
+    // Phase A fixed intersection math: taxableBase=50_000, tax(15%)=7_500, grandTotal=87_500
     val result = FinancialEngine.calculateOrder(
       lines = listOf(
         FinancialLineInput("A", unitPriceMinor = 50_000L, quantity = 1, currencyCode = "ETB", isTaxable = true, discountEligible = false),
@@ -157,10 +160,11 @@ class KJFin002FinancialEdgeCaseAuditTest {
       ),
     ) as FinancialCalculationResult.Success
 
+    assertEquals(0L, result.breakdown.taxableAndDiscountEligibleSubtotalMinor)
     assertEquals(80_000L, result.breakdown.afterDiscountMinor)
-    assertEquals(30_000L, result.breakdown.taxableBaseMinor) // Misallocated; expected 50_000L
-    assertEquals(4_500L, result.breakdown.taxAmountMinor)    // Misallocated; expected 7_500L
-    assertEquals(84_500L, result.breakdown.grandTotalMinor)  // Misallocated; expected 87_500L
+    assertEquals(50_000L, result.breakdown.taxableBaseMinor)
+    assertEquals(7_500L, result.breakdown.taxAmountMinor)
+    assertEquals(87_500L, result.breakdown.grandTotalMinor)
   }
 
   @Test
@@ -168,10 +172,9 @@ class KJFin002FinancialEdgeCaseAuditTest {
     // A: taxable=true,  eligible=true,  100_000
     // B: taxable=true,  eligible=false, 100_000
     // C: taxable=false, eligible=true,  100_000
-    // Discount = 60_000 across eligible (A+C = 200_000) -> proportional share on A = 30_000
-    // Expected taxableBase = (A+B) - 30_000 = 170_000
-    // Current code: taxableSubtotal (200_000) == eligibleSubtotal (200_000) -> subtracts full 60_000 -> 140_000.
-    val result = FinancialEngine.calculateOrder(
+    // FixedMinor spanning BOTH taxable-eligible (A) and exempt-eligible (C) fails closed
+    // instead of inventing an unapproved fixed-voucher allocation policy.
+    val fixedFailure = FinancialEngine.calculateOrder(
       lines = listOf(
         FinancialLineInput("A", 100_000L, 1, "ETB", isTaxable = true, discountEligible = true),
         FinancialLineInput("B", 100_000L, 1, "ETB", isTaxable = true, discountEligible = false),
@@ -183,11 +186,30 @@ class KJFin002FinancialEdgeCaseAuditTest {
         mode = TaxMode.INCLUSIVE,
         applyAfterDiscount = true,
       ),
+    ) as FinancialCalculationResult.Failure
+    assertEquals(FinancialError.UNSUPPORTED_MIXED_DISCOUNT_TAX_ALLOCATION, fixedFailure.error)
+
+    // PercentageBps (30%) applies the same rate to every eligible line (mathematically unambiguous):
+    // Discount on A = 30_000, on C = 30_000 -> taxableBase = (100_000 + 100_000) - 30_000 = 170_000.
+    val pctResult = FinancialEngine.calculateOrder(
+      lines = listOf(
+        FinancialLineInput("A", 100_000L, 1, "ETB", isTaxable = true, discountEligible = true),
+        FinancialLineInput("B", 100_000L, 1, "ETB", isTaxable = true, discountEligible = false),
+        FinancialLineInput("C", 100_000L, 1, "ETB", isTaxable = false, discountEligible = true),
+      ),
+      discount = DiscountSpec.PercentageBps(3000),
+      taxConfiguration = TaxConfiguration.Configured(
+        rateBasisPoints = 1500,
+        mode = TaxMode.INCLUSIVE,
+        applyAfterDiscount = true,
+      ),
     ) as FinancialCalculationResult.Success
 
-    assertEquals(240_000L, result.breakdown.afterDiscountMinor)
-    assertEquals(240_000L, result.breakdown.grandTotalMinor) // Inclusive tax does not alter grandTotal
-    assertEquals(140_000L, result.breakdown.taxableBaseMinor) // Misallocated; expected 170_000L
+    assertEquals(100_000L, pctResult.breakdown.taxableAndDiscountEligibleSubtotalMinor)
+    assertEquals(60_000L, pctResult.breakdown.discountAmountMinor)
+    assertEquals(240_000L, pctResult.breakdown.afterDiscountMinor)
+    assertEquals(240_000L, pctResult.breakdown.grandTotalMinor)
+    assertEquals(170_000L, pctResult.breakdown.taxableBaseMinor)
   }
 
   @Test

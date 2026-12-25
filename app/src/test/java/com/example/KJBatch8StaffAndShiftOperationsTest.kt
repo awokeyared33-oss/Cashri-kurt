@@ -414,7 +414,7 @@ class KJBatch8StaffAndShiftOperationsTest {
     try {
       val db1 = Room.databaseBuilder(context, KurtJamboDatabase::class.java, dbFile.absolutePath)
         .allowMainThreadQueries()
-        .addMigrations(KurtJamboDatabase.MIGRATION_1_2, KurtJamboDatabase.MIGRATION_2_3, KurtJamboDatabase.MIGRATION_3_4)
+        .addMigrations(KurtJamboDatabase.MIGRATION_1_2, KurtJamboDatabase.MIGRATION_2_3, KurtJamboDatabase.MIGRATION_3_4, KurtJamboDatabase.MIGRATION_4_5)
         .build()
       val repo1 = RoomStaffAndShiftRepository(db1.staffShiftDao(), clockMs = { fakeNowMs })
       val c1 = session(cashierId = "csh_1", displayName = "Hanna", businessId = bizA)
@@ -424,7 +424,7 @@ class KJBatch8StaffAndShiftOperationsTest {
       // Simulate restart by reopening database file
       val db2 = Room.databaseBuilder(context, KurtJamboDatabase::class.java, dbFile.absolutePath)
         .allowMainThreadQueries()
-        .addMigrations(KurtJamboDatabase.MIGRATION_1_2, KurtJamboDatabase.MIGRATION_2_3, KurtJamboDatabase.MIGRATION_3_4)
+        .addMigrations(KurtJamboDatabase.MIGRATION_1_2, KurtJamboDatabase.MIGRATION_2_3, KurtJamboDatabase.MIGRATION_3_4, KurtJamboDatabase.MIGRATION_4_5)
         .build()
       val repo2 = RoomStaffAndShiftRepository(db2.staffShiftDao(), clockMs = { fakeNowMs + 60_000L })
       val restored = runBlocking { repo2.getActiveShift(c1) }
@@ -513,13 +513,14 @@ class KJBatch8StaffAndShiftOperationsTest {
       helper.writableDatabase.close()
       helper.close()
 
-      // Open with Room v4 and MIGRATION_3_4
+      // Open with Room v5 (MIGRATION_3_4 -> MIGRATION_4_5)
       val migratedDb = Room.databaseBuilder(context, KurtJamboDatabase::class.java, dbFile.absolutePath)
         .allowMainThreadQueries()
         .addMigrations(
           KurtJamboDatabase.MIGRATION_1_2,
           KurtJamboDatabase.MIGRATION_2_3,
           KurtJamboDatabase.MIGRATION_3_4,
+          KurtJamboDatabase.MIGRATION_4_5,
         )
         .build()
 
@@ -540,9 +541,9 @@ class KJBatch8StaffAndShiftOperationsTest {
       }
       migratedDb.close()
 
-      // Double-check raw SQLite version is 4
+      // Double-check raw SQLite version is 5 (v3 -> v4 -> v5)
       val rawCheck = SQLiteDatabase.openDatabase(dbFile.absolutePath, null, SQLiteDatabase.OPEN_READONLY)
-      assertEquals(4, rawCheck.version)
+      assertEquals(5, rawCheck.version)
       rawCheck.close()
     } finally {
       dbFile.delete()

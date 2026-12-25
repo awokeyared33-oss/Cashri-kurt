@@ -147,6 +147,9 @@ data class FinancialLineBreakdown(
   val lineSubtotalMinor: Long,
   val isTaxable: Boolean,
   val discountEligible: Boolean,
+  val discountAllocationMinor: Long = 0L,
+  val taxAllocationMinor: Long = 0L,
+  val finalLineTotalMinor: Long = lineSubtotalMinor,
 )
 
 /**
@@ -155,12 +158,17 @@ data class FinancialLineBreakdown(
  * Explicit calculation order:
  * 1. Validate currency config and every line (non-negative price, positive quantity, matching currency).
  * 2. Calculate each line subtotal (`unitPriceMinor * quantity`) with overflow-safe arithmetic.
- * 3. Sum cart [subtotalMinor], [discountEligibleSubtotalMinor], and [taxableSubtotalMinor].
+ * 3. Sum cart [subtotalMinor], [discountEligibleSubtotalMinor], [taxableSubtotalMinor], and
+ *    [taxableAndDiscountEligibleSubtotalMinor] (exact intersection of taxable & discount-eligible).
  * 4. Validate and compute [discountAmountMinor] (reject negative, > eligible subtotal, invalid bps).
  * 5. Compute [afterDiscountMinor] = `subtotalMinor - discountAmountMinor`.
- * 6. Determine [taxableBaseMinor] according to [TaxConfiguration] (`applyAfterDiscount` & per-line taxability).
- * 7. Compute [taxAmountMinor] (`null` when [TaxConfiguration.Unconfigured], `0L` when [TaxConfiguration.ZeroTax]).
- * 8. Compute [grandTotalMinor] (`afterDiscountMinor + taxAmountMinor` for exclusive tax; `afterDiscountMinor` otherwise).
+ * 6. Deterministically allocate [discountAmountMinor] across eligible lines using largest-remainder
+ *    [BigInteger] arithmetic. Fail closed for fixed discounts spanning mixed taxable/exempt lines
+ *    when tax applies after discount (`UNSUPPORTED_MIXED_DISCOUNT_TAX_ALLOCATION`).
+ * 7. Determine [taxableBaseMinor] strictly from taxable lines minus taxable-line discounts.
+ * 8. Compute [taxAmountMinor] (`null` when [TaxConfiguration.Unconfigured], `0L` when [TaxConfiguration.ZeroTax]).
+ * 9. Deterministically allocate [taxAmountMinor] across taxable lines so allocations sum strictly to
+ *    order totals, then compute [grandTotalMinor].
  */
 data class OrderFinancialBreakdown(
   val currencyConfig: CurrencyConfig,
@@ -175,6 +183,7 @@ data class OrderFinancialBreakdown(
   val taxConfiguration: TaxConfiguration,
   val discountSpec: DiscountSpec,
   val roundingModeUsed: FinancialRoundingMode,
+  val taxableAndDiscountEligibleSubtotalMinor: Long = 0L,
 ) {
   /** True only when authoritative tax rules have been explicitly provided (ZeroTax or Configured). */
   val isTaxConfigured: Boolean
@@ -195,6 +204,33 @@ enum class FinancialError {
   INVALID_PERCENTAGE_RANGE,
   INVALID_TAX_RATE,
   INVALID_CURRENCY_CONFIG,
+  UNSUPPORTED_MIXED_DISCOUNT_TAX_ALLOCATION,
+}
+
+enum class BreakdownMismatchField {
+  CURRENCY_CONFIG,
+  TAX_CONFIGURATION,
+  DISCOUNT_SPEC,
+  ROUNDING_MODE,
+  LINE_COUNT,
+  LINE_DETAILS,
+  SUBTOTAL,
+  DISCOUNT_ELIGIBLE_SUBTOTAL,
+  TAXABLE_AND_DISCOUNT_ELIGIBLE_SUBTOTAL,
+  DISCOUNT_AMOUNT,
+  AFTER_DISCOUNT,
+  TAXABLE_BASE,
+  TAX_AMOUNT,
+  GRAND_TOTAL,
+  INTERNAL_INCONSISTENCY,
+}
+
+sealed class BreakdownValidationResult {
+  data object Valid : BreakdownValidationResult()
+  data class Mismatch(
+    val field: BreakdownMismatchField,
+    val message: String,
+  ) : BreakdownValidationResult()
 }
 
 sealed class FinancialCalculationResult {
@@ -253,12 +289,14 @@ object FinancialEngine {
         )
       }
 
-      val lineBreakdowns = ArrayList<FinancialLineBreakdown>(lines.size)
+      val lineSubtotals = LongArray(lines.size)
       var subtotalMinor = 0L
       var discountEligibleSubtotalMinor = 0L
       var taxableSubtotalMinor = 0L
+      var taxableAndDiscountEligibleSubtotalMinor = 0L
 
-      for (line in lines) {
+      for (i in lines.indices) {
+        val line = lines[i]
         if (line.currencyCode != currencyConfig.code) {
           throw FinancialException(
             FinancialError.CURRENCY_MISMATCH,
@@ -279,6 +317,7 @@ object FinancialEngine {
         }
 
         val lineSubtotal = safeMultiply(line.unitPriceMinor, line.quantity.toLong())
+        lineSubtotals[i] = lineSubtotal
         subtotalMinor = safeAdd(subtotalMinor, lineSubtotal)
         if (line.discountEligible) {
           discountEligibleSubtotalMinor = safeAdd(discountEligibleSubtotalMinor, lineSubtotal)
@@ -286,17 +325,9 @@ object FinancialEngine {
         if (line.isTaxable) {
           taxableSubtotalMinor = safeAdd(taxableSubtotalMinor, lineSubtotal)
         }
-
-        lineBreakdowns.add(
-          FinancialLineBreakdown(
-            lineId = line.lineId,
-            unitPriceMinor = line.unitPriceMinor,
-            quantity = line.quantity,
-            lineSubtotalMinor = lineSubtotal,
-            isTaxable = line.isTaxable,
-            discountEligible = line.discountEligible,
-          ),
-        )
+        if (line.isTaxable && line.discountEligible) {
+          taxableAndDiscountEligibleSubtotalMinor = safeAdd(taxableAndDiscountEligibleSubtotalMinor, lineSubtotal)
+        }
       }
 
       val activeRoundingMode = when (taxConfiguration) {
@@ -320,6 +351,53 @@ object FinancialEngine {
         )
       }
 
+      // KJ-FIN-002 fail-closed gate: apportioning a fixed voucher across BOTH taxable-eligible
+      // and tax-exempt-eligible lines when tax applies after discount is an unapproved tax policy.
+      val isMixedTaxableDiscountOverlap =
+        taxableAndDiscountEligibleSubtotalMinor > 0L &&
+          taxableAndDiscountEligibleSubtotalMinor < discountEligibleSubtotalMinor
+      if (
+        taxConfiguration is TaxConfiguration.Configured &&
+        taxConfiguration.rateBasisPoints > 0 &&
+        taxConfiguration.applyAfterDiscount &&
+        discount is DiscountSpec.FixedMinor &&
+        discountAmountMinor > 0L &&
+        isMixedTaxableDiscountOverlap
+      ) {
+        throw FinancialException(
+          FinancialError.UNSUPPORTED_MIXED_DISCOUNT_TAX_ALLOCATION,
+          "Fixed discounts spanning both taxable and tax-exempt lines require an approved allocation policy.",
+        )
+      }
+
+      // Deterministic largest-remainder line-level discount allocation across eligible lines.
+      val discountWeights = LongArray(lines.size) { i ->
+        if (lines[i].discountEligible) lineSubtotals[i] else 0L
+      }
+      val lineDiscountAllocations = allocateProportionallyLargestRemainder(
+        totalMinor = discountAmountMinor,
+        weights = discountWeights,
+      )
+
+      var taxableLinesDiscountMinor = 0L
+      val lineTaxableBases = LongArray(lines.size)
+      for (i in lines.indices) {
+        if (lines[i].isTaxable) {
+          val discountedLineBase = if (taxConfiguration is TaxConfiguration.Configured &&
+            !taxConfiguration.applyAfterDiscount
+          ) {
+            lineSubtotals[i]
+          } else {
+            val discOnLine = lineDiscountAllocations[i]
+            taxableLinesDiscountMinor = safeAdd(taxableLinesDiscountMinor, discOnLine)
+            safeSubtract(lineSubtotals[i], discOnLine)
+          }
+          lineTaxableBases[i] = discountedLineBase
+        } else {
+          lineTaxableBases[i] = 0L
+        }
+      }
+
       val (taxableBaseMinor, taxAmountMinor, grandTotalMinor) = when (taxConfiguration) {
         TaxConfiguration.Unconfigured -> {
           val base = taxableSubtotalMinor
@@ -333,10 +411,8 @@ object FinancialEngine {
         is TaxConfiguration.Configured -> {
           val taxableBase = computeTaxableBase(
             taxableSubtotalMinor = taxableSubtotalMinor,
-            discountEligibleSubtotalMinor = discountEligibleSubtotalMinor,
-            discountAmountMinor = discountAmountMinor,
+            taxableLinesDiscountMinor = taxableLinesDiscountMinor,
             applyAfterDiscount = taxConfiguration.applyAfterDiscount,
-            roundingMode = taxConfiguration.roundingMode,
           )
           val taxMinor = when (taxConfiguration.mode) {
             TaxMode.EXCLUSIVE -> multiplyDivideRounded(
@@ -364,6 +440,45 @@ object FinancialEngine {
         }
       }
 
+      // Deterministic largest-remainder line-level tax allocation across taxable lines.
+      val lineTaxAllocations = if (taxAmountMinor != null && taxAmountMinor > 0L) {
+        allocateProportionallyLargestRemainder(
+          totalMinor = taxAmountMinor,
+          weights = lineTaxableBases,
+        )
+      } else {
+        LongArray(lines.size)
+      }
+
+      val lineBreakdowns = ArrayList<FinancialLineBreakdown>(lines.size)
+      for (i in lines.indices) {
+        val line = lines[i]
+        val lineSubtotal = lineSubtotals[i]
+        val lineDiscount = lineDiscountAllocations[i]
+        val lineTax = lineTaxAllocations[i]
+        val netLine = safeSubtract(lineSubtotal, lineDiscount)
+        val finalLineTotal = if (taxConfiguration is TaxConfiguration.Configured &&
+          taxConfiguration.mode == TaxMode.EXCLUSIVE
+        ) {
+          safeAdd(netLine, lineTax)
+        } else {
+          netLine
+        }
+        lineBreakdowns.add(
+          FinancialLineBreakdown(
+            lineId = line.lineId,
+            unitPriceMinor = line.unitPriceMinor,
+            quantity = line.quantity,
+            lineSubtotalMinor = lineSubtotal,
+            isTaxable = line.isTaxable,
+            discountEligible = line.discountEligible,
+            discountAllocationMinor = lineDiscount,
+            taxAllocationMinor = lineTax,
+            finalLineTotalMinor = finalLineTotal,
+          ),
+        )
+      }
+
       FinancialCalculationResult.Success(
         OrderFinancialBreakdown(
           currencyConfig = currencyConfig,
@@ -378,6 +493,7 @@ object FinancialEngine {
           taxConfiguration = taxConfiguration,
           discountSpec = discount,
           roundingModeUsed = activeRoundingMode,
+          taxableAndDiscountEligibleSubtotalMinor = taxableAndDiscountEligibleSubtotalMinor,
         ),
       )
     } catch (e: FinancialException) {
@@ -388,6 +504,263 @@ object FinancialEngine {
         "Financial arithmetic overflow detected.",
       )
     }
+  }
+
+  /**
+   * Validates internal arithmetic consistency of an [OrderFinancialBreakdown] (KJ-FIN-003).
+   */
+  fun validateBreakdownConsistency(breakdown: OrderFinancialBreakdown): BreakdownValidationResult {
+    return try {
+      if (breakdown.subtotalMinor < 0L ||
+        breakdown.discountEligibleSubtotalMinor < 0L ||
+        breakdown.taxableAndDiscountEligibleSubtotalMinor < 0L ||
+        breakdown.discountAmountMinor < 0L ||
+        breakdown.afterDiscountMinor < 0L ||
+        breakdown.taxableBaseMinor < 0L ||
+        breakdown.grandTotalMinor < 0L
+      ) {
+        return BreakdownValidationResult.Mismatch(
+          BreakdownMismatchField.INTERNAL_INCONSISTENCY,
+          "Breakdown contains negative monetary values.",
+        )
+      }
+      if (breakdown.discountEligibleSubtotalMinor > breakdown.subtotalMinor) {
+        return BreakdownValidationResult.Mismatch(
+          BreakdownMismatchField.INTERNAL_INCONSISTENCY,
+          "Discount-eligible subtotal exceeds order subtotal.",
+        )
+      }
+      if (breakdown.taxableAndDiscountEligibleSubtotalMinor > breakdown.discountEligibleSubtotalMinor) {
+        return BreakdownValidationResult.Mismatch(
+          BreakdownMismatchField.INTERNAL_INCONSISTENCY,
+          "Taxable/discount-eligible intersection exceeds eligible subtotal.",
+        )
+      }
+      if (safeSubtract(breakdown.subtotalMinor, breakdown.discountAmountMinor) != breakdown.afterDiscountMinor) {
+        return BreakdownValidationResult.Mismatch(
+          BreakdownMismatchField.INTERNAL_INCONSISTENCY,
+          "afterDiscountMinor does not equal subtotalMinor - discountAmountMinor.",
+        )
+      }
+
+      var sumSubtotal = 0L
+      var sumDiscount = 0L
+      var sumTax = 0L
+      var sumFinal = 0L
+      for (line in breakdown.lineBreakdowns) {
+        if (line.unitPriceMinor < 0L || line.quantity <= 0 ||
+          line.lineSubtotalMinor < 0L || line.discountAllocationMinor < 0L ||
+          line.taxAllocationMinor < 0L || line.finalLineTotalMinor < 0L
+        ) {
+          return BreakdownValidationResult.Mismatch(
+            BreakdownMismatchField.INTERNAL_INCONSISTENCY,
+            "Line ${line.lineId} contains negative or invalid values.",
+          )
+        }
+        sumSubtotal = safeAdd(sumSubtotal, line.lineSubtotalMinor)
+        sumDiscount = safeAdd(sumDiscount, line.discountAllocationMinor)
+        sumTax = safeAdd(sumTax, line.taxAllocationMinor)
+        sumFinal = safeAdd(sumFinal, line.finalLineTotalMinor)
+      }
+      if (sumSubtotal != breakdown.subtotalMinor ||
+        sumDiscount != breakdown.discountAmountMinor ||
+        sumTax != (breakdown.taxAmountMinor ?: 0L) ||
+        sumFinal != breakdown.grandTotalMinor
+      ) {
+        return BreakdownValidationResult.Mismatch(
+          BreakdownMismatchField.INTERNAL_INCONSISTENCY,
+          "Line-level totals do not sum strictly to order breakdown totals.",
+        )
+      }
+
+      val expectedGrand = when (val tax = breakdown.taxConfiguration) {
+        TaxConfiguration.Unconfigured -> {
+          if (breakdown.taxAmountMinor != null) {
+            return BreakdownValidationResult.Mismatch(
+              BreakdownMismatchField.INTERNAL_INCONSISTENCY,
+              "Unconfigured tax breakdown must have null taxAmountMinor.",
+            )
+          }
+          breakdown.afterDiscountMinor
+        }
+        TaxConfiguration.ZeroTax -> {
+          if (breakdown.taxAmountMinor != 0L) {
+            return BreakdownValidationResult.Mismatch(
+              BreakdownMismatchField.INTERNAL_INCONSISTENCY,
+              "ZeroTax breakdown must have 0 taxAmountMinor.",
+            )
+          }
+          breakdown.afterDiscountMinor
+        }
+        is TaxConfiguration.Configured -> {
+          val taxMinor = breakdown.taxAmountMinor
+            ?: return BreakdownValidationResult.Mismatch(
+              BreakdownMismatchField.INTERNAL_INCONSISTENCY,
+              "Configured tax breakdown must have non-null taxAmountMinor.",
+            )
+          if (taxMinor < 0L) {
+            return BreakdownValidationResult.Mismatch(
+              BreakdownMismatchField.INTERNAL_INCONSISTENCY,
+              "Configured tax breakdown cannot have negative taxAmountMinor.",
+            )
+          }
+          when (tax.mode) {
+            TaxMode.EXCLUSIVE -> safeAdd(breakdown.afterDiscountMinor, taxMinor)
+            TaxMode.INCLUSIVE -> breakdown.afterDiscountMinor
+          }
+        }
+      }
+      if (expectedGrand != breakdown.grandTotalMinor) {
+        return BreakdownValidationResult.Mismatch(
+          BreakdownMismatchField.INTERNAL_INCONSISTENCY,
+          "grandTotalMinor does not match afterDiscountMinor and tax configuration.",
+        )
+      }
+      BreakdownValidationResult.Valid
+    } catch (e: ArithmeticException) {
+      BreakdownValidationResult.Mismatch(
+        BreakdownMismatchField.INTERNAL_INCONSISTENCY,
+        "Arithmetic overflow while validating breakdown.",
+      )
+    }
+  }
+
+  /**
+   * Verifies that every financially relevant field in [expected] matches [actual] exactly and
+   * that both breakdowns are internally consistent (KJ-FIN-003).
+   */
+  fun validateExpectedBreakdown(
+    expected: OrderFinancialBreakdown,
+    actual: OrderFinancialBreakdown,
+  ): BreakdownValidationResult {
+    val expectedCheck = validateBreakdownConsistency(expected)
+    if (expectedCheck is BreakdownValidationResult.Mismatch) return expectedCheck
+    val actualCheck = validateBreakdownConsistency(actual)
+    if (actualCheck is BreakdownValidationResult.Mismatch) return actualCheck
+
+    return when {
+      expected.currencyConfig != actual.currencyConfig ->
+        BreakdownValidationResult.Mismatch(BreakdownMismatchField.CURRENCY_CONFIG, "Order currency changed.")
+      expected.taxConfiguration != actual.taxConfiguration ->
+        BreakdownValidationResult.Mismatch(BreakdownMismatchField.TAX_CONFIGURATION, "Tax configuration changed.")
+      expected.discountSpec != actual.discountSpec ->
+        BreakdownValidationResult.Mismatch(BreakdownMismatchField.DISCOUNT_SPEC, "Discount specification changed.")
+      expected.roundingModeUsed != actual.roundingModeUsed ->
+        BreakdownValidationResult.Mismatch(BreakdownMismatchField.ROUNDING_MODE, "Rounding mode changed.")
+      expected.lineBreakdowns.size != actual.lineBreakdowns.size ->
+        BreakdownValidationResult.Mismatch(BreakdownMismatchField.LINE_COUNT, "Order line count changed.")
+      expected.lineBreakdowns != actual.lineBreakdowns ->
+        BreakdownValidationResult.Mismatch(BreakdownMismatchField.LINE_DETAILS, "Order line breakdown changed.")
+      expected.subtotalMinor != actual.subtotalMinor ->
+        BreakdownValidationResult.Mismatch(BreakdownMismatchField.SUBTOTAL, "Order subtotal changed.")
+      expected.discountEligibleSubtotalMinor != actual.discountEligibleSubtotalMinor ->
+        BreakdownValidationResult.Mismatch(
+          BreakdownMismatchField.DISCOUNT_ELIGIBLE_SUBTOTAL,
+          "Discount-eligible subtotal changed.",
+        )
+      expected.taxableAndDiscountEligibleSubtotalMinor != actual.taxableAndDiscountEligibleSubtotalMinor ->
+        BreakdownValidationResult.Mismatch(
+          BreakdownMismatchField.TAXABLE_AND_DISCOUNT_ELIGIBLE_SUBTOTAL,
+          "Taxable discount-eligible intersection changed.",
+        )
+      expected.discountAmountMinor != actual.discountAmountMinor ->
+        BreakdownValidationResult.Mismatch(BreakdownMismatchField.DISCOUNT_AMOUNT, "Order discount amount changed.")
+      expected.afterDiscountMinor != actual.afterDiscountMinor ->
+        BreakdownValidationResult.Mismatch(BreakdownMismatchField.AFTER_DISCOUNT, "Order after-discount total changed.")
+      expected.taxableBaseMinor != actual.taxableBaseMinor ->
+        BreakdownValidationResult.Mismatch(BreakdownMismatchField.TAXABLE_BASE, "Order taxable base changed.")
+      expected.taxAmountMinor != actual.taxAmountMinor ->
+        BreakdownValidationResult.Mismatch(BreakdownMismatchField.TAX_AMOUNT, "Order tax amount changed.")
+      expected.grandTotalMinor != actual.grandTotalMinor ->
+        BreakdownValidationResult.Mismatch(BreakdownMismatchField.GRAND_TOTAL, "Order grand total changed.")
+      else -> BreakdownValidationResult.Valid
+    }
+  }
+
+  /**
+   * Deterministically distributes [totalMinor] proportionally across [weights] using exact
+   * [BigInteger] division and largest-remainder tie-breaking (earliest index wins ties).
+   * Guarantees `result.sum() == totalMinor` when `totalMinor > 0` and `weights.sum() > 0`.
+   */
+  fun allocateProportionallyLargestRemainder(
+    totalMinor: Long,
+    weights: LongArray,
+  ): LongArray {
+    val result = LongArray(weights.size)
+    if (totalMinor == 0L || weights.isEmpty()) return result
+    require(totalMinor > 0L) { "Allocation total must be non-negative" }
+
+    var totalWeight = BigInteger.ZERO
+    for (w in weights) {
+      require(w >= 0L) { "Allocation weights must be non-negative" }
+      totalWeight = totalWeight.add(BigInteger.valueOf(w))
+    }
+    if (totalWeight == BigInteger.ZERO) return result
+
+    val totalBig = BigInteger.valueOf(totalMinor)
+    val remainders = Array<BigInteger>(weights.size) { BigInteger.ZERO }
+    var assigned = 0L
+
+    for (i in weights.indices) {
+      if (weights[i] == 0L) continue
+      val divRem = totalBig.multiply(BigInteger.valueOf(weights[i])).divideAndRemainder(totalWeight)
+      val baseShare = divRem[0]
+      if (baseShare.compareTo(BIG_LONG_MAX) > 0) {
+        throw ArithmeticException("Allocation share exceeds Long range")
+      }
+      result[i] = baseShare.toLong()
+      remainders[i] = divRem[1]
+      assigned = safeAdd(assigned, result[i])
+    }
+
+    var residual = safeSubtract(totalMinor, assigned)
+    if (residual > 0L) {
+      val candidateIndices = weights.indices
+        .filter { weights[it] > 0L }
+        .sortedWith(compareByDescending<Int> { remainders[it] }.thenBy { it })
+      var cursor = 0
+      while (residual > 0L) {
+        val idx = candidateIndices[cursor % candidateIndices.size]
+        result[idx] = safeAdd(result[idx], 1L)
+        residual--
+        cursor++
+      }
+    }
+    return result
+  }
+
+  /**
+   * Pure deterministic integer helper for calculating a prorated partial refund amount from a
+   * persisted line's [finalLineTotalMinor]. Strictly caps refunds at remaining unrefunded balance
+   * so cumulative partial refunds can never exceed [finalLineTotalMinor].
+   * Does NOT implement or authorize a refund workflow (Contract C10 remains unapproved).
+   */
+  fun calculateCappedLineRefundMinor(
+    finalLineTotalMinor: Long,
+    originalQuantity: Int,
+    alreadyRefundedQuantity: Int,
+    refundQuantity: Int,
+    alreadyRefundedMinor: Long,
+  ): Long {
+    require(finalLineTotalMinor >= 0L) { "finalLineTotalMinor must be non-negative" }
+    require(originalQuantity > 0) { "originalQuantity must be positive" }
+    require(alreadyRefundedQuantity >= 0) { "alreadyRefundedQuantity must be non-negative" }
+    require(refundQuantity > 0) { "refundQuantity must be positive" }
+    require(alreadyRefundedMinor in 0L..finalLineTotalMinor) { "alreadyRefundedMinor out of range" }
+    val newRefundedQty = safeAdd(alreadyRefundedQuantity.toLong(), refundQuantity.toLong())
+    require(newRefundedQty <= originalQuantity.toLong()) { "Refund quantity exceeds remaining quantity" }
+
+    val remainingMinor = safeSubtract(finalLineTotalMinor, alreadyRefundedMinor)
+    if (newRefundedQty == originalQuantity.toLong()) {
+      return remainingMinor
+    }
+    val targetCumulative = multiplyDivideRounded(
+      value = finalLineTotalMinor,
+      multiplier = newRefundedQty,
+      divisor = originalQuantity.toLong(),
+      roundingMode = FinancialRoundingMode.HALF_UP,
+    )
+    return safeSubtract(targetCumulative, alreadyRefundedMinor).coerceIn(0L, remainingMinor)
   }
 
   private fun computeDiscount(
@@ -429,30 +802,19 @@ object FinancialEngine {
     }
   }
 
+  /**
+   * Computes taxable base solely from taxable lines and the discount actually allocated to those
+   * taxable lines (eliminates the KJ-FIN-002 disjoint-subset and equal-sum shortcut defects).
+   */
   private fun computeTaxableBase(
     taxableSubtotalMinor: Long,
-    discountEligibleSubtotalMinor: Long,
-    discountAmountMinor: Long,
+    taxableLinesDiscountMinor: Long,
     applyAfterDiscount: Boolean,
-    roundingMode: FinancialRoundingMode,
   ): Long {
-    if (!applyAfterDiscount || discountAmountMinor == 0L || taxableSubtotalMinor == 0L) {
+    if (!applyAfterDiscount || taxableLinesDiscountMinor == 0L || taxableSubtotalMinor == 0L) {
       return taxableSubtotalMinor
     }
-    if (discountEligibleSubtotalMinor <= 0L) {
-      return taxableSubtotalMinor
-    }
-    val allocatedDiscount = if (taxableSubtotalMinor == discountEligibleSubtotalMinor) {
-      discountAmountMinor
-    } else {
-      multiplyDivideRounded(
-        value = discountAmountMinor,
-        multiplier = taxableSubtotalMinor,
-        divisor = discountEligibleSubtotalMinor,
-        roundingMode = roundingMode,
-      ).coerceIn(0L, taxableSubtotalMinor)
-    }
-    return safeSubtract(taxableSubtotalMinor, allocatedDiscount)
+    return safeSubtract(taxableSubtotalMinor, taxableLinesDiscountMinor.coerceIn(0L, taxableSubtotalMinor))
   }
 
   fun safeAdd(a: Long, b: Long): Long {

@@ -99,12 +99,11 @@ class RoomCatalogRepository(
     products: List<CatalogProduct>,
     updatedAtEpochMs: Long,
   ) = withContext(ioDispatcher) {
-    if (categories.isNotEmpty()) {
-      dao.upsertCategories(categories.map { it.toEntity(updatedAtEpochMs) })
-    }
-    if (products.isNotEmpty()) {
-      dao.upsertProducts(products.map { it.toEntity(updatedAtEpochMs) })
-    }
+    if (categories.isEmpty() && products.isEmpty()) return@withContext
+    dao.saveCatalogAtomically(
+      categories = categories.map { it.toEntity(updatedAtEpochMs) },
+      products = products.map { it.toEntity(updatedAtEpochMs) },
+    )
   }
 
   override suspend fun clearCatalogForBusiness(businessId: String) = withContext(ioDispatcher) {
@@ -198,6 +197,7 @@ private fun LocalProductEntity.toDomain() = CatalogProduct(
   isActive = isActive,
   trackStock = trackStock,
   stockQuantity = stockQuantity,
+  isTaxable = isTaxable,
 )
 
 private fun CatalogProduct.toEntity(updatedAtEpochMs: Long) = LocalProductEntity(
@@ -217,5 +217,6 @@ private fun CatalogProduct.toEntity(updatedAtEpochMs: Long) = LocalProductEntity
   isActive = isActive,
   trackStock = trackStock,
   stockQuantity = stockQuantity,
+  isTaxable = isTaxable,
   updatedAtEpochMs = updatedAtEpochMs,
 )

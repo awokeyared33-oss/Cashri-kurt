@@ -21,8 +21,8 @@ import androidx.sqlite.db.SupportSQLiteDatabase
     LocalStaffProfileEntity::class,
     LocalShiftEntity::class,
   ],
-  version = 4,
-  exportSchema = false,
+  version = 5,
+  exportSchema = true,
 )
 abstract class KurtJamboDatabase : RoomDatabase() {
   abstract fun catalogDao(): CatalogDao
@@ -290,6 +290,19 @@ abstract class KurtJamboDatabase : RoomDatabase() {
       }
     }
 
+    /**
+     * Explicit non-destructive migration from Batch 8–10 (v4) to Phase A (v5).
+     * Adds `products.isTaxable` with backward-compatible SQLite default `1` (true) to preserve
+     * existing catalog rows and match pre-migration domain behavior without activating tax policy.
+     */
+    val MIGRATION_4_5: Migration = object : Migration(4, 5) {
+      override fun migrate(db: SupportSQLiteDatabase) {
+        db.execSQL(
+          "ALTER TABLE `products` ADD COLUMN `isTaxable` INTEGER NOT NULL DEFAULT 1",
+        )
+      }
+    }
+
     @Volatile
     private var instance: KurtJamboDatabase? = null
 
@@ -300,7 +313,7 @@ abstract class KurtJamboDatabase : RoomDatabase() {
           KurtJamboDatabase::class.java,
           DATABASE_NAME,
         )
-          .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4)
+          .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5)
           .build()
           .also { instance = it }
       }

@@ -9,6 +9,7 @@ import com.example.data.local.SaleDao
 import com.example.domain.auth.SessionSource
 import com.example.domain.cart.CartRepository
 import com.example.domain.cart.SelectedOptionsCodec
+import com.example.domain.finance.BreakdownValidationResult
 import com.example.domain.finance.CurrencyConfig
 import com.example.domain.finance.DiscountSpec
 import com.example.domain.finance.FinancialCalculationResult
@@ -227,13 +228,17 @@ class RoomSaleRepository(
         )
       }
 
-      if (request.expectedBreakdown != null &&
-        request.expectedBreakdown.grandTotalMinor != breakdown.grandTotalMinor
-      ) {
-        return@withLock SaleFinalizationResult.Failure(
-          SaleFinalizationFailureReason.FINANCIAL_CALCULATION_ERROR,
-          "Order total changed while preparing checkout. Please review and try again.",
+      if (request.expectedBreakdown != null) {
+        val mismatch = FinancialEngine.validateExpectedBreakdown(
+          expected = request.expectedBreakdown,
+          actual = breakdown,
         )
+        if (mismatch is BreakdownValidationResult.Mismatch) {
+          return@withLock SaleFinalizationResult.Failure(
+            SaleFinalizationFailureReason.FINANCIAL_CALCULATION_ERROR,
+            "${mismatch.message} Please review and try again.",
+          )
+        }
       }
 
       // 6. Strict integer cash tender validation
@@ -326,9 +331,9 @@ class RoomSaleRepository(
           quantity = cartItem.quantity,
           unitPriceSnapshotMinor = cartItem.capturedUnitPriceMinor,
           lineSubtotalMinor = lineBreakdown.lineSubtotalMinor,
-          discountAllocationMinor = 0L,
-          taxAllocationMinor = 0L,
-          finalLineTotalMinor = lineBreakdown.lineSubtotalMinor,
+          discountAllocationMinor = lineBreakdown.discountAllocationMinor,
+          taxAllocationMinor = lineBreakdown.taxAllocationMinor,
+          finalLineTotalMinor = lineBreakdown.finalLineTotalMinor,
           isTaxable = cartItem.isTaxable,
         )
       }

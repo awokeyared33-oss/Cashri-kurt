@@ -32,3 +32,61 @@
 | KJ-UX-001 | Resolved | Compact Screen | `LoginScreen` vertical padding tightened so inputs and CTA fit comfortably on compact screens and scroll cleanly with IME open. | Closed (Batch 2) |
 | KJ-VIS-001 | Blocker (External) | Verification | **Step 3 Verdict: D. BLOCKED.** Cloud build container (`Linux 4.19.0-gvisor x86_64`) has no `/dev/bus/usb`, no `/dev/kvm`, no emulator, and no ADB access — 0 physical Android devices available. Visual layout, TalkBack, font scaling, live offline sale/restart, hardware Keystore (TEE/`StrongBox`), OS backup/restore dry-runs, minified R8 runtime smoke test, and ~2 GB RAM profiling remain unexecuted. See `KURT_JAMBO_CASHIER_STEP_3_FINAL_DEVICE_QUALIFICATION.md`. | Open — Blocked (Step 3) |
 | KJ-DB-001 | Info | Database | `exportSchema = false` in `KurtJamboDatabase.kt:25`; Room JSON schemas are not exported to version control (migrations `MIGRATION_1_2`–`3_4` remain verified via SQLite tests). | Open (Optional enhancement for future v5+ schema) |
+
+
+---
+
+## Addendum — Newly Surfaced Findings From Deep Read-Only Audit (2026-12-24)
+
+*(Prior rows preserved intact. Full consolidated view in `KURT_JAMBO_CASHIER_MASTER_DEFECT_AND_BLOCKER_REGISTER.md`.)*
+
+| ID | Severity | Domain | Status | Evidence / Summary |
+|---|---|---|---|---|
+| KJ-DB-002 | Medium | Database / Tax | OPEN | `LocalProductEntity` (`CatalogEntities.kt:31-49`) omits `isTaxable`; `toDomain()` (`CatalogRepository.kt:184-201`) defaults every persisted product to `isTaxable = true` (and `modifierGroups = emptyList()`). |
+| KJ-PRF-001 | Medium | Performance | OPEN | `RoomStaffAndShiftRepository.observeRecentShiftSummaries` (`StaffAndShiftRepository.kt:137-155`) executes an N+1 query loop (`getShiftSalesSummary` once per shift, up to 50 rows). |
+| KJ-DB-003 | Low | Database | OPEN | `RoomCatalogRepository.saveCatalog` (`CatalogRepository.kt:97-108`) runs `upsertCategories` and `upsertProducts` sequentially without a Room `@Transaction`. |
+| KJ-DB-004 | Low | Database / Search | OPEN | `CatalogDao.observeProducts` (`CatalogDao.kt:35-38`) does not escape `%`/`_` SQLite LIKE wildcards (`ESCAPE '\'` missing). |
+| KJ-DB-005 | Low | Database / Shifts | OPEN | `sales` table (`KurtJamboDatabase.kt:109-136`) lacks a `shiftId` foreign key; shifts attribute sales by timestamp window. |
+| KJ-FIN-003 | Low | Finance | OPEN | `SaleFinalizerRepository.kt:230-237` compares only `grandTotalMinor` against `request.expectedBreakdown`. |
+| KJ-FIN-004 | Low | Finance | OPEN | `SaleFinalizerRepository.kt:329-331` persists `discountAllocationMinor = 0L`, `taxAllocationMinor = 0L`, `finalLineTotalMinor = lineBreakdown.lineSubtotalMinor`. |
+| KJ-FIN-005 | Info | Finance | OPEN | `LocalTransactionReference.generate` (`PaymentAndSaleModels.kt:375-390`) uses 4 random bytes (32-bit entropy/day) with UTC prefix (guarded by DB UNIQUE index). |
+| KJ-DB-006 | Info | Database | OPEN | Legacy `local_sale_records` table remains in schema (`CatalogEntities.kt:55-67`). |
+| KJ-SEC-006 | Info | Security / R8 | OPEN | `"DEBUG-PREVIEW"` / `"debug-preview-"` string literals survive in R8 release `classes.dex` (1 hit each) inside `if (!isDebugBuild) return false` (`SessionManager.kt:106-122`); unreachable in release. |
+| KJ-RES-001 | Low | Resources / Size | OPEN | `res/drawable/kj_launcher_icon_1797758161546.jpg` is 374,570 B in densityless `res/drawable/` (flagged by Release Lint `IconLocation`). |
+| KJ-TMP-001 | Info | Receipts / TZ | OPEN | `ReceiptDocument.formattedTimestamp` (`ReceiptModels.kt:92`) uses `SimpleDateFormat` with implicit device timezone. |
+| KJ-MOD-001 | Info | Maintainability | OPEN | 20 production Kotlin files exceed 500 lines (largest: `TransactionHistoryScreen.kt` 918L, `ReportsScreen.kt` 882L, `CartScreen.kt` 850L, `RoomCartRepository.kt` 804L). |
+
+
+---
+
+## Addendum — Phase A Defect Resolution Status (2026-12-24)
+
+*(All prior rows preserved intact.)*
+
+| ID | Previous Status | New Status (Phase A) | Resolution Summary |
+|---|---|---|---|
+| `KJ-DB-001` | OPEN | **RESOLVED (Phase A — A1)** | `exportSchema = true` enabled; KSP `room.schemaLocation` configured; real `4.json` and `5.json` exported. (Historical v1–v3 schemas not fabricated.) |
+| `KJ-DB-002` | OPEN | **RESOLVED (Phase A — A2)** | `products.isTaxable` added with `@ColumnInfo(defaultValue = "1")`, `MIGRATION_4_5` registered & tested, `CatalogRepository` round-trips `isTaxable`. |
+| `KJ-PRF-001` | OPEN | **RESOLVED (Phase A — A3)** | `RoomStaffAndShiftRepository.observeRecentShiftSummaries` refactored to single bounded SQLite aggregate query (`1` query instead of `1 + N`). |
+| `KJ-DB-003` | OPEN | **RESOLVED (Phase A — A4)** | `CatalogDao.saveCatalogAtomically` wrapped in `@Transaction`; forced trigger rollback verified. |
+| `KJ-DB-004` | OPEN | **RESOLVED (Phase A — A5)** | `CatalogDao.observeProducts` escapes `%`, `_`, `\` via `SqlSearchEscaper.sanitizeAndEscapeLike` with explicit `ESCAPE '\'`. |
+| `KJ-FIN-003` | OPEN | **RESOLVED (Phase A — A6)** | `FinancialEngine.validateExpectedBreakdown` checks internal consistency + all breakdown fields (even when `grandTotalMinor` matches); wired into `SaleFinalizerRepository`. |
+| `KJ-FIN-004` | OPEN | **RESOLVED (Phase A — A7)** | Deterministic largest-remainder `BigInteger` line allocations persisted to `sale_items` + pure capped partial-refund helper verified. |
+| `KJ-FIN-002` | OPEN (Mitigated) | **RESOLVED (Math Fixed / Policy Gate Preserved — A8)** | Exact `taxableAndDiscountEligibleSubtotalMinor` tracking fixes disjoint & `PercentageBps` cases; mixed `FixedMinor` overlap fails closed with `UNSUPPORTED_MIXED_DISCOUNT_TAX_ALLOCATION` pending owner tax-policy approval. |
+
+**Remaining Open External / Deferred Items:** `KJ-BLK-001` (Owner contracts `C01–C13`), `KJ-BLK-002` (printer spec), `KJ-VIS-001` (physical device QA), `KJ-CFG-004` (release keystore `my-upload-key.jks`), `KJ-REL-001` (final `applicationId`), `KJ-CFG-001` (`google-services.json`), `KJ-CFG-002` (`rootProject.name`), `KJ-DB-005` (`sales.shiftId`), `KJ-DB-006` (`local_sale_records`), `KJ-FIN-005` (local ref entropy), `KJ-RES-001` (launcher JPG sizing), `KJ-SEC-006` (unreachable `DEBUG-PREVIEW` literal), `KJ-TMP-001` (receipt TZ), `KJ-MOD-001` (20 files >500L), `KJ-TST-001` (`createComposeRule` deprecation).
+
+
+---
+
+## Addendum — Phase B Contract Specification Audit Findings (2026-12-24)
+
+*(All prior rows preserved intact. Zero defects closed by Phase B because Phase B was read-only specification only.)*
+
+- **`KJ-BLK-001` Status:** **Still OPEN (Specification Drafted — Verdict B)** — `0/13` verified, `1` proposed (`C09`), `5` conflicts (`C03`, `C05`, `C06`, `C07`, `C08`), `5` missing (`C01`, `C04`, `C10`, `C11`, `C13`), `2` requiring business approval (`C02`, `C12`). Requires direct Owner repo inspection (`D-16`) and signed approvals on `D-01..D-16`.
+- **Newly Documented Wire/Schema Gaps (Non-Code, Tracked for Phase C After Approval):**
+  - `SaleSyncPayload` omits locally persisted `discountLabel`, `taxLabel`, `cashierDisplayName`, `isProvisionalReference`, `encodedSelectedOptions`, `shiftId` (`KJ-DB-005`), and `ownerReference` is not stored in `sales`.
+  - `LocalProductEntity` lacks `discountEligible` (hardcoded `true` in `CartModels.kt:93`) and `modifierGroups` persistence.
+  - `Owner` master trackers are absent from this workspace and could not be updated here (`D-16`).
+- **Safety Posture Unchanged:** `TaxConfiguration.Unconfigured`, `DiscountSpec.None`, `FINANCIAL_CONFIG_INCOMPLETE`, `UNSUPPORTED_MIXED_DISCOUNT_TAX_ALLOCATION`, `FailClosedOwnerAuthRepository`, `FailClosedOwnerPairingGateway`, `UnavailableOwnerSyncTransport`, and zero `INTERNET` permission all remain active.
+

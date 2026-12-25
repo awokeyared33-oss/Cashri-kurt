@@ -2,6 +2,7 @@ package com.example.data.staff
 
 import com.example.data.local.LocalShiftEntity
 import com.example.data.local.LocalStaffProfileEntity
+import com.example.data.local.ShiftSummaryQueryRow
 import com.example.data.local.StaffShiftDao
 import com.example.domain.auth.CashierSession
 import com.example.domain.auth.SessionSource
@@ -129,30 +130,12 @@ class RoomStaffAndShiftRepository(
   ): Flow<List<ShiftSummary>> {
     val scope = resolveShiftScope(session) ?: return flowOf(emptyList())
     val includeDebug = scope.sessionSource == SessionSource.DEBUG_PREVIEW
-    return dao.observeRecentShifts(
+    return dao.observeRecentShiftSummaries(
       businessId = scope.businessId,
       includeDebugPreview = includeDebug,
       limit = limit.coerceIn(1, 50),
-    ).map { entities ->
-      entities.map { entity ->
-        val shift = entity.toDomain()
-        val agg = dao.getShiftSalesSummary(
-          businessId = shift.businessId,
-          cashierId = shift.cashierId,
-          sessionSource = shift.sessionSource.name,
-          startedAtEpochMs = shift.startedAtEpochMs,
-          endedAtEpochMs = shift.endedAtEpochMs,
-          includeDebugPreview = shift.isDebugPreviewShift,
-        )
-        ShiftSummary(
-          shift = shift,
-          transactionCount = agg.transactionCount,
-          cashSalesMinor = agg.cashSalesMinor,
-          totalSalesMinor = agg.totalSalesMinor,
-          pendingSyncCount = agg.pendingSyncCount,
-          syncedCount = agg.syncedCount,
-        )
-      }
+    ).map { rows ->
+      rows.map { it.toShiftSummary() }
     }.flowOn(ioDispatcher)
   }
 
@@ -333,6 +316,28 @@ class RoomStaffAndShiftRepository(
     startedAtEpochMs = startedAtEpochMs,
     endedAtEpochMs = endedAtEpochMs,
     updatedAtEpochMs = updatedAtEpochMs,
+  )
+
+  private fun ShiftSummaryQueryRow.toShiftSummary() = ShiftSummary(
+    shift = CashierShift(
+      shiftId = shiftId,
+      localReference = localReference,
+      businessId = businessId,
+      cashierId = cashierId,
+      cashierDisplayNameSnapshot = cashierDisplayNameSnapshot,
+      sessionSource = runCatching { SessionSource.valueOf(sessionSource) }
+        .getOrDefault(SessionSource.OWNER_AUTHENTICATED),
+      status = runCatching { ShiftStatus.valueOf(status) }
+        .getOrDefault(ShiftStatus.CLOSED),
+      startedAtEpochMs = startedAtEpochMs,
+      endedAtEpochMs = endedAtEpochMs,
+      updatedAtEpochMs = updatedAtEpochMs,
+    ),
+    transactionCount = transactionCount,
+    cashSalesMinor = cashSalesMinor,
+    totalSalesMinor = totalSalesMinor,
+    pendingSyncCount = pendingSyncCount,
+    syncedCount = syncedCount,
   )
 
   companion object {

@@ -209,18 +209,19 @@ class KJBatch10FinalApplicationRegressionTest {
       v1Db.version = 1
       v1Db.close()
 
-      // 2. Open with Room v4 applying MIGRATION_1_2 -> MIGRATION_2_3 -> MIGRATION_3_4
+      // 2. Open with Room v5 applying MIGRATION_1_2 -> MIGRATION_2_3 -> MIGRATION_3_4 -> MIGRATION_4_5
       val migratedDb = Room.databaseBuilder(context, KurtJamboDatabase::class.java, dbFile.absolutePath)
         .addMigrations(
           KurtJamboDatabase.MIGRATION_1_2,
           KurtJamboDatabase.MIGRATION_2_3,
           KurtJamboDatabase.MIGRATION_3_4,
+          KurtJamboDatabase.MIGRATION_4_5,
         )
         .allowMainThreadQueries()
         .build()
 
       try {
-        assertEquals(4, migratedDb.openHelper.readableDatabase.version)
+        assertEquals(5, migratedDb.openHelper.readableDatabase.version)
         val cats = migratedDb.catalogDao().observeCategories(bizA).first()
         val products = migratedDb.catalogDao().observeProducts(bizA, null, "", false).first()
         assertEquals(1, cats.size)
@@ -228,6 +229,7 @@ class KJBatch10FinalApplicationRegressionTest {
         assertEquals(1, products.size)
         assertEquals("Classic Burger", products.first().name)
         assertEquals(25_000L, products.first().unitPriceMinor)
+        assertTrue(products.first().isTaxable)
 
         // Verify v2/v3/v4 tables are fully functional post-migration
         val cartCount = migratedDb.cartDao().getItemsForBusiness(bizA).size

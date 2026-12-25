@@ -1,5 +1,6 @@
 package com.example.data.local
 
+import androidx.room.ColumnInfo
 import androidx.room.Entity
 import androidx.room.Index
 import androidx.room.PrimaryKey
@@ -45,6 +46,8 @@ data class LocalProductEntity(
   val isActive: Boolean,
   val trackStock: Boolean,
   val stockQuantity: Int?,
+  @ColumnInfo(defaultValue = "1")
+  val isTaxable: Boolean = true,
   val updatedAtEpochMs: Long,
 )
 

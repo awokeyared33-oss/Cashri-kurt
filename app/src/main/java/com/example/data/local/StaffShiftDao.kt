@@ -20,6 +20,28 @@ data class ShiftSalesSummaryRow(
 )
 
 /**
+ * Single-query reactive projection combining a bounded shift page with authoritative SQLite
+ * sales/payment aggregates to eliminate per-shift N+1 round trips.
+ */
+data class ShiftSummaryQueryRow(
+  val shiftId: String,
+  val localReference: String,
+  val businessId: String,
+  val cashierId: String,
+  val cashierDisplayNameSnapshot: String,
+  val sessionSource: String,
+  val status: String,
+  val startedAtEpochMs: Long,
+  val endedAtEpochMs: Long?,
+  val updatedAtEpochMs: Long,
+  val transactionCount: Int,
+  val totalSalesMinor: Long,
+  val cashSalesMinor: Long,
+  val pendingSyncCount: Int,
+  val syncedCount: Int,
+)
+
+/**
  * Business-isolated DAO for Batch 8 local staff identity records, cashier shifts,
  * and authoritative shift reporting queries. All queries use bound parameters.
  */
@@ -220,4 +242,62 @@ interface StaffShiftDao {
     endedAtEpochMs: Long?,
     includeDebugPreview: Boolean,
   ): ShiftSalesSummaryRow
+
+  /**
+   * Single-query replacement for per-shift N+1 summary lookups.
+   * Bounds the outer shift selection via subquery `LIMIT :limit`, preserves empty shifts via
+   * `LEFT JOIN`, prevents double-counting via grouped `payments`, and isolates debug preview rows.
+   * Uses only SQLite 3.9+ constructs for Android 7.0+ (API 24) compatibility.
+   */
+  @Query(
+    """
+    SELECT
+      sh.shiftId AS shiftId,
+      sh.localReference AS localReference,
+      sh.businessId AS businessId,
+      sh.cashierId AS cashierId,
+      sh.cashierDisplayNameSnapshot AS cashierDisplayNameSnapshot,
+      sh.sessionSource AS sessionSource,
+      sh.status AS status,
+      sh.startedAtEpochMs AS startedAtEpochMs,
+      sh.endedAtEpochMs AS endedAtEpochMs,
+      sh.updatedAtEpochMs AS updatedAtEpochMs,
+      COUNT(s.saleId) AS transactionCount,
+      COALESCE(SUM(s.grandTotalMinor), 0) AS totalSalesMinor,
+      COALESCE(SUM(CASE WHEN p.method = 'CASH' THEN s.grandTotalMinor ELSE 0 END), 0) AS cashSalesMinor,
+      COALESCE(SUM(CASE WHEN s.syncStatus IN ('PENDING', 'IN_PROGRESS', 'FAILED') THEN 1 ELSE 0 END), 0) AS pendingSyncCount,
+      COALESCE(SUM(CASE WHEN s.saleStatus = 'ACCEPTED_BY_OWNER' AND s.syncStatus = 'SYNCED' THEN 1 ELSE 0 END), 0) AS syncedCount
+    FROM (
+      SELECT *
+      FROM cashier_shifts
+      WHERE businessId = :businessId
+        AND (:includeDebugPreview = 1 OR sessionSource != 'DEBUG_PREVIEW')
+      ORDER BY startedAtEpochMs DESC, shiftId DESC
+      LIMIT :limit
+    ) sh
+    LEFT JOIN sales s
+      ON s.businessId = sh.businessId
+      AND s.cashierId = sh.cashierId
+      AND s.sessionSource = sh.sessionSource
+      AND s.saleStatus IN ('COMPLETED_LOCAL', 'PENDING_OWNER_SYNC', 'ACCEPTED_BY_OWNER', 'REJECTED_BY_OWNER')
+      AND (sh.sessionSource = 'DEBUG_PREVIEW' OR s.syncStatus != 'BLOCKED_DEBUG_PREVIEW')
+      AND s.createdAtEpochMs >= sh.startedAtEpochMs
+      AND (sh.endedAtEpochMs IS NULL OR s.createdAtEpochMs <= sh.endedAtEpochMs)
+    LEFT JOIN (
+      SELECT
+        saleId,
+        MIN(method) AS method
+      FROM payments
+      WHERE businessId = :businessId
+      GROUP BY saleId
+    ) p ON p.saleId = s.saleId
+    GROUP BY sh.shiftId
+    ORDER BY sh.startedAtEpochMs DESC, sh.shiftId DESC
+    """,
+  )
+  fun observeRecentShiftSummaries(
+    businessId: String,
+    includeDebugPreview: Boolean,
+    limit: Int = 25,
+  ): Flow<List<ShiftSummaryQueryRow>>
 }
