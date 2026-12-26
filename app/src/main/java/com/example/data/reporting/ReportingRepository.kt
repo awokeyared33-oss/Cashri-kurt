@@ -322,8 +322,8 @@ class RoomReportingRepository(
     val hasMore = rows.size > boundedLimit
     val visible = if (hasMore) rows.take(boundedLimit) else rows
     ShiftPerformancePage(
-      items = visible.map { row ->
-        val status = runCatching { ShiftStatus.valueOf(row.status) }.getOrDefault(ShiftStatus.CLOSED)
+      items = visible.mapNotNull { row ->
+        val status = ShiftStatus.entries.firstOrNull { it.name == row.status } ?: return@mapNotNull null
         ShiftPerformanceItem(
           shiftId = row.shiftId,
           localReference = row.localReference,
@@ -365,7 +365,11 @@ class RoomReportingRepository(
     val visible = if (isTruncated) rows.take(boundedLimit) else rows
     val mapped = visible.map { r ->
       val methodLabel = r.paymentMethod?.let { code ->
-        PaymentMethod.fromCodeOrNull(code)?.displayLabel ?: code
+        if (code == "MIXED") {
+          "Mixed"
+        } else {
+          PaymentMethod.fromCodeOrNull(code)?.displayLabel ?: "Unknown"
+        }
       } ?: "Unknown"
       ReportExportTransactionRow(
         localReference = r.localReference,

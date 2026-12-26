@@ -247,7 +247,24 @@ class SyncViewModel(
 
   fun onSubmitPairing() {
     val payload = _uiState.value.pairingPayloadInput.trim()
-    if (!coordinator.isPairingContractConfigured || isDebugPreview || activeSession == null) {
+    val session = activeSession
+    if (!coordinator.isPairingContractConfigured ||
+      isDebugPreview ||
+      session == null ||
+      session.source != SessionSource.OWNER_AUTHENTICATED ||
+      session.cashierId.isBlank()
+    ) {
+      return
+    }
+    if (session.expiresAtEpochMs != null && clockMs() >= session.expiresAtEpochMs) {
+      _uiState.update {
+        it.copy(
+          connectionStatus = OwnerConnectionStatus.AUTH_EXPIRED,
+          authStatus = OwnerAuthStatus.EXPIRED,
+          statusFeedback = "Your cashier session has expired. Please sign in again.",
+          isFeedbackError = true,
+        )
+      }
       return
     }
     if (payload.isEmpty()) return
@@ -261,14 +278,18 @@ class SyncViewModel(
           isFeedbackError = false,
         )
       }
-      val result = coordinator.pairWithOwner(activeSession, payload)
+      val result = coordinator.pairWithOwner(session, payload)
       _uiState.update { current ->
         when (result) {
           is OwnerPairingResult.Paired -> current.copy(
             isPairingInProgress = false,
             isPairingDialogVisible = false,
             pairingPayloadInput = "",
-            connectionStatus = OwnerConnectionStatus.CONNECTED,
+            connectionStatus = if (coordinator.isSyncContractConfigured) {
+              OwnerConnectionStatus.CONNECTED
+            } else {
+              OwnerConnectionStatus.CONNECTION_UNAVAILABLE
+            },
             verificationStatus = BusinessVerificationStatus.VERIFIED,
             pairedBusinessId = result.pairingRecord.pairedBusinessId,
             pairedBusinessName = result.pairingRecord.pairedBusinessName,

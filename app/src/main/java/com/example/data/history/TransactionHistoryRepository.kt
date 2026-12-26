@@ -128,7 +128,7 @@ class RoomTransactionHistoryRepository(
         val hasMore = rows.size > boundedLimit
         val visibleRows = if (hasMore) rows.take(boundedLimit) else rows
         TransactionHistoryPage(
-          items = visibleRows.map { it.toDomain() },
+          items = visibleRows.mapNotNull { it.toDomainOrNull() },
           hasMore = hasMore,
           nextOffset = visibleRows.size,
         )
@@ -165,7 +165,7 @@ class RoomTransactionHistoryRepository(
     val hasMore = rows.size > boundedLimit
     val visibleRows = if (hasMore) rows.take(boundedLimit) else rows
     TransactionHistoryPage(
-      items = visibleRows.map { it.toDomain() },
+      items = visibleRows.mapNotNull { it.toDomainOrNull() },
       hasMore = hasMore,
       nextOffset = safeOffset + visibleRows.size,
     )
@@ -235,12 +235,10 @@ class RoomTransactionHistoryRepository(
     cleanBiz: String,
     includeDebugPreview: Boolean,
   ): TransactionDetailRecord? {
-    val saleStatus = runCatching { SaleStatus.valueOf(sale.saleStatus) }
-      .getOrDefault(SaleStatus.FAILED_LOCAL_PERSISTENCE)
+    val saleStatus = SaleStatus.entries.firstOrNull { it.name == sale.saleStatus } ?: return null
     if (saleStatus !in FINALIZED_SALE_STATUSES) return null
 
-    val syncStatus = runCatching { SyncOutboxStatus.valueOf(sale.syncStatus) }
-      .getOrDefault(SyncOutboxStatus.PENDING)
+    val syncStatus = SyncOutboxStatus.entries.firstOrNull { it.name == sale.syncStatus } ?: return null
     if (!includeDebugPreview && syncStatus == SyncOutboxStatus.BLOCKED_DEBUG_PREVIEW) return null
 
     val items = saleDao.getSaleItems(cleanBiz, sale.saleId)
@@ -248,11 +246,13 @@ class RoomTransactionHistoryRepository(
     val outbox = saleDao.getOutboxEntryForSale(cleanBiz, sale.saleId)
 
     val domainSale = toFinalizedSale(sale, items, payment) ?: return null
-    val outboxInfo = outbox?.let {
+    val outboxInfo = outbox?.let { entry ->
+      val outboxStatus = SyncOutboxStatus.entries.firstOrNull { it.name == entry.status }
+        ?: return@let null
       OutboxRecordInfo(
-        status = runCatching { SyncOutboxStatus.valueOf(it.status) }.getOrDefault(SyncOutboxStatus.PENDING),
-        attemptCount = it.attemptCount,
-        updatedAtEpochMs = it.updatedAtEpochMs,
+        status = outboxStatus,
+        attemptCount = entry.attemptCount,
+        updatedAtEpochMs = entry.updatedAtEpochMs,
       )
     }
     return TransactionDetailRecord(
@@ -261,25 +261,29 @@ class RoomTransactionHistoryRepository(
     )
   }
 
-  private fun TransactionHistoryRow.toDomain(): TransactionHistoryItem = TransactionHistoryItem(
-    saleId = saleId,
-    localReference = localReference,
-    paymentReference = paymentReference,
-    businessId = businessId,
-    cashierId = cashierId,
-    cashierDisplayName = cashierDisplayName,
-    createdAtEpochMs = createdAtEpochMs,
-    currencyConfig = CurrencyConfig(
-      code = currencyCode,
-      fractionDigits = currencyFractionDigits,
-    ),
-    grandTotalMinor = grandTotalMinor,
-    paymentMethod = PaymentMethod.fromCodeOrNull(paymentMethod),
-    itemCount = itemCount,
-    saleStatus = runCatching { SaleStatus.valueOf(saleStatus) }.getOrDefault(SaleStatus.COMPLETED_LOCAL),
-    syncStatus = runCatching { SyncOutboxStatus.valueOf(syncStatus) }.getOrDefault(SyncOutboxStatus.PENDING),
-    isProvisionalReference = isProvisionalReference,
-  )
+  private fun TransactionHistoryRow.toDomainOrNull(): TransactionHistoryItem? {
+    val parsedSaleStatus = SaleStatus.entries.firstOrNull { it.name == saleStatus } ?: return null
+    val parsedSyncStatus = SyncOutboxStatus.entries.firstOrNull { it.name == syncStatus } ?: return null
+    return TransactionHistoryItem(
+      saleId = saleId,
+      localReference = localReference,
+      paymentReference = paymentReference,
+      businessId = businessId,
+      cashierId = cashierId,
+      cashierDisplayName = cashierDisplayName,
+      createdAtEpochMs = createdAtEpochMs,
+      currencyConfig = CurrencyConfig(
+        code = currencyCode,
+        fractionDigits = currencyFractionDigits,
+      ),
+      grandTotalMinor = grandTotalMinor,
+      paymentMethod = PaymentMethod.fromCodeOrNull(paymentMethod),
+      itemCount = itemCount,
+      saleStatus = parsedSaleStatus,
+      syncStatus = parsedSyncStatus,
+      isProvisionalReference = isProvisionalReference,
+    )
+  }
 
   private fun TransactionSummaryRow.toDomain(): TransactionHistorySummary = TransactionHistorySummary(
     transactionCount = transactionCount,
@@ -297,73 +301,76 @@ class RoomTransactionHistoryRepository(
     payment: LocalPaymentEntity,
   ): FinalizedSale? {
     val paymentMethod = PaymentMethod.fromCodeOrNull(payment.method) ?: return null
+    val sessionSource = SessionSource.entries.firstOrNull { it.name == sale.sessionSource } ?: return null
+    val taxMode = sale.taxMode?.let { raw ->
+      TaxMode.entries.firstOrNull { it.name == raw } ?: return null
+    }
+    val roundingMode = FinancialRoundingMode.entries.firstOrNull { it.name == sale.roundingMode } ?: return null
+    val saleStatus = SaleStatus.entries.firstOrNull { it.name == sale.saleStatus } ?: return null
+    val syncStatus = SyncOutboxStatus.entries.firstOrNull { it.name == sale.syncStatus } ?: return null
+    val paymentStatus = PaymentStatus.entries.firstOrNull { it.name == payment.paymentStatus } ?: return null
     return FinalizedSale(
-    saleId = sale.saleId,
-    idempotencyKey = sale.idempotencyKey,
-    localReference = sale.localReference,
-    businessId = sale.businessId,
-    cashierId = sale.cashierId,
-    cashierDisplayName = sale.cashierDisplayName,
-    sessionSource = runCatching { SessionSource.valueOf(sale.sessionSource) }
-      .getOrDefault(SessionSource.OWNER_AUTHENTICATED),
-    createdAtEpochMs = sale.createdAtEpochMs,
-    currencyConfig = CurrencyConfig(
-      code = sale.currencyCode,
-      fractionDigits = sale.currencyFractionDigits,
-    ),
-    subtotalMinor = sale.subtotalMinor,
-    discountAmountMinor = sale.discountAmountMinor,
-    discountLabel = sale.discountLabel,
-    taxableBaseMinor = sale.taxableBaseMinor,
-    taxAmountMinor = sale.taxAmountMinor,
-    taxMode = sale.taxMode?.let { runCatching { TaxMode.valueOf(it) }.getOrNull() },
-    taxRateBasisPoints = sale.taxRateBasisPoints,
-    taxLabel = sale.taxLabel,
-    grandTotalMinor = sale.grandTotalMinor,
-    roundingMode = runCatching { FinancialRoundingMode.valueOf(sale.roundingMode) }
-      .getOrDefault(FinancialRoundingMode.HALF_UP),
-    saleStatus = runCatching { SaleStatus.valueOf(sale.saleStatus) }
-      .getOrDefault(SaleStatus.COMPLETED_LOCAL),
-    syncStatus = runCatching { SyncOutboxStatus.valueOf(sale.syncStatus) }
-      .getOrDefault(SyncOutboxStatus.PENDING),
-    isProvisionalReference = sale.isProvisionalReference,
-    receiptCreatedAtEpochMs = sale.receiptCreatedAtEpochMs,
-    items = items.map { item ->
-      FinalizedSaleItem(
-        saleItemId = item.saleItemId,
-        saleId = item.saleId,
-        businessId = item.businessId,
-        productId = item.productId,
-        productNameSnapshot = item.productNameSnapshot,
-        productCodeSnapshot = item.productCodeSnapshot,
-        categoryNameSnapshot = item.categoryNameSnapshot,
-        configurationSummary = item.configurationSummary,
-        encodedSelectedOptions = item.encodedSelectedOptions,
-        quantity = item.quantity,
-        unitPriceSnapshotMinor = item.unitPriceSnapshotMinor,
-        lineSubtotalMinor = item.lineSubtotalMinor,
-        discountAllocationMinor = item.discountAllocationMinor,
-        taxAllocationMinor = item.taxAllocationMinor,
-        finalLineTotalMinor = item.finalLineTotalMinor,
-        isTaxable = item.isTaxable,
-      )
-    },
-    payment = FinalizedPayment(
-      paymentId = payment.paymentId,
-      saleId = payment.saleId,
-      businessId = payment.businessId,
-      method = paymentMethod,
-      amountDueMinor = payment.amountDueMinor,
-      amountReceivedMinor = payment.amountReceivedMinor,
-      changeDueMinor = payment.changeDueMinor,
-      currencyCode = payment.currencyCode,
-      paymentStatus = runCatching { PaymentStatus.valueOf(payment.paymentStatus) }
-        .getOrDefault(PaymentStatus.COMPLETED_LOCAL),
-      localPaymentReference = payment.localPaymentReference,
-      providerReference = payment.providerReference,
-      createdAtEpochMs = payment.createdAtEpochMs,
-    ),
-  )
+      saleId = sale.saleId,
+      idempotencyKey = sale.idempotencyKey,
+      localReference = sale.localReference,
+      businessId = sale.businessId,
+      cashierId = sale.cashierId,
+      cashierDisplayName = sale.cashierDisplayName,
+      sessionSource = sessionSource,
+      createdAtEpochMs = sale.createdAtEpochMs,
+      currencyConfig = CurrencyConfig(
+        code = sale.currencyCode,
+        fractionDigits = sale.currencyFractionDigits,
+      ),
+      subtotalMinor = sale.subtotalMinor,
+      discountAmountMinor = sale.discountAmountMinor,
+      discountLabel = sale.discountLabel,
+      taxableBaseMinor = sale.taxableBaseMinor,
+      taxAmountMinor = sale.taxAmountMinor,
+      taxMode = taxMode,
+      taxRateBasisPoints = sale.taxRateBasisPoints,
+      taxLabel = sale.taxLabel,
+      grandTotalMinor = sale.grandTotalMinor,
+      roundingMode = roundingMode,
+      saleStatus = saleStatus,
+      syncStatus = syncStatus,
+      isProvisionalReference = sale.isProvisionalReference,
+      receiptCreatedAtEpochMs = sale.receiptCreatedAtEpochMs,
+      items = items.map { item ->
+        FinalizedSaleItem(
+          saleItemId = item.saleItemId,
+          saleId = item.saleId,
+          businessId = item.businessId,
+          productId = item.productId,
+          productNameSnapshot = item.productNameSnapshot,
+          productCodeSnapshot = item.productCodeSnapshot,
+          categoryNameSnapshot = item.categoryNameSnapshot,
+          configurationSummary = item.configurationSummary,
+          encodedSelectedOptions = item.encodedSelectedOptions,
+          quantity = item.quantity,
+          unitPriceSnapshotMinor = item.unitPriceSnapshotMinor,
+          lineSubtotalMinor = item.lineSubtotalMinor,
+          discountAllocationMinor = item.discountAllocationMinor,
+          taxAllocationMinor = item.taxAllocationMinor,
+          finalLineTotalMinor = item.finalLineTotalMinor,
+          isTaxable = item.isTaxable,
+        )
+      },
+      payment = FinalizedPayment(
+        paymentId = payment.paymentId,
+        saleId = payment.saleId,
+        businessId = payment.businessId,
+        method = paymentMethod,
+        amountDueMinor = payment.amountDueMinor,
+        amountReceivedMinor = payment.amountReceivedMinor,
+        changeDueMinor = payment.changeDueMinor,
+        currencyCode = payment.currencyCode,
+        paymentStatus = paymentStatus,
+        localPaymentReference = payment.localPaymentReference,
+        providerReference = payment.providerReference,
+        createdAtEpochMs = payment.createdAtEpochMs,
+      ),
+    )
   }
 
   private companion object {

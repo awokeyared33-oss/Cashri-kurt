@@ -146,13 +146,15 @@ interface ReportingDao {
     SELECT
       COUNT(*) AS transactionCount,
       COALESCE(SUM(s.grandTotalMinor), 0) AS grossSalesMinor,
-      COALESCE(SUM(CASE WHEN p.method = 'CASH' THEN s.grandTotalMinor ELSE 0 END), 0) AS cashSalesMinor,
+      COALESCE(SUM(MIN(COALESCE(p.cashAmountMinor, 0), MAX(COALESCE(s.grandTotalMinor, 0), 0))), 0) AS cashSalesMinor,
       COALESCE(SUM(CASE WHEN s.syncStatus IN ('PENDING', 'IN_PROGRESS', 'FAILED') THEN 1 ELSE 0 END), 0) AS pendingSyncCount,
       COALESCE(SUM(CASE WHEN s.saleStatus = 'ACCEPTED_BY_OWNER' AND s.syncStatus = 'SYNCED' THEN 1 ELSE 0 END), 0) AS syncedCount,
       COALESCE(SUM(CASE WHEN s.saleStatus = 'REJECTED_BY_OWNER' THEN 1 ELSE 0 END), 0) AS rejectedSyncCount
     FROM sales s
     LEFT JOIN (
-      SELECT saleId, MIN(method) AS method
+      SELECT
+        saleId,
+        COALESCE(SUM(CASE WHEN method = 'CASH' AND paymentStatus = 'COMPLETED_LOCAL' THEN MAX(amountDueMinor, 0) ELSE 0 END), 0) AS cashAmountMinor
       FROM payments
       WHERE businessId = :businessId
       GROUP BY saleId
@@ -178,10 +180,12 @@ interface ReportingDao {
     SELECT
       s.createdAtEpochMs AS createdAtEpochMs,
       s.grandTotalMinor AS grandTotalMinor,
-      CASE WHEN p.method = 'CASH' THEN s.grandTotalMinor ELSE 0 END AS cashSalesMinor
+      MIN(COALESCE(p.cashAmountMinor, 0), MAX(COALESCE(s.grandTotalMinor, 0), 0)) AS cashSalesMinor
     FROM sales s
     LEFT JOIN (
-      SELECT saleId, MIN(method) AS method
+      SELECT
+        saleId,
+        COALESCE(SUM(CASE WHEN method = 'CASH' AND paymentStatus = 'COMPLETED_LOCAL' THEN MAX(amountDueMinor, 0) ELSE 0 END), 0) AS cashAmountMinor
       FROM payments
       WHERE businessId = :businessId
       GROUP BY saleId
@@ -267,12 +271,14 @@ interface ReportingDao {
       ) AS cashierDisplayNameSnapshot,
       COUNT(*) AS transactionCount,
       COALESCE(SUM(s.grandTotalMinor), 0) AS grossSalesMinor,
-      COALESCE(SUM(CASE WHEN p.method = 'CASH' THEN s.grandTotalMinor ELSE 0 END), 0) AS cashSalesMinor,
+      COALESCE(SUM(MIN(COALESCE(p.cashAmountMinor, 0), MAX(COALESCE(s.grandTotalMinor, 0), 0))), 0) AS cashSalesMinor,
       COALESCE(SUM(CASE WHEN s.syncStatus IN ('PENDING', 'IN_PROGRESS', 'FAILED') THEN 1 ELSE 0 END), 0) AS pendingSyncCount,
       COALESCE(SUM(CASE WHEN s.saleStatus = 'ACCEPTED_BY_OWNER' AND s.syncStatus = 'SYNCED' THEN 1 ELSE 0 END), 0) AS syncedCount
     FROM sales s
     LEFT JOIN (
-      SELECT saleId, MIN(method) AS method
+      SELECT
+        saleId,
+        COALESCE(SUM(CASE WHEN method = 'CASH' AND paymentStatus = 'COMPLETED_LOCAL' THEN MAX(amountDueMinor, 0) ELSE 0 END), 0) AS cashAmountMinor
       FROM payments
       WHERE businessId = :businessId
       GROUP BY saleId
@@ -310,7 +316,7 @@ interface ReportingDao {
       sh.endedAtEpochMs AS endedAtEpochMs,
       COUNT(s.saleId) AS transactionCount,
       COALESCE(SUM(s.grandTotalMinor), 0) AS grossSalesMinor,
-      COALESCE(SUM(CASE WHEN p.method = 'CASH' THEN s.grandTotalMinor ELSE 0 END), 0) AS cashSalesMinor,
+      COALESCE(SUM(MIN(COALESCE(p.cashAmountMinor, 0), MAX(COALESCE(s.grandTotalMinor, 0), 0))), 0) AS cashSalesMinor,
       COALESCE(SUM(CASE WHEN s.syncStatus IN ('PENDING', 'IN_PROGRESS', 'FAILED') THEN 1 ELSE 0 END), 0) AS pendingSyncCount,
       COALESCE(SUM(CASE WHEN s.saleStatus = 'ACCEPTED_BY_OWNER' AND s.syncStatus = 'SYNCED' THEN 1 ELSE 0 END), 0) AS syncedCount
     FROM cashier_shifts sh
@@ -324,7 +330,9 @@ interface ReportingDao {
       AND s.createdAtEpochMs >= sh.startedAtEpochMs
       AND (sh.endedAtEpochMs IS NULL OR s.createdAtEpochMs <= sh.endedAtEpochMs)
     LEFT JOIN (
-      SELECT saleId, MIN(method) AS method
+      SELECT
+        saleId,
+        COALESCE(SUM(CASE WHEN method = 'CASH' AND paymentStatus = 'COMPLETED_LOCAL' THEN MAX(amountDueMinor, 0) ELSE 0 END), 0) AS cashAmountMinor
       FROM payments
       WHERE businessId = :businessId
       GROUP BY saleId
@@ -368,7 +376,11 @@ interface ReportingDao {
     LEFT JOIN (
       SELECT
         saleId,
-        MIN(method) AS method,
+        CASE
+          WHEN COUNT(DISTINCT method) = 1 THEN MIN(method)
+          WHEN COUNT(DISTINCT method) > 1 THEN 'MIXED'
+          ELSE NULL
+        END AS method,
         MIN(localPaymentReference) AS localPaymentReference
       FROM payments
       WHERE businessId = :businessId

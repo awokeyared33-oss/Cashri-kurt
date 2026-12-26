@@ -89,7 +89,7 @@ class RoomStaffAndShiftRepository(
   override fun observeActiveShift(session: CashierSession?): Flow<CashierShift?> {
     val scope = resolveShiftScope(session) ?: return flowOf(null)
     return dao.observeActiveShift(scope.businessId, scope.cashierId, scope.sessionSource.name)
-      .map { entity -> entity?.toDomain() }
+      .map { entity -> entity?.toDomainOrNull() }
       .flowOn(ioDispatcher)
   }
 
@@ -135,7 +135,7 @@ class RoomStaffAndShiftRepository(
       includeDebugPreview = includeDebug,
       limit = limit.coerceIn(1, 50),
     ).map { rows ->
-      rows.map { it.toShiftSummary() }
+      rows.mapNotNull { it.toShiftSummaryOrNull() }
     }.flowOn(ioDispatcher)
   }
 
@@ -143,7 +143,7 @@ class RoomStaffAndShiftRepository(
     withContext(ioDispatcher) {
       val scope = resolveShiftScope(session) ?: return@withContext null
       dao.getActiveShift(scope.businessId, scope.cashierId, scope.sessionSource.name)
-        ?.toDomain()
+        ?.toDomainOrNull()
     }
 
   override suspend fun startShift(session: CashierSession?): ShiftActionResult =
@@ -197,7 +197,12 @@ class RoomStaffAndShiftRepository(
           )
         }
 
-        ShiftActionResult.Success(entity.toDomain())
+        val domainShift = entity.toDomainOrNull()
+          ?: return@withContext ShiftActionResult.Failure(
+            ShiftActionError.PERSISTENCE_FAILED,
+            "Unable to start shift right now.",
+          )
+        ShiftActionResult.Success(domainShift)
       }
     }
 
@@ -262,13 +267,16 @@ class RoomStaffAndShiftRepository(
           )
         }
 
-        ShiftActionResult.Success(
-          existing.copy(
-            status = ShiftStatus.CLOSED.name,
-            endedAtEpochMs = endTs,
-            updatedAtEpochMs = endTs,
-          ).toDomain(),
-        )
+        val closedShift = existing.copy(
+          status = ShiftStatus.CLOSED.name,
+          endedAtEpochMs = endTs,
+          updatedAtEpochMs = endTs,
+        ).toDomainOrNull()
+          ?: return@withContext ShiftActionResult.Failure(
+            ShiftActionError.PERSISTENCE_FAILED,
+            "Unable to close shift right now.",
+          )
+        ShiftActionResult.Success(closedShift)
       }
     }
 
@@ -303,42 +311,46 @@ class RoomStaffAndShiftRepository(
     updatedAtEpochMs = updatedAtEpochMs,
   )
 
-  private fun LocalShiftEntity.toDomain() = CashierShift(
-    shiftId = shiftId,
-    localReference = localReference,
-    businessId = businessId,
-    cashierId = cashierId,
-    cashierDisplayNameSnapshot = cashierDisplayNameSnapshot,
-    sessionSource = runCatching { SessionSource.valueOf(sessionSource) }
-      .getOrDefault(SessionSource.OWNER_AUTHENTICATED),
-    status = runCatching { ShiftStatus.valueOf(status) }
-      .getOrDefault(ShiftStatus.CLOSED),
-    startedAtEpochMs = startedAtEpochMs,
-    endedAtEpochMs = endedAtEpochMs,
-    updatedAtEpochMs = updatedAtEpochMs,
-  )
-
-  private fun ShiftSummaryQueryRow.toShiftSummary() = ShiftSummary(
-    shift = CashierShift(
+  private fun LocalShiftEntity.toDomainOrNull(): CashierShift? {
+    val parsedSource = SessionSource.entries.firstOrNull { it.name == sessionSource } ?: return null
+    val parsedStatus = ShiftStatus.entries.firstOrNull { it.name == status } ?: return null
+    return CashierShift(
       shiftId = shiftId,
       localReference = localReference,
       businessId = businessId,
       cashierId = cashierId,
       cashierDisplayNameSnapshot = cashierDisplayNameSnapshot,
-      sessionSource = runCatching { SessionSource.valueOf(sessionSource) }
-        .getOrDefault(SessionSource.OWNER_AUTHENTICATED),
-      status = runCatching { ShiftStatus.valueOf(status) }
-        .getOrDefault(ShiftStatus.CLOSED),
+      sessionSource = parsedSource,
+      status = parsedStatus,
       startedAtEpochMs = startedAtEpochMs,
       endedAtEpochMs = endedAtEpochMs,
       updatedAtEpochMs = updatedAtEpochMs,
-    ),
-    transactionCount = transactionCount,
-    cashSalesMinor = cashSalesMinor,
-    totalSalesMinor = totalSalesMinor,
-    pendingSyncCount = pendingSyncCount,
-    syncedCount = syncedCount,
-  )
+    )
+  }
+
+  private fun ShiftSummaryQueryRow.toShiftSummaryOrNull(): ShiftSummary? {
+    val parsedSource = SessionSource.entries.firstOrNull { it.name == sessionSource } ?: return null
+    val parsedStatus = ShiftStatus.entries.firstOrNull { it.name == status } ?: return null
+    return ShiftSummary(
+      shift = CashierShift(
+        shiftId = shiftId,
+        localReference = localReference,
+        businessId = businessId,
+        cashierId = cashierId,
+        cashierDisplayNameSnapshot = cashierDisplayNameSnapshot,
+        sessionSource = parsedSource,
+        status = parsedStatus,
+        startedAtEpochMs = startedAtEpochMs,
+        endedAtEpochMs = endedAtEpochMs,
+        updatedAtEpochMs = updatedAtEpochMs,
+      ),
+      transactionCount = transactionCount,
+      cashSalesMinor = cashSalesMinor,
+      totalSalesMinor = totalSalesMinor,
+      pendingSyncCount = pendingSyncCount,
+      syncedCount = syncedCount,
+    )
+  }
 
   companion object {
     const val DEBUG_SHIFT_BUSINESS_SCOPE = "debug-preview-local"

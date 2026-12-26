@@ -465,6 +465,14 @@ class RoomSaleRepository(
     payment: LocalPaymentEntity,
   ): FinalizedSale? {
     val paymentMethod = PaymentMethod.fromCodeOrNull(payment.method) ?: return null
+    val sessionSource = SessionSource.entries.firstOrNull { it.name == sale.sessionSource } ?: return null
+    val taxMode = sale.taxMode?.let { raw ->
+      TaxMode.entries.firstOrNull { it.name == raw } ?: return null
+    }
+    val roundingMode = FinancialRoundingMode.entries.firstOrNull { it.name == sale.roundingMode } ?: return null
+    val saleStatus = SaleStatus.entries.firstOrNull { it.name == sale.saleStatus } ?: return null
+    val syncStatus = SyncOutboxStatus.entries.firstOrNull { it.name == sale.syncStatus } ?: return null
+    val paymentStatus = PaymentStatus.entries.firstOrNull { it.name == payment.paymentStatus } ?: return null
     val currency = CurrencyConfig(
       code = sale.currencyCode,
       fractionDigits = sale.currencyFractionDigits,
@@ -476,8 +484,7 @@ class RoomSaleRepository(
       businessId = sale.businessId,
       cashierId = sale.cashierId,
       cashierDisplayName = sale.cashierDisplayName,
-      sessionSource = runCatching { SessionSource.valueOf(sale.sessionSource) }
-        .getOrDefault(SessionSource.OWNER_AUTHENTICATED),
+      sessionSource = sessionSource,
       createdAtEpochMs = sale.createdAtEpochMs,
       currencyConfig = currency,
       subtotalMinor = sale.subtotalMinor,
@@ -485,16 +492,13 @@ class RoomSaleRepository(
       discountLabel = sale.discountLabel,
       taxableBaseMinor = sale.taxableBaseMinor,
       taxAmountMinor = sale.taxAmountMinor,
-      taxMode = sale.taxMode?.let { runCatching { TaxMode.valueOf(it) }.getOrNull() },
+      taxMode = taxMode,
       taxRateBasisPoints = sale.taxRateBasisPoints,
       taxLabel = sale.taxLabel,
       grandTotalMinor = sale.grandTotalMinor,
-      roundingMode = runCatching { FinancialRoundingMode.valueOf(sale.roundingMode) }
-        .getOrDefault(FinancialRoundingMode.HALF_UP),
-      saleStatus = runCatching { SaleStatus.valueOf(sale.saleStatus) }
-        .getOrDefault(SaleStatus.COMPLETED_LOCAL),
-      syncStatus = runCatching { SyncOutboxStatus.valueOf(sale.syncStatus) }
-        .getOrDefault(SyncOutboxStatus.PENDING),
+      roundingMode = roundingMode,
+      saleStatus = saleStatus,
+      syncStatus = syncStatus,
       isProvisionalReference = sale.isProvisionalReference,
       receiptCreatedAtEpochMs = sale.receiptCreatedAtEpochMs,
       items = items.map { item ->
@@ -526,8 +530,7 @@ class RoomSaleRepository(
         amountReceivedMinor = payment.amountReceivedMinor,
         changeDueMinor = payment.changeDueMinor,
         currencyCode = payment.currencyCode,
-        paymentStatus = runCatching { PaymentStatus.valueOf(payment.paymentStatus) }
-          .getOrDefault(PaymentStatus.COMPLETED_LOCAL),
+        paymentStatus = paymentStatus,
         localPaymentReference = payment.localPaymentReference,
         providerReference = payment.providerReference,
         createdAtEpochMs = payment.createdAtEpochMs,

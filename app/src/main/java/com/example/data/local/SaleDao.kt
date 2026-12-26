@@ -163,7 +163,11 @@ interface SaleDao {
     LEFT JOIN (
       SELECT
         saleId,
-        MIN(method) AS method,
+        CASE
+          WHEN COUNT(DISTINCT method) = 1 THEN MIN(method)
+          WHEN COUNT(DISTINCT method) > 1 THEN 'MIXED'
+          ELSE NULL
+        END AS method,
         MIN(localPaymentReference) AS localPaymentReference
       FROM payments
       WHERE businessId = :businessId
@@ -182,7 +186,15 @@ interface SaleDao {
       AND (:includeDebugPreview = 1 OR s.syncStatus != 'BLOCKED_DEBUG_PREVIEW')
       AND (:startEpochMs IS NULL OR s.createdAtEpochMs >= :startEpochMs)
       AND (:endEpochMsExclusive IS NULL OR s.createdAtEpochMs < :endEpochMsExclusive)
-      AND (:paymentMethod IS NULL OR p.method = :paymentMethod)
+      AND (
+        :paymentMethod IS NULL
+        OR EXISTS (
+          SELECT 1 FROM payments pf
+          WHERE pf.businessId = :businessId
+            AND pf.saleId = s.saleId
+            AND pf.method = :paymentMethod
+        )
+      )
       AND (
         :escapedQuery = ''
         OR LOWER(s.localReference) LIKE '%' || LOWER(:escapedQuery) || '%' ESCAPE '\'
@@ -230,7 +242,11 @@ interface SaleDao {
     LEFT JOIN (
       SELECT
         saleId,
-        MIN(method) AS method,
+        CASE
+          WHEN COUNT(DISTINCT method) = 1 THEN MIN(method)
+          WHEN COUNT(DISTINCT method) > 1 THEN 'MIXED'
+          ELSE NULL
+        END AS method,
         MIN(localPaymentReference) AS localPaymentReference
       FROM payments
       WHERE businessId = :businessId
@@ -249,7 +265,15 @@ interface SaleDao {
       AND (:includeDebugPreview = 1 OR s.syncStatus != 'BLOCKED_DEBUG_PREVIEW')
       AND (:startEpochMs IS NULL OR s.createdAtEpochMs >= :startEpochMs)
       AND (:endEpochMsExclusive IS NULL OR s.createdAtEpochMs < :endEpochMsExclusive)
-      AND (:paymentMethod IS NULL OR p.method = :paymentMethod)
+      AND (
+        :paymentMethod IS NULL
+        OR EXISTS (
+          SELECT 1 FROM payments pf
+          WHERE pf.businessId = :businessId
+            AND pf.saleId = s.saleId
+            AND pf.method = :paymentMethod
+        )
+      )
       AND (
         :escapedQuery = ''
         OR LOWER(s.localReference) LIKE '%' || LOWER(:escapedQuery) || '%' ESCAPE '\'
@@ -282,7 +306,7 @@ interface SaleDao {
     SELECT
       COUNT(*) AS transactionCount,
       COALESCE(SUM(s.grandTotalMinor), 0) AS totalSalesMinor,
-      COALESCE(SUM(CASE WHEN p.method = 'CASH' THEN s.grandTotalMinor ELSE 0 END), 0) AS cashSalesMinor,
+      COALESCE(SUM(MIN(COALESCE(p.cashAmountMinor, 0), MAX(COALESCE(s.grandTotalMinor, 0), 0))), 0) AS cashSalesMinor,
       COALESCE(SUM(CASE WHEN s.syncStatus IN ('PENDING', 'IN_PROGRESS', 'FAILED') THEN 1 ELSE 0 END), 0) AS pendingSyncCount,
       COALESCE(SUM(CASE WHEN s.saleStatus = 'ACCEPTED_BY_OWNER' AND s.syncStatus = 'SYNCED' THEN 1 ELSE 0 END), 0) AS syncedCount,
       COALESCE(SUM(CASE WHEN s.syncStatus = 'BLOCKED_DEBUG_PREVIEW' THEN 1 ELSE 0 END), 0) AS debugPreviewCount
@@ -290,7 +314,7 @@ interface SaleDao {
     LEFT JOIN (
       SELECT
         saleId,
-        MIN(method) AS method,
+        COALESCE(SUM(CASE WHEN method = 'CASH' AND paymentStatus = 'COMPLETED_LOCAL' THEN MAX(amountDueMinor, 0) ELSE 0 END), 0) AS cashAmountMinor,
         MIN(localPaymentReference) AS localPaymentReference
       FROM payments
       WHERE businessId = :businessId
@@ -301,7 +325,15 @@ interface SaleDao {
       AND (:includeDebugPreview = 1 OR s.syncStatus != 'BLOCKED_DEBUG_PREVIEW')
       AND (:startEpochMs IS NULL OR s.createdAtEpochMs >= :startEpochMs)
       AND (:endEpochMsExclusive IS NULL OR s.createdAtEpochMs < :endEpochMsExclusive)
-      AND (:paymentMethod IS NULL OR p.method = :paymentMethod)
+      AND (
+        :paymentMethod IS NULL
+        OR EXISTS (
+          SELECT 1 FROM payments pf
+          WHERE pf.businessId = :businessId
+            AND pf.saleId = s.saleId
+            AND pf.method = :paymentMethod
+        )
+      )
       AND (
         :escapedQuery = ''
         OR LOWER(s.localReference) LIKE '%' || LOWER(:escapedQuery) || '%' ESCAPE '\'
@@ -430,6 +462,7 @@ interface SaleDao {
       AND o.entityType = 'SALE'
       AND o.status = 'PENDING'
       AND s.saleStatus = 'PENDING_OWNER_SYNC'
+      AND s.sessionSource = 'OWNER_AUTHENTICATED'
       AND s.syncStatus != 'BLOCKED_DEBUG_PREVIEW'
     ORDER BY o.createdAtEpochMs ASC, o.outboxId ASC
     LIMIT :limit
@@ -449,6 +482,7 @@ interface SaleDao {
       AND o.status = 'FAILED'
       AND o.attemptCount < :maxAttempts
       AND s.saleStatus = 'PENDING_OWNER_SYNC'
+      AND s.sessionSource = 'OWNER_AUTHENTICATED'
       AND s.syncStatus != 'BLOCKED_DEBUG_PREVIEW'
     ORDER BY o.createdAtEpochMs ASC, o.outboxId ASC
     LIMIT :limit
@@ -557,6 +591,7 @@ interface SaleDao {
     if (entry.status != "PENDING" && entry.status != "FAILED") return null
 
     val sale = getSaleById(businessId, entry.entityId) ?: return null
+    if (sale.sessionSource != "OWNER_AUTHENTICATED") return null
     if (sale.saleStatus != "PENDING_OWNER_SYNC") return null
     if (sale.syncStatus == "BLOCKED_DEBUG_PREVIEW" ||
       sale.syncStatus == "SYNCED" ||

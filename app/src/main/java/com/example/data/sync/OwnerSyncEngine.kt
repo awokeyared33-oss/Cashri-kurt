@@ -138,7 +138,8 @@ class RoomOwnerSyncCoordinator(
     activeSession: CashierSession?,
     pairingPayload: String,
   ): OwnerPairingResult = withContext(ioDispatcher) {
-    if (activeSession == null || activeSession.sessionId.isBlank()) {
+    val now = clockMs()
+    if (activeSession == null || activeSession.sessionId.isBlank() || activeSession.cashierId.isBlank()) {
       return@withContext OwnerPairingResult.Rejected(
         "Sign in with an Owner-authenticated cashier session before pairing.",
       )
@@ -146,6 +147,11 @@ class RoomOwnerSyncCoordinator(
     if (activeSession.source != SessionSource.OWNER_AUTHENTICATED) {
       return@withContext OwnerPairingResult.Rejected(
         "Debug preview sessions cannot pair with the Owner application.",
+      )
+    }
+    if (activeSession.expiresAtEpochMs != null && now >= activeSession.expiresAtEpochMs) {
+      return@withContext OwnerPairingResult.AuthExpired(
+        "Your cashier session has expired. Please sign in again.",
       )
     }
     val sessionBusinessId = activeSession.businessId?.trim().orEmpty()
@@ -160,8 +166,6 @@ class RoomOwnerSyncCoordinator(
           ?: FailClosedOwnerPairingGateway.DEFAULT_UNAVAILABLE_REASON,
       )
     }
-
-    val now = clockMs()
     val result = try {
       pairingGateway.pair(
         OwnerPairingRequest(
@@ -191,6 +195,12 @@ class RoomOwnerSyncCoordinator(
         if (record.verificationStatus != BusinessVerificationStatus.VERIFIED) {
           return@withContext OwnerPairingResult.BusinessVerificationFailed(
             "Owner business identity verification failed.",
+          )
+        }
+        val verifiedAtMs = clockMs()
+        if (!record.isActiveAndVerified(verifiedAtMs)) {
+          return@withContext OwnerPairingResult.BusinessVerificationFailed(
+            "Owner pairing record is inactive, expired, revoked, or missing owner identity.",
           )
         }
         val currentMeta = ensureSnapshotLoaded().syncMetadata
@@ -348,6 +358,7 @@ class RoomOwnerSyncCoordinator(
 
           val finalizedSale = saleFinalizer.getFinalizedSale(verifiedBusinessId, claimed.entityId)
           if (finalizedSale == null ||
+            finalizedSale.sessionSource != SessionSource.OWNER_AUTHENTICATED ||
             !BusinessIdentityVerifier.verifyRecordBelongsToBusiness(
               expectedBusinessId = verifiedBusinessId,
               recordBusinessId = finalizedSale.businessId,
