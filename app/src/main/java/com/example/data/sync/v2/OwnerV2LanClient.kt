@@ -402,12 +402,7 @@ class OwnerV2LanClient(
     if (!httpRes.isSuccessful) {
       val msg = OwnerV2JsonCodec.decodeErrorMessage(httpRes.body)
         ?: "Handshake denied (${httpRes.code})."
-      val status = when {
-        msg.contains("revoked", ignoreCase = true) -> OwnerV2DeviceStatus.REVOKED
-        msg.contains("pending", ignoreCase = true) -> OwnerV2DeviceStatus.PENDING_APPROVAL
-        msg.contains("not registered", ignoreCase = true) -> OwnerV2DeviceStatus.NOT_PAIRED
-        else -> null
-      }
+      val status = classifyHandshakeOrSessionAuthStatus(msg)
       if (httpRes.code == 403 && msg.contains("business", ignoreCase = true)) {
         return OwnerV2CallResult.IdentityMismatch(msg)
       }
@@ -616,7 +611,7 @@ class OwnerV2LanClient(
         ?: "Encrypted request to $endpoint failed (${httpRes.code})."
       return when (httpRes.code) {
         401, 403 -> OwnerV2CallResult.AuthOrApprovalError(
-          status = if (msg.contains("revoked", ignoreCase = true)) OwnerV2DeviceStatus.REVOKED else null,
+          status = classifyHandshakeOrSessionAuthStatus(msg),
           httpCode = httpRes.code,
           message = msg,
         )
@@ -656,6 +651,9 @@ class OwnerV2LanClient(
       throw IllegalArgumentException("Invalid Owner port: $port")
     }
     val bodyBytes = body?.toByteArray(Charsets.UTF_8) ?: ByteArray(0)
+    if (bodyBytes.size > LanV2SecureChannel.MAX_HTTP_BODY_BYTES) {
+      return null
+    }
     return try {
       Socket().use { socket ->
         socket.soTimeout = readTimeoutMs
@@ -740,6 +738,21 @@ class OwnerV2LanClient(
         throw IllegalStateException("HTTP response header exceeded limit")
       }
       buffer.write(b)
+    }
+  }
+
+  private fun classifyHandshakeOrSessionAuthStatus(msg: String): OwnerV2DeviceStatus? {
+    val lower = msg.lowercase(Locale.ROOT)
+    // Owner returns combined 403 messages ("...pending approval, or revoked...").
+    // Preserve local device state rather than falsely escalating PENDING_APPROVAL to REVOKED.
+    if (lower.contains("pending") && lower.contains("revoked")) {
+      return null
+    }
+    return when {
+      lower.contains("revoked") -> OwnerV2DeviceStatus.REVOKED
+      lower.contains("pending") -> OwnerV2DeviceStatus.PENDING_APPROVAL
+      lower.contains("not registered") -> OwnerV2DeviceStatus.NOT_PAIRED
+      else -> null
     }
   }
 

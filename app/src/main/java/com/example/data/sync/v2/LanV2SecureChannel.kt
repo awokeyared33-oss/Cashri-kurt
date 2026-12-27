@@ -44,8 +44,8 @@ object LanV2SecureChannel {
   const val DIR_C2S = "C2S"
   const val DIR_S2C = "S2C"
 
-  const val MAX_PLAINTEXT_JSON_BYTES = 1_500_000
-  const val MAX_CIPHERTEXT_B64_CHARS = 2_200_000
+  const val MAX_PLAINTEXT_JSON_BYTES = 700_000
+  const val MAX_CIPHERTEXT_B64_CHARS = 960_000
   const val MAX_HTTP_BODY_BYTES = 2 * 1024 * 1024
   const val MAX_TRANSACTIONS_PER_BATCH = 500
   const val CHALLENGE_TTL_MS = 60_000L
@@ -364,6 +364,9 @@ object LanV2SecureChannel {
     cipher.init(Cipher.DECRYPT_MODE, key, GCMParameterSpec(GCM_TAG_BITS, iv))
     cipher.updateAAD(aad)
     val plainBytes = cipher.doFinal(cipherBytes)
+    require(plainBytes.size <= MAX_PLAINTEXT_JSON_BYTES) {
+      "Frame payload exceeds maximum plaintext size"
+    }
     return String(plainBytes, Charsets.UTF_8)
   }
 

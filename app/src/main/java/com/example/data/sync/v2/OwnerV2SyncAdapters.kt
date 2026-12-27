@@ -409,7 +409,7 @@ class LanV2OwnerSyncTransport(
                   ?: resp.message.ifBlank { "Rejected by Owner server." }
                 results[tx.id] = SaleSyncAck.Rejected(
                   reason = msg,
-                  code = info?.reasonCode ?: "OWNER_REJECTED",
+                  code = info?.reasonCode?.takeIf { it.isNotBlank() } ?: "OWNER_REJECTED",
                 )
               }
               else -> {

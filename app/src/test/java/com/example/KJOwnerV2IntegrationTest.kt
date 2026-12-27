@@ -32,6 +32,7 @@ import com.example.data.sync.v2.OwnerV2LanClient
 import com.example.data.sync.v2.OwnerV2PairingParseResult
 import com.example.data.sync.v2.OwnerV2QrPairing
 import com.example.data.sync.v2.OwnerV2RejectionReasons
+import com.example.data.sync.v2.SecureFrameEnvelopeDto
 import com.example.domain.auth.CashierSession
 import com.example.domain.auth.SessionSource
 import com.example.domain.sync.OwnerPairingResult
@@ -46,10 +47,14 @@ import java.net.InetAddress
 import java.net.ServerSocket
 import java.net.Socket
 import java.net.URLEncoder
+import android.util.Base64
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
+import javax.crypto.Cipher
+import javax.crypto.spec.GCMParameterSpec
+import javax.crypto.spec.SecretKeySpec
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
 import org.json.JSONArray
@@ -110,6 +115,7 @@ class KJOwnerV2IntegrationTest {
     @Volatile var rejectMessage: String = "Unit price mismatch against Owner catalog"
     @Volatile var lastReceivedToken: String? = null
     @Volatile var lastReceivedCashierIdMatchesDevice: Boolean = false
+    @Volatile var customHandshake403Message: String? = null
 
     val acceptedTxIds = ConcurrentHashMap.newKeySet<String>()
     private val challenges = ConcurrentHashMap<String, java.security.KeyPair>()
@@ -312,6 +318,9 @@ class KJOwnerV2IntegrationTest {
             clientPub,
           )
           if (!sigOk) return 403 to """{"message":"Bad client handshake signature"}"""
+          customHandshake403Message?.let { msg ->
+            return 403 to JSONObject().put("message", msg).toString()
+          }
           if (registerStatus == "REVOKED") {
             return 403 to """{"message":"Device is revoked by Owner"}"""
           }
@@ -929,5 +938,178 @@ class KJOwnerV2IntegrationTest {
       migrated.close()
       context.deleteDatabase(dbName)
     }
+  }
+
+  @Test
+  fun payloadLimits_700kPlaintextAnd960kCiphertextEnforcedSymmetrically() {
+    assertEquals(700_000, LanV2SecureChannel.MAX_PLAINTEXT_JSON_BYTES)
+    assertEquals(960_000, LanV2SecureChannel.MAX_CIPHERTEXT_B64_CHARS)
+    assertEquals(2 * 1024 * 1024, LanV2SecureChannel.MAX_HTTP_BODY_BYTES)
+
+    val kpA = LanV2SecureChannel.generateEphemeralEcKeyPair()
+    val kpB = LanV2SecureChannel.generateEphemeralEcKeyPair()
+    val shared = LanV2SecureChannel.computeEcdhSharedSecret(
+      kpA.private,
+      LanV2SecureChannel.encodePublicKey(kpB.public),
+    )
+    val keys = LanV2SecureChannel.deriveSessionKeys(
+      sharedSecret = shared,
+      salt = LanV2SecureChannel.computeChallengeSalt("n_lim", "o_eph", "c_eph"),
+      domain = "TRAFFIC",
+      sessionId = "sess_lim",
+      deviceId = "dev_lim",
+      businessId = "biz_lim",
+    )
+
+    // Exact 700,000-byte plaintext round-trips cleanly and stays well within 960,000 B64 chars & HTTP cap.
+    val exactPayload = "a".repeat(700_000)
+    val env = LanV2SecureChannel.encryptFrame(
+      keys = keys,
+      direction = LanV2SecureChannel.DIR_C2S,
+      sessionId = "sess_lim",
+      deviceId = "dev_lim",
+      businessId = "biz_lim",
+      endpoint = "/api/v2/transactions/push",
+      seq = 1L,
+      plaintextJson = exactPayload,
+    )
+    assertTrue(env.ciphertextB64.length <= 960_000)
+    assertTrue(
+      OwnerV2JsonCodec.encodeSecureFrame(env).toByteArray(Charsets.UTF_8).size <=
+        LanV2SecureChannel.MAX_HTTP_BODY_BYTES,
+    )
+    assertEquals(
+      exactPayload,
+      LanV2SecureChannel.decryptFrame(
+        keys = keys,
+        expectedDirection = LanV2SecureChannel.DIR_C2S,
+        expectedEndpoint = "/api/v2/transactions/push",
+        envelope = env,
+      ),
+    )
+
+    // 700,001-byte plaintext must fail in encryptFrame.
+    val overPlain = runCatching {
+      LanV2SecureChannel.encryptFrame(
+        keys = keys,
+        direction = LanV2SecureChannel.DIR_C2S,
+        sessionId = "sess_lim",
+        deviceId = "dev_lim",
+        businessId = "biz_lim",
+        endpoint = "/api/v2/transactions/push",
+        seq = 2L,
+        plaintextJson = "b".repeat(700_001),
+      )
+    }
+    assertTrue(overPlain.isFailure)
+
+    // 960,001-char ciphertext must fail in decryptFrame.
+    val overCipher = runCatching {
+      LanV2SecureChannel.decryptFrame(
+        keys = keys,
+        expectedDirection = LanV2SecureChannel.DIR_C2S,
+        expectedEndpoint = "/api/v2/transactions/push",
+        envelope = env.copy(ciphertextB64 = "A".repeat(960_001)),
+      )
+    }
+    assertTrue(overCipher.isFailure)
+
+    // Raw 700,001-byte plaintext encrypted into < 960,000 B64 chars must still fail in decryptFrame.
+    val nonce = LanV2SecureChannel.generateFrameNonce()
+    val rawIv = LanV2SecureChannel.buildDeterministicIv(keys.c2sIvPrefix4, 3L)
+    val rawAad = LanV2SecureChannel.buildAad(
+      LanV2SecureChannel.DIR_C2S,
+      "sess_lim",
+      "dev_lim",
+      "biz_lim",
+      "/api/v2/transactions/push",
+      3L,
+      nonce,
+    )
+    val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+    cipher.init(Cipher.ENCRYPT_MODE, SecretKeySpec(keys.c2sKeyBytes, "AES"), GCMParameterSpec(128, rawIv))
+    cipher.updateAAD(rawAad)
+    val oversizedB64 = Base64.encodeToString(cipher.doFinal(ByteArray(700_001) { 'c'.code.toByte() }), Base64.NO_WRAP)
+    assertTrue(oversizedB64.length <= 960_000)
+    val overDecrypted = runCatching {
+      LanV2SecureChannel.decryptFrame(
+        keys = keys,
+        expectedDirection = LanV2SecureChannel.DIR_C2S,
+        expectedEndpoint = "/api/v2/transactions/push",
+        envelope = SecureFrameEnvelopeDto(
+          protocolVersion = 2,
+          sessionId = "sess_lim",
+          deviceId = "dev_lim",
+          businessId = "biz_lim",
+          endpoint = "/api/v2/transactions/push",
+          seq = 3L,
+          frameNonce = nonce,
+          ciphertextB64 = oversizedB64,
+        ),
+      )
+    }
+    assertTrue(overDecrypted.isFailure)
+  }
+
+  @Test
+  fun combinedOwnerAuth403_doesNotFalselyMarkPendingDeviceRevoked() = runBlocking {
+    TestOwnerV2LoopbackServer(clockMs = { fixedNow }).use { server ->
+      server.start()
+      val identityStore = InMemoryOwnerV2IdentityStore()
+      val client = OwnerV2LanClient(identityStore = identityStore, clockMs = { fixedNow })
+      val gateway = LanV2OwnerPairingGateway(identityStore, client, clockMs = { fixedNow })
+      val transport = LanV2OwnerSyncTransport(identityStore, client, clockMs = { fixedNow })
+      val cartRepo = RoomCartRepository(db.cartDao())
+      val saleRepo = RoomSaleRepository(db.saleDao(), cartRepo, isDebugBuild = false)
+      val catalogRepo = RoomCatalogRepository(db.catalogDao())
+      val pairingStorage = InMemoryPairingStorage()
+
+      val coordinator = RoomOwnerSyncCoordinator(
+        saleDao = db.saleDao(),
+        saleFinalizer = saleRepo,
+        catalogRepository = catalogRepo,
+        pairingStorage = pairingStorage,
+        pairingGateway = gateway,
+        syncTransport = transport,
+        clockMs = { fixedNow },
+      )
+
+      val session = ownerSession()
+      val qr = "kurtjumbo://pair?biz=${server.businessId}&role=OWNER&dev=Main+Owner" +
+        "&host=127.0.0.1&port=${server.port}&pk=${server.serverPublicKeyB64}&n=n2&pt=pending_tok"
+
+      server.registerStatus = "PENDING_APPROVAL"
+      val pairedPending = coordinator.pairWithOwner(session, qr)
+      assertTrue(pairedPending is OwnerPairingResult.PendingApproval)
+      assertEquals(OwnerV2DeviceStatus.PENDING_APPROVAL, identityStore.loadConfig().deviceStatus)
+
+      // Exact combined 403 message from OwnerSyncServer must NOT escalate PENDING_APPROVAL -> REVOKED.
+      server.customHandshake403Message = "Device not registered, pending approval, or revoked by Owner"
+      val checkRes = coordinator.checkApprovalStatus(session)
+      assertTrue(checkRes is OwnerPairingResult.PendingApproval)
+      assertEquals(OwnerV2DeviceStatus.PENDING_APPROVAL, identityStore.loadConfig().deviceStatus)
+      assertFalse(pairingStorage.load().pairingRecord?.isRevoked == true)
+
+      // Explicit revocation message must still transition to REVOKED.
+      server.customHandshake403Message = "Device is revoked by Owner"
+      val revokedCheck = coordinator.checkApprovalStatus(session)
+      assertTrue(revokedCheck is OwnerPairingResult.Rejected)
+      assertEquals(OwnerV2DeviceStatus.REVOKED, identityStore.loadConfig().deviceStatus)
+    }
+  }
+
+  @Test
+  fun executeRequest_rejectsOutboundBodyExceedingMaxHttpBodyBytes() {
+    val client = OwnerV2LanClient(identityStore = InMemoryOwnerV2IdentityStore(), clockMs = { fixedNow })
+    val oversized = "x".repeat(LanV2SecureChannel.MAX_HTTP_BODY_BYTES + 1)
+    assertNull(
+      client.executeRequest(
+        host = "127.0.0.1",
+        port = 8089,
+        method = "POST",
+        path = "/api/v2/transactions/push",
+        body = oversized,
+      ),
+    )
   }
 }
