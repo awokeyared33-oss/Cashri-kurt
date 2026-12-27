@@ -38,6 +38,7 @@ import com.example.data.payment.SaleFinalizerRepository
 import com.example.data.reporting.ReportingRepository
 import com.example.data.staff.StaffAndShiftRepository
 import com.example.data.sync.OwnerSyncCoordinator
+import com.example.data.sync.v2.OwnerV2IdentityStore
 import com.example.domain.auth.CashierSession
 import com.example.domain.auth.SessionSource
 import com.example.domain.auth.SessionState
@@ -282,6 +283,7 @@ fun KJAppRoot(
   transactionHistoryRepository: TransactionHistoryRepository? = null,
   reportingRepository: ReportingRepository? = null,
   ownerSyncCoordinator: OwnerSyncCoordinator? = null,
+  ownerV2IdentityStore: OwnerV2IdentityStore? = null,
   staffAndShiftRepository: StaffAndShiftRepository? = null,
   receiptPrinter: ReceiptPrinter = UnconfiguredReceiptPrinter,
 ) {
@@ -350,6 +352,7 @@ fun KJAppRoot(
         transactionHistoryRepository = transactionHistoryRepository,
         reportingRepository = reportingRepository,
         ownerSyncCoordinator = ownerSyncCoordinator,
+        ownerV2IdentityStore = ownerV2IdentityStore,
         staffAndShiftRepository = staffAndShiftRepository,
         receiptPrinter = receiptPrinter,
         modifier = modifier,
@@ -378,6 +381,7 @@ fun KJAppShell(
   transactionHistoryRepository: TransactionHistoryRepository? = null,
   reportingRepository: ReportingRepository? = null,
   ownerSyncCoordinator: OwnerSyncCoordinator? = null,
+  ownerV2IdentityStore: OwnerV2IdentityStore? = null,
   staffAndShiftRepository: StaffAndShiftRepository? = null,
   receiptPrinter: ReceiptPrinter = UnconfiguredReceiptPrinter,
 ) {
@@ -544,6 +548,7 @@ fun KJAppShell(
             factory = SyncViewModel.Factory(
               coordinator = effectiveSyncCoordinator,
               activeSession = activeSession,
+              ownerV2IdentityStore = ownerV2IdentityStore,
             ),
           )
           val syncUiState by syncViewModel.uiState.collectAsStateWithLifecycle()
@@ -558,6 +563,19 @@ fun KJAppShell(
             onRequestUnpair = syncViewModel::onRequestUnpair,
             onDismissUnpairDialog = syncViewModel::onDismissUnpairDialog,
             onConfirmUnpair = syncViewModel::onConfirmUnpair,
+            onOpenQrScanner = syncViewModel::onOpenQrScanner,
+            onDismissQrScanner = syncViewModel::onDismissQrScanner,
+            onQrCodeScanned = syncViewModel::onQrCodeScanned,
+            onSetManualPairingMode = syncViewModel::onSetManualPairingMode,
+            onManualHostChange = syncViewModel::onManualHostChange,
+            onManualPortChange = syncViewModel::onManualPortChange,
+            onManualBusinessIdChange = syncViewModel::onManualBusinessIdChange,
+            onManualPublicKeyChange = syncViewModel::onManualPublicKeyChange,
+            onManualPairingTokenChange = syncViewModel::onManualPairingTokenChange,
+            onManualOwnerPinChange = syncViewModel::onManualOwnerPinChange,
+            onCheckApprovalStatus = syncViewModel::onCheckApprovalStatus,
+            onConfirmReplaceOwner = syncViewModel::onConfirmReplaceExistingOwner,
+            onDismissConflictDialog = syncViewModel::onDismissConflictDialog,
           )
         }
         composable(KJDestination.ROUTE_PROFILE) {

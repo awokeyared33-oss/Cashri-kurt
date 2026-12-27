@@ -26,12 +26,16 @@ import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.Inventory2
 import androidx.compose.material.icons.rounded.Link
 import androidx.compose.material.icons.rounded.Lock
+import androidx.compose.material.icons.rounded.QrCodeScanner
 import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.Router
+import androidx.compose.material.icons.rounded.Security
 import androidx.compose.material.icons.rounded.Sync
 import androidx.compose.material.icons.rounded.VerifiedUser
 import androidx.compose.material.icons.rounded.WarningAmber
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -62,6 +66,8 @@ import com.example.ui.components.KJScreenHeader
 import com.example.ui.components.KJSecondaryButton
 import com.example.ui.components.KJStatusIndicator
 import com.example.ui.components.KJStatusTone
+import com.example.data.sync.v2.OwnerV2DeviceStatus
+import com.example.ui.sync.OwnerQrScannerDialog
 import com.example.ui.sync.SyncUiState
 import com.example.ui.theme.KJColors
 import com.example.ui.theme.KJCornerRadius
@@ -90,39 +96,84 @@ fun SyncScreen(
   onDismissUnpairDialog: () -> Unit,
   onConfirmUnpair: () -> Unit,
   modifier: Modifier = Modifier,
+  onOpenQrScanner: () -> Unit = {},
+  onDismissQrScanner: () -> Unit = {},
+  onQrCodeScanned: (String) -> Unit = {},
+  onSetManualPairingMode: (Boolean) -> Unit = {},
+  onManualHostChange: (String) -> Unit = {},
+  onManualPortChange: (String) -> Unit = {},
+  onManualBusinessIdChange: (String) -> Unit = {},
+  onManualPublicKeyChange: (String) -> Unit = {},
+  onManualPairingTokenChange: (String) -> Unit = {},
+  onManualOwnerPinChange: (String) -> Unit = {},
+  onCheckApprovalStatus: () -> Unit = {},
+  onConfirmReplaceOwner: () -> Unit = {},
+  onDismissConflictDialog: () -> Unit = {},
 ) {
   val dateFormat = remember {
     SimpleDateFormat("MMM d, yyyy • HH:mm", Locale.US)
   }
 
-  val headerTone = when (uiState.connectionStatus) {
-    OwnerConnectionStatus.CONNECTED -> KJStatusTone.SUCCESS
-    OwnerConnectionStatus.PAIRING_IN_PROGRESS -> KJStatusTone.INFO
-    OwnerConnectionStatus.PAIRING_REJECTED,
-    OwnerConnectionStatus.BUSINESS_VERIFICATION_FAILED,
-    OwnerConnectionStatus.AUTH_EXPIRED,
+  val isPendingApproval = uiState.ownerDeviceStatus == OwnerV2DeviceStatus.PENDING_APPROVAL
+  val isRevoked = uiState.ownerDeviceStatus == OwnerV2DeviceStatus.REVOKED
+
+  val headerTone = when {
+    isRevoked -> KJStatusTone.DANGER
+    isPendingApproval -> KJStatusTone.WARNING
+    uiState.connectionStatus == OwnerConnectionStatus.CONNECTED -> KJStatusTone.SUCCESS
+    uiState.connectionStatus == OwnerConnectionStatus.PAIRING_IN_PROGRESS -> KJStatusTone.INFO
+    uiState.connectionStatus == OwnerConnectionStatus.PAIRING_REJECTED ||
+      uiState.connectionStatus == OwnerConnectionStatus.BUSINESS_VERIFICATION_FAILED ||
+      uiState.connectionStatus == OwnerConnectionStatus.AUTH_EXPIRED
     -> KJStatusTone.DANGER
-    OwnerConnectionStatus.NOT_CONNECTED,
-    OwnerConnectionStatus.CONNECTION_UNAVAILABLE,
-    -> KJStatusTone.WARNING
+    else -> KJStatusTone.WARNING
   }
 
-  val headerLabel = when (uiState.connectionStatus) {
-    OwnerConnectionStatus.NOT_CONNECTED -> stringResource(R.string.sync_conn_not_connected)
-    OwnerConnectionStatus.PAIRING_IN_PROGRESS -> stringResource(R.string.sync_conn_pairing)
-    OwnerConnectionStatus.CONNECTED -> stringResource(R.string.sync_conn_connected)
-    OwnerConnectionStatus.AUTH_EXPIRED -> stringResource(R.string.sync_conn_auth_expired)
-    OwnerConnectionStatus.CONNECTION_UNAVAILABLE -> stringResource(R.string.sync_conn_unavailable)
-    OwnerConnectionStatus.PAIRING_REJECTED -> stringResource(R.string.sync_conn_rejected)
-    OwnerConnectionStatus.BUSINESS_VERIFICATION_FAILED -> stringResource(R.string.sync_conn_verification_failed)
+  val headerLabel = when {
+    isRevoked -> stringResource(R.string.sync_conn_revoked)
+    isPendingApproval -> stringResource(R.string.sync_conn_pending_approval)
+    uiState.connectionStatus == OwnerConnectionStatus.NOT_CONNECTED -> stringResource(R.string.sync_conn_not_connected)
+    uiState.connectionStatus == OwnerConnectionStatus.PAIRING_IN_PROGRESS -> stringResource(R.string.sync_conn_pairing)
+    uiState.connectionStatus == OwnerConnectionStatus.CONNECTED -> stringResource(R.string.sync_conn_connected)
+    uiState.connectionStatus == OwnerConnectionStatus.AUTH_EXPIRED -> stringResource(R.string.sync_conn_auth_expired)
+    uiState.connectionStatus == OwnerConnectionStatus.CONNECTION_UNAVAILABLE -> stringResource(R.string.sync_conn_unavailable)
+    uiState.connectionStatus == OwnerConnectionStatus.PAIRING_REJECTED -> stringResource(R.string.sync_conn_rejected)
+    else -> stringResource(R.string.sync_conn_verification_failed)
   }
 
-  if (uiState.isPairingDialogVisible) {
+  if (uiState.isQrScannerVisible) {
+    OwnerQrScannerDialog(
+      onQrDecoded = onQrCodeScanned,
+      onDismiss = onDismissQrScanner,
+    )
+  }
+
+  if (uiState.isPairingDialogVisible && !uiState.isQrScannerVisible) {
     OwnerPairingDialog(
       uiState = uiState,
       onPayloadChange = onPairingPayloadChange,
+      onOpenQrScanner = onOpenQrScanner,
+      onSetManualMode = onSetManualPairingMode,
+      onManualHostChange = onManualHostChange,
+      onManualPortChange = onManualPortChange,
+      onManualBusinessIdChange = onManualBusinessIdChange,
+      onManualPublicKeyChange = onManualPublicKeyChange,
+      onManualPairingTokenChange = onManualPairingTokenChange,
+      onManualOwnerPinChange = onManualOwnerPinChange,
       onSubmit = onSubmitPairing,
       onDismiss = onDismissPairingDialog,
+    )
+  }
+
+  if (!uiState.pairingConflictMessage.isNullOrBlank()) {
+    KJConfirmationDialog(
+      title = stringResource(R.string.sync_conflict_title),
+      message = uiState.pairingConflictMessage,
+      confirmLabel = stringResource(R.string.sync_conflict_confirm),
+      dismissLabel = stringResource(R.string.action_cancel),
+      destructive = true,
+      onConfirm = onConfirmReplaceOwner,
+      onDismiss = onDismissConflictDialog,
     )
   }
 
@@ -300,6 +351,27 @@ fun SyncScreen(
             )
           }
 
+          if (!uiState.pairedHostDisplay.isNullOrBlank()) {
+            Spacer(modifier = Modifier.height(KJSpacing.Sm))
+            SyncDetailRow(
+              icon = Icons.Rounded.Router,
+              label = stringResource(R.string.sync_owner_host_label),
+              value = uiState.pairedHostDisplay,
+              valueColor = KJColors.MainText,
+              testTag = "sync_owner_host_value",
+            )
+          }
+
+          if (uiState.isSyncContractConfigured) {
+            Spacer(modifier = Modifier.height(KJSpacing.Sm))
+            SyncDetailRow(
+              icon = Icons.Rounded.Security,
+              label = stringResource(R.string.sync_owner_protocol_label),
+              value = stringResource(R.string.sync_owner_protocol_v2),
+              valueColor = KJColors.PrimaryBlue,
+            )
+          }
+
           if (uiState.isDebugPreviewSession) {
             Spacer(modifier = Modifier.height(KJSpacing.Md))
             SyncNoticeBanner(
@@ -463,6 +535,16 @@ fun SyncScreen(
           modifier = Modifier.fillMaxWidth(),
           verticalArrangement = Arrangement.spacedBy(KJSpacing.Sm),
         ) {
+          if (isPendingApproval && uiState.isPairingContractConfigured && !uiState.isDebugPreviewSession) {
+            KJPrimaryButton(
+              text = stringResource(R.string.sync_action_check_approval),
+              onClick = onCheckApprovalStatus,
+              enabled = !uiState.isPairingInProgress,
+              leadingIcon = Icons.Rounded.Refresh,
+              modifier = Modifier.testTag("sync_check_approval_button"),
+            )
+          }
+
           KJPrimaryButton(
             text = if (uiState.pairedBusinessId == null) {
               stringResource(R.string.sync_action_connect)
@@ -637,6 +719,14 @@ private fun SyncNoticeBanner(
 private fun OwnerPairingDialog(
   uiState: SyncUiState,
   onPayloadChange: (String) -> Unit,
+  onOpenQrScanner: () -> Unit,
+  onSetManualMode: (Boolean) -> Unit,
+  onManualHostChange: (String) -> Unit,
+  onManualPortChange: (String) -> Unit,
+  onManualBusinessIdChange: (String) -> Unit,
+  onManualPublicKeyChange: (String) -> Unit,
+  onManualPairingTokenChange: (String) -> Unit,
+  onManualOwnerPinChange: (String) -> Unit,
   onSubmit: () -> Unit,
   onDismiss: () -> Unit,
 ) {
@@ -650,7 +740,10 @@ private fun OwnerPairingDialog(
       )
     },
     text = {
-      Column(verticalArrangement = Arrangement.spacedBy(KJSpacing.Sm)) {
+      Column(
+        modifier = Modifier.verticalScroll(rememberScrollState()),
+        verticalArrangement = Arrangement.spacedBy(KJSpacing.Sm),
+      ) {
         if (!uiState.isPairingContractConfigured) {
           Text(
             text = stringResource(R.string.sync_pairing_contract_missing),
@@ -661,19 +754,107 @@ private fun OwnerPairingDialog(
             style = MaterialTheme.typography.bodySmall.copy(color = KJColors.SecondaryText),
           )
         } else {
-          Text(
-            text = stringResource(R.string.sync_pairing_dialog_prompt),
-            style = MaterialTheme.typography.bodySmall.copy(color = KJColors.SecondaryText),
-          )
-          OutlinedTextField(
-            value = uiState.pairingPayloadInput,
-            onValueChange = onPayloadChange,
-            label = { Text(stringResource(R.string.sync_pairing_code_label)) },
-            singleLine = true,
-            modifier = Modifier
-              .fillMaxWidth()
-              .testTag("sync_pairing_input"),
-          )
+          Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(KJSpacing.Sm),
+          ) {
+            FilterChip(
+              selected = !uiState.isManualPairingMode,
+              onClick = { onSetManualMode(false) },
+              label = { Text(stringResource(R.string.sync_pairing_tab_qr)) },
+              modifier = Modifier.testTag("sync_pairing_tab_qr"),
+            )
+            FilterChip(
+              selected = uiState.isManualPairingMode,
+              onClick = { onSetManualMode(true) },
+              label = { Text(stringResource(R.string.sync_pairing_tab_manual)) },
+              modifier = Modifier.testTag("sync_pairing_tab_manual"),
+            )
+          }
+
+          if (!uiState.isManualPairingMode) {
+            KJSecondaryButton(
+              text = stringResource(R.string.sync_action_scan_qr),
+              onClick = onOpenQrScanner,
+              leadingIcon = Icons.Rounded.QrCodeScanner,
+              modifier = Modifier.testTag("sync_scan_qr_button"),
+            )
+            Text(
+              text = stringResource(R.string.sync_pairing_qr_hint),
+              style = MaterialTheme.typography.bodySmall.copy(color = KJColors.SecondaryText),
+            )
+            OutlinedTextField(
+              value = uiState.pairingPayloadInput,
+              onValueChange = onPayloadChange,
+              label = { Text(stringResource(R.string.sync_pairing_code_label)) },
+              maxLines = 3,
+              modifier = Modifier
+                .fillMaxWidth()
+                .testTag("sync_pairing_input"),
+            )
+          } else {
+            OutlinedTextField(
+              value = uiState.manualHost,
+              onValueChange = onManualHostChange,
+              label = { Text(stringResource(R.string.sync_pairing_host_label)) },
+              singleLine = true,
+              modifier = Modifier
+                .fillMaxWidth()
+                .testTag("sync_manual_host_input"),
+            )
+            OutlinedTextField(
+              value = uiState.manualPort,
+              onValueChange = onManualPortChange,
+              label = { Text(stringResource(R.string.sync_pairing_port_label)) },
+              singleLine = true,
+              modifier = Modifier
+                .fillMaxWidth()
+                .testTag("sync_manual_port_input"),
+            )
+            OutlinedTextField(
+              value = uiState.manualBusinessId,
+              onValueChange = onManualBusinessIdChange,
+              label = { Text(stringResource(R.string.sync_pairing_biz_label)) },
+              singleLine = true,
+              modifier = Modifier
+                .fillMaxWidth()
+                .testTag("sync_manual_biz_input"),
+            )
+            OutlinedTextField(
+              value = uiState.manualPublicKey,
+              onValueChange = onManualPublicKeyChange,
+              label = { Text(stringResource(R.string.sync_pairing_pk_label)) },
+              maxLines = 3,
+              modifier = Modifier
+                .fillMaxWidth()
+                .testTag("sync_manual_pk_input"),
+            )
+            OutlinedTextField(
+              value = uiState.manualPairingToken,
+              onValueChange = onManualPairingTokenChange,
+              label = { Text(stringResource(R.string.sync_pairing_token_label)) },
+              singleLine = true,
+              modifier = Modifier
+                .fillMaxWidth()
+                .testTag("sync_manual_token_input"),
+            )
+            OutlinedTextField(
+              value = uiState.manualOwnerPin,
+              onValueChange = onManualOwnerPinChange,
+              label = { Text(stringResource(R.string.sync_pairing_pin_label)) },
+              singleLine = true,
+              modifier = Modifier
+                .fillMaxWidth()
+                .testTag("sync_manual_pin_input"),
+            )
+          }
+
+          if (!uiState.statusFeedback.isNullOrBlank() && uiState.isFeedbackError) {
+            Text(
+              text = uiState.statusFeedback,
+              style = MaterialTheme.typography.bodySmall.copy(color = KJColors.Danger),
+            )
+          }
         }
       }
     },

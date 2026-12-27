@@ -732,6 +732,7 @@ class KJBatch5PaymentAndSaleTest {
         KurtJamboDatabase.MIGRATION_2_3,
         KurtJamboDatabase.MIGRATION_3_4,
         KurtJamboDatabase.MIGRATION_4_5,
+        KurtJamboDatabase.MIGRATION_5_6,
       )
       .allowMainThreadQueries()
       .build()

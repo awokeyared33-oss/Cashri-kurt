@@ -404,6 +404,32 @@
     <string name="sync_unpair_dialog_message">Your stored Owner pairing and connection token will be wiped from this device. Saved offline sales and history will remain safe.</string>
     <string name="sync_unpair_confirm">Disconnect</string>
 
+    <!-- Owner v2 LAN Sync & QR Pairing -->
+    <string name="sync_conn_pending_approval">Pending Approval</string>
+    <string name="sync_conn_revoked">Device Revoked</string>
+    <string name="sync_owner_host_label">Owner Endpoint</string>
+    <string name="sync_owner_protocol_label">Protocol</string>
+    <string name="sync_owner_protocol_v2">LAN v2 (AES-256-GCM)</string>
+    <string name="sync_action_check_approval">Check Approval Status</string>
+    <string name="sync_action_scan_qr">Scan Owner QR Code</string>
+    <string name="sync_pairing_tab_qr">QR Code</string>
+    <string name="sync_pairing_tab_manual">Manual Entry</string>
+    <string name="sync_pairing_qr_hint">Scan the QR shown on Kurt &amp; Jambo Owner, or paste the kurtjumbo://pair?… URI below.</string>
+    <string name="sync_pairing_host_label">Owner IP Address</string>
+    <string name="sync_pairing_port_label">Port</string>
+    <string name="sync_pairing_biz_label">Business ID</string>
+    <string name="sync_pairing_pk_label">Owner Public Key (Base64)</string>
+    <string name="sync_pairing_token_label">Pairing Token (Optional if PIN set)</string>
+    <string name="sync_pairing_pin_label">Owner Pairing PIN (Optional if token set)</string>
+    <string name="sync_conflict_title">Replace Existing Owner?</string>
+    <string name="sync_conflict_confirm">Replace Owner</string>
+    <string name="sync_qr_scanner_title">Scan Owner QR</string>
+    <string name="sync_qr_scanner_hint">Point the camera at the pairing QR code on the Owner device.</string>
+    <string name="sync_qr_camera_permission_rationale">Camera access is needed to scan the Owner QR code. You can also select a QR screenshot from Photos.</string>
+    <string name="sync_qr_grant_camera">Allow Camera</string>
+    <string name="sync_qr_pick_from_gallery">Pick QR Image</string>
+    <string name="sync_qr_image_not_found">No QR code found in the selected image.</string>
+
     <!-- Batch 8 Staff Identity, Access Control & Shift Operations -->
     <string name="profile_screen_title">Profile &amp; Shift</string>
     <string name="profile_business_label">Business</string>

@@ -8,4 +8,5 @@
     <!-- Exclude Keystore-encrypted session and Owner pairing preferences -->
     <exclude domain="sharedpref" path="kj_secure_session_prefs.xml" />
     <exclude domain="sharedpref" path="kj_owner_pairing_prefs.xml" />
+    <exclude domain="sharedpref" path="kj_owner_v2_identity_prefs.xml" />
 </full-backup-content>

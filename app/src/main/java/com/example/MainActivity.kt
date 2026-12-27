@@ -18,14 +18,26 @@ import com.example.data.reporting.RoomReportingRepository
 import com.example.data.security.KeystoreOwnerPairingStorage
 import com.example.data.security.KeystoreSessionStorage
 import com.example.data.staff.RoomStaffAndShiftRepository
+import androidx.lifecycle.lifecycleScope
 import com.example.data.sync.RoomOwnerSyncCoordinator
-import com.example.domain.sync.FailClosedOwnerPairingGateway
-import com.example.domain.sync.UnavailableOwnerSyncTransport
+import com.example.data.sync.v2.KeystoreOwnerV2IdentityStore
+import com.example.data.sync.v2.LanV2OwnerPairingGateway
+import com.example.data.sync.v2.LanV2OwnerSyncTransport
+import com.example.data.sync.v2.OwnerV2DeviceStatus
+import com.example.data.sync.v2.OwnerV2LanClient
+import com.example.data.sync.v2.OwnerV2NetworkMonitor
+import com.example.domain.auth.SessionSource
+import com.example.domain.auth.SessionState
 import com.example.ui.navigation.KJAppRoot
 import com.example.ui.theme.KurtJamboCashierTheme
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
 
 class MainActivity : ComponentActivity() {
   private lateinit var sessionManager: SessionManager
+  private lateinit var ownerV2IdentityStore: KeystoreOwnerV2IdentityStore
+  private lateinit var ownerSyncCoordinator: RoomOwnerSyncCoordinator
+  private var networkMonitor: OwnerV2NetworkMonitor? = null
 
   override fun onCreate(savedInstanceState: Bundle?) {
     super.onCreate(savedInstanceState)
@@ -55,13 +67,23 @@ class MainActivity : ComponentActivity() {
     val transactionHistoryRepository = RoomTransactionHistoryRepository(database.saleDao())
     val reportingRepository = RoomReportingRepository(database.reportingDao())
     val ownerPairingStorage = KeystoreOwnerPairingStorage(applicationContext)
-    val ownerSyncCoordinator = RoomOwnerSyncCoordinator(
+    ownerV2IdentityStore = KeystoreOwnerV2IdentityStore(applicationContext)
+    val ownerV2Client = OwnerV2LanClient(identityStore = ownerV2IdentityStore)
+    val ownerV2PairingGateway = LanV2OwnerPairingGateway(
+      identityStore = ownerV2IdentityStore,
+      client = ownerV2Client,
+    )
+    val ownerV2SyncTransport = LanV2OwnerSyncTransport(
+      identityStore = ownerV2IdentityStore,
+      client = ownerV2Client,
+    )
+    ownerSyncCoordinator = RoomOwnerSyncCoordinator(
       saleDao = database.saleDao(),
       saleFinalizer = saleRepository,
       catalogRepository = catalogRepository,
       pairingStorage = ownerPairingStorage,
-      pairingGateway = FailClosedOwnerPairingGateway,
-      syncTransport = UnavailableOwnerSyncTransport,
+      pairingGateway = ownerV2PairingGateway,
+      syncTransport = ownerV2SyncTransport,
     )
     val staffAndShiftRepository = RoomStaffAndShiftRepository(database.staffShiftDao())
 
@@ -71,6 +93,13 @@ class MainActivity : ComponentActivity() {
       isDebugBuild = BuildConfig.DEBUG,
     )
     sessionManager.restoreSession()
+
+    networkMonitor = OwnerV2NetworkMonitor(
+      context = applicationContext,
+      onLocalNetworkAvailable = {
+        triggerBoundedAutoRetry()
+      },
+    )
 
     setContent {
       KurtJamboCashierTheme {
@@ -83,16 +112,39 @@ class MainActivity : ComponentActivity() {
           transactionHistoryRepository = transactionHistoryRepository,
           reportingRepository = reportingRepository,
           ownerSyncCoordinator = ownerSyncCoordinator,
+          ownerV2IdentityStore = ownerV2IdentityStore,
           staffAndShiftRepository = staffAndShiftRepository,
         )
       }
     }
   }
 
+  override fun onStart() {
+    super.onStart()
+    networkMonitor?.start()
+  }
+
+  override fun onStop() {
+    networkMonitor?.stop()
+    super.onStop()
+  }
+
   override fun onResume() {
     super.onResume()
     if (::sessionManager.isInitialized) {
       sessionManager.verifyActiveSession()
+    }
+  }
+
+  private fun triggerBoundedAutoRetry() {
+    val active = (sessionManager.sessionState.value as? SessionState.Authenticated)?.session ?: return
+    if (active.source != SessionSource.OWNER_AUTHENTICATED) return
+    val cfg = ownerV2IdentityStore.loadConfig()
+    if (!cfg.hasPinnedOwner || cfg.deviceStatus != OwnerV2DeviceStatus.APPROVED) return
+    lifecycleScope.launch(Dispatchers.IO) {
+      runCatching {
+        ownerSyncCoordinator.retryFailed(active)
+      }
     }
   }
 }

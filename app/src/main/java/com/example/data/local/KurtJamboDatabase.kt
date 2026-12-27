@@ -21,7 +21,7 @@ import androidx.sqlite.db.SupportSQLiteDatabase
     LocalStaffProfileEntity::class,
     LocalShiftEntity::class,
   ],
-  version = 5,
+  version = 6,
   exportSchema = true,
 )
 abstract class KurtJamboDatabase : RoomDatabase() {
@@ -303,6 +303,20 @@ abstract class KurtJamboDatabase : RoomDatabase() {
       }
     }
 
+    /**
+     * Explicit non-destructive migration from v5 to v6 for Owner v2 LAN sync metadata.
+     * Adds nullable acknowledgement and structured rejection columns while keeping all
+     * existing catalog, customer, finalized sale, payment, outbox, and shift records intact.
+     */
+    val MIGRATION_5_6: Migration = object : Migration(5, 6) {
+      override fun migrate(db: SupportSQLiteDatabase) {
+        db.execSQL("ALTER TABLE `sales` ADD COLUMN `ownerReference` TEXT")
+        db.execSQL("ALTER TABLE `sync_outbox` ADD COLUMN `ownerAckTimestampMs` INTEGER")
+        db.execSQL("ALTER TABLE `sync_outbox` ADD COLUMN `lastRejectionCode` TEXT")
+        db.execSQL("ALTER TABLE `sync_outbox` ADD COLUMN `lastRejectionReason` TEXT")
+      }
+    }
+
     @Volatile
     private var instance: KurtJamboDatabase? = null
 
@@ -313,7 +327,13 @@ abstract class KurtJamboDatabase : RoomDatabase() {
           KurtJamboDatabase::class.java,
           DATABASE_NAME,
         )
-          .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5)
+          .addMigrations(
+            MIGRATION_1_2,
+            MIGRATION_2_3,
+            MIGRATION_3_4,
+            MIGRATION_4_5,
+            MIGRATION_5_6,
+          )
           .build()
           .also { instance = it }
       }

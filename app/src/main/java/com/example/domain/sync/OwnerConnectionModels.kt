@@ -111,6 +111,18 @@ sealed class OwnerPairingResult {
 
   data class InProgress(val statusMessage: String) : OwnerPairingResult()
 
+  data class PendingApproval(
+    val statusMessage: String,
+    val businessId: String = "",
+    val businessName: String = "",
+  ) : OwnerPairingResult()
+
+  data class Conflict(
+    val existingBusinessId: String,
+    val incomingBusinessId: String,
+    val message: String,
+  ) : OwnerPairingResult()
+
   data class Rejected(val reason: String) : OwnerPairingResult()
 
   data class BusinessVerificationFailed(val reason: String) : OwnerPairingResult()

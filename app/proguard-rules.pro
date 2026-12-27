@@ -55,4 +55,9 @@
     public static **[] values();
     public static ** valueOf(java.lang.String);
 }
+-keepclassmembers,allowoptimization enum com.example.data.sync.v2.OwnerV2DeviceStatus {
+    <fields>;
+    public static **[] values();
+    public static ** valueOf(java.lang.String);
+}
 

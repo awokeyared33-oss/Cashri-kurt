@@ -53,6 +53,7 @@ interface OwnerSyncCoordinator {
   suspend fun loadSnapshot(): OwnerPairingSnapshot
   suspend fun recoverStaleEntries(businessId: String): Int
   suspend fun pairWithOwner(activeSession: CashierSession?, pairingPayload: String): OwnerPairingResult
+  suspend fun checkApprovalStatus(activeSession: CashierSession?): OwnerPairingResult? = null
   suspend fun unpair(activeSession: CashierSession?)
   suspend fun syncNow(activeSession: CashierSession?): SyncRunResult
   suspend fun retryFailed(activeSession: CashierSession?): SyncRunResult
@@ -214,6 +215,8 @@ class RoomOwnerSyncCoordinator(
         result
       }
 
+      is OwnerPairingResult.PendingApproval,
+      is OwnerPairingResult.Conflict,
       is OwnerPairingResult.AuthExpired,
       is OwnerPairingResult.BusinessVerificationFailed,
       is OwnerPairingResult.Rejected,
@@ -222,6 +225,67 @@ class RoomOwnerSyncCoordinator(
       -> result
     }
   }
+
+  override suspend fun checkApprovalStatus(activeSession: CashierSession?): OwnerPairingResult? =
+    withContext(ioDispatcher) {
+      if (activeSession == null ||
+        activeSession.source != SessionSource.OWNER_AUTHENTICATED ||
+        !pairingGateway.isContractConfigured
+      ) {
+        return@withContext null
+      }
+      val current = ensureSnapshotLoaded()
+      val existingRecord = current.pairingRecord ?: OwnerPairingRecord(
+        pairedBusinessId = activeSession.businessId?.trim().orEmpty(),
+        pairedOwnerId = "owner_v2",
+        pairedAtEpochMs = clockMs(),
+        lastVerifiedEpochMs = 0L,
+        verificationStatus = BusinessVerificationStatus.UNVERIFIED,
+      )
+      val result = try {
+        pairingGateway.verifyConnection(
+          pairingRecord = existingRecord,
+          connectionToken = current.connectionToken,
+          nowEpochMs = clockMs(),
+        )
+      } catch (_: Exception) {
+        return@withContext OwnerPairingResult.Unavailable(
+          "Unable to reach Owner to check approval status.",
+        )
+      }
+      when (result) {
+        is OwnerPairingResult.Paired -> {
+          val sessionBiz = activeSession.businessId?.trim().orEmpty()
+          if (BusinessIdentityVerifier.verifyRecordBelongsToBusiness(
+              expectedBusinessId = sessionBiz,
+              recordBusinessId = result.pairingRecord.pairedBusinessId,
+            ) && result.pairingRecord.isActiveAndVerified(clockMs())
+          ) {
+            val next = OwnerPairingSnapshot(
+              pairingRecord = result.pairingRecord,
+              connectionToken = result.connectionToken,
+              syncMetadata = current.syncMetadata.copy(lastSyncErrorSummary = null),
+            )
+            saveSnapshot(next)
+          }
+          result
+        }
+        is OwnerPairingResult.Rejected -> {
+          if (current.pairingRecord != null && result.reason.contains("revoked", ignoreCase = true)) {
+            saveSnapshot(
+              current.copy(
+                pairingRecord = current.pairingRecord.copy(isRevoked = true),
+                syncMetadata = current.syncMetadata.copy(
+                  lastSyncErrorSummary = sanitizeErrorSummary(result.reason, "Device revoked by Owner."),
+                ),
+              ),
+            )
+          }
+          result
+        }
+        else -> result
+      }
+    }
 
   override suspend fun unpair(activeSession: CashierSession?) = withContext(ioDispatcher) {
     val current = ensureSnapshotLoaded()
@@ -349,6 +413,9 @@ class RoomOwnerSyncCoordinator(
         var authFailedReason: String? = null
         var mismatchReason: String? = null
 
+        val validBatch = ArrayList<Pair<com.example.data.local.LocalSyncOutboxEntity, com.example.domain.payment.FinalizedSale>>(queue.size)
+        val payloads = ArrayList<SaleSyncPayload>(queue.size)
+
         for (queued in queue) {
           val claimed = saleDao.claimOutboxEntryForUpload(
             businessId = verifiedBusinessId,
@@ -375,75 +442,34 @@ class RoomOwnerSyncCoordinator(
               newOutboxStatus = SyncOutboxStatus.FAILED.name,
               newSaleStatus = SaleStatus.REJECTED_BY_OWNER.name,
               updatedAtEpochMs = clockMs(),
+              rejectionCode = "LOCAL_INTEGRITY_FAILED",
+              rejectionReason = "A queued sale failed local integrity verification.",
             )
             rejectedCount++
             lastError = "A queued sale failed local integrity verification."
             continue
           }
 
-          val payload = SaleSyncPayload.fromFinalizedSale(claimed.outboxId, finalizedSale)
-          val ack = try {
-            syncTransport.uploadSale(
+          validBatch.add(claimed to finalizedSale)
+          payloads.add(SaleSyncPayload.fromFinalizedSale(claimed.outboxId, finalizedSale))
+        }
+
+        if (payloads.isNotEmpty()) {
+          val ackMap = try {
+            syncTransport.uploadSalesBatch(
               businessId = verifiedBusinessId,
               connectionToken = currentSnapshot.connectionToken,
-              payload = payload,
+              payloads = payloads,
             )
           } catch (_: Exception) {
-            SaleSyncAck.TransientFailure("Connection interrupted during upload.")
+            payloads.associate {
+              it.saleId to SaleSyncAck.TransientFailure("Connection interrupted during upload.")
+            }
           }
 
-          when (ack) {
-            is SaleSyncAck.Accepted -> {
-              saleDao.applySaleSyncOutcome(
-                businessId = verifiedBusinessId,
-                outboxId = claimed.outboxId,
-                saleId = finalizedSale.saleId,
-                newOutboxStatus = SyncOutboxStatus.SYNCED.name,
-                newSaleStatus = SaleStatus.ACCEPTED_BY_OWNER.name,
-                updatedAtEpochMs = clockMs(),
-              )
-              acceptedCount++
-            }
-
-            is SaleSyncAck.DuplicateAccepted -> {
-              saleDao.applySaleSyncOutcome(
-                businessId = verifiedBusinessId,
-                outboxId = claimed.outboxId,
-                saleId = finalizedSale.saleId,
-                newOutboxStatus = SyncOutboxStatus.SYNCED.name,
-                newSaleStatus = SaleStatus.ACCEPTED_BY_OWNER.name,
-                updatedAtEpochMs = clockMs(),
-              )
-              duplicateAcceptedCount++
-            }
-
-            is SaleSyncAck.Rejected -> {
-              saleDao.applySaleSyncOutcome(
-                businessId = verifiedBusinessId,
-                outboxId = claimed.outboxId,
-                saleId = finalizedSale.saleId,
-                newOutboxStatus = SyncOutboxStatus.FAILED.name,
-                newSaleStatus = SaleStatus.REJECTED_BY_OWNER.name,
-                updatedAtEpochMs = clockMs(),
-              )
-              rejectedCount++
-              lastError = sanitizeErrorSummary(ack.reason, "Owner rejected one or more sales.")
-            }
-
-            is SaleSyncAck.TransientFailure -> {
-              saleDao.applySaleSyncOutcome(
-                businessId = verifiedBusinessId,
-                outboxId = claimed.outboxId,
-                saleId = finalizedSale.saleId,
-                newOutboxStatus = SyncOutboxStatus.FAILED.name,
-                newSaleStatus = SaleStatus.PENDING_OWNER_SYNC.name,
-                updatedAtEpochMs = clockMs(),
-              )
-              failedCount++
-              lastError = sanitizeErrorSummary(ack.reason, "Temporary connection issue. Sales stay saved locally.")
-            }
-
-            is SaleSyncAck.AuthFailed -> {
+          for ((claimed, finalizedSale) in validBatch) {
+            if (authFailedReason != null || mismatchReason != null) {
+              // Leave remaining claimed items safely pending for next run.
               saleDao.applySaleSyncOutcome(
                 businessId = verifiedBusinessId,
                 outboxId = claimed.outboxId,
@@ -452,21 +478,99 @@ class RoomOwnerSyncCoordinator(
                 newSaleStatus = SaleStatus.PENDING_OWNER_SYNC.name,
                 updatedAtEpochMs = clockMs(),
               )
-              authFailedReason = sanitizeErrorSummary(ack.reason, "Owner authentication expired.")
-              break
+              continue
             }
 
-            is SaleSyncAck.BusinessMismatch -> {
-              saleDao.applySaleSyncOutcome(
-                businessId = verifiedBusinessId,
-                outboxId = claimed.outboxId,
-                saleId = finalizedSale.saleId,
-                newOutboxStatus = SyncOutboxStatus.PENDING.name,
-                newSaleStatus = SaleStatus.PENDING_OWNER_SYNC.name,
-                updatedAtEpochMs = clockMs(),
-              )
-              mismatchReason = sanitizeErrorSummary(ack.reason, "Business identity verification failed.")
-              break
+            val ack = ackMap[finalizedSale.saleId]
+              ?: SaleSyncAck.TransientFailure("Owner did not return an acknowledgement for this sale.")
+
+            when (ack) {
+              is SaleSyncAck.Accepted -> {
+                saleDao.applySaleSyncOutcome(
+                  businessId = verifiedBusinessId,
+                  outboxId = claimed.outboxId,
+                  saleId = finalizedSale.saleId,
+                  newOutboxStatus = SyncOutboxStatus.SYNCED.name,
+                  newSaleStatus = SaleStatus.ACCEPTED_BY_OWNER.name,
+                  updatedAtEpochMs = clockMs(),
+                  ownerReference = ack.ownerReference,
+                  ownerAckTimestampMs = ack.acceptedAtEpochMs,
+                )
+                acceptedCount++
+              }
+
+              is SaleSyncAck.DuplicateAccepted -> {
+                saleDao.applySaleSyncOutcome(
+                  businessId = verifiedBusinessId,
+                  outboxId = claimed.outboxId,
+                  saleId = finalizedSale.saleId,
+                  newOutboxStatus = SyncOutboxStatus.SYNCED.name,
+                  newSaleStatus = SaleStatus.ACCEPTED_BY_OWNER.name,
+                  updatedAtEpochMs = clockMs(),
+                  ownerReference = ack.ownerReference,
+                  ownerAckTimestampMs = ack.acceptedAtEpochMs,
+                )
+                duplicateAcceptedCount++
+              }
+
+              is SaleSyncAck.Rejected -> {
+                val safeReason = sanitizeErrorSummary(ack.reason, "Owner rejected one or more sales.")
+                saleDao.applySaleSyncOutcome(
+                  businessId = verifiedBusinessId,
+                  outboxId = claimed.outboxId,
+                  saleId = finalizedSale.saleId,
+                  newOutboxStatus = SyncOutboxStatus.FAILED.name,
+                  newSaleStatus = SaleStatus.REJECTED_BY_OWNER.name,
+                  updatedAtEpochMs = clockMs(),
+                  rejectionCode = ack.code ?: "OWNER_REJECTED",
+                  rejectionReason = safeReason,
+                )
+                rejectedCount++
+                lastError = safeReason
+              }
+
+              is SaleSyncAck.TransientFailure -> {
+                val safeReason = sanitizeErrorSummary(
+                  ack.reason,
+                  "Temporary connection issue. Sales stay saved locally.",
+                )
+                saleDao.applySaleSyncOutcome(
+                  businessId = verifiedBusinessId,
+                  outboxId = claimed.outboxId,
+                  saleId = finalizedSale.saleId,
+                  newOutboxStatus = SyncOutboxStatus.FAILED.name,
+                  newSaleStatus = SaleStatus.PENDING_OWNER_SYNC.name,
+                  updatedAtEpochMs = clockMs(),
+                  rejectionCode = "TRANSIENT_FAILURE",
+                  rejectionReason = safeReason,
+                )
+                failedCount++
+                lastError = safeReason
+              }
+
+              is SaleSyncAck.AuthFailed -> {
+                saleDao.applySaleSyncOutcome(
+                  businessId = verifiedBusinessId,
+                  outboxId = claimed.outboxId,
+                  saleId = finalizedSale.saleId,
+                  newOutboxStatus = SyncOutboxStatus.PENDING.name,
+                  newSaleStatus = SaleStatus.PENDING_OWNER_SYNC.name,
+                  updatedAtEpochMs = clockMs(),
+                )
+                authFailedReason = sanitizeErrorSummary(ack.reason, "Owner authentication expired.")
+              }
+
+              is SaleSyncAck.BusinessMismatch -> {
+                saleDao.applySaleSyncOutcome(
+                  businessId = verifiedBusinessId,
+                  outboxId = claimed.outboxId,
+                  saleId = finalizedSale.saleId,
+                  newOutboxStatus = SyncOutboxStatus.PENDING.name,
+                  newSaleStatus = SaleStatus.PENDING_OWNER_SYNC.name,
+                  updatedAtEpochMs = clockMs(),
+                )
+                mismatchReason = sanitizeErrorSummary(ack.reason, "Business identity verification failed.")
+              }
             }
           }
         }

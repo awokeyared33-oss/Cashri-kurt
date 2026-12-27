@@ -34,6 +34,7 @@ data class SaleSyncPayload(
   val paymentChangeDueMinor: Long,
   val localPaymentReference: String,
   val items: List<SaleSyncLineItemPayload>,
+  val cashierDisplayName: String = "",
 ) {
   companion object {
     fun fromFinalizedSale(outboxId: String, sale: FinalizedSale): SaleSyncPayload =
@@ -77,6 +78,7 @@ data class SaleSyncPayload(
             isTaxable = item.isTaxable,
           )
         },
+        cashierDisplayName = sale.cashierDisplayName,
       )
   }
 }
@@ -114,7 +116,10 @@ sealed class SaleSyncAck {
   ) : SaleSyncAck()
 
   /** Owner permanently rejected this sale (e.g., invalid schema or policy mismatch). */
-  data class Rejected(val reason: String) : SaleSyncAck()
+  data class Rejected(
+    val reason: String,
+    val code: String? = null,
+  ) : SaleSyncAck()
 
   /** Temporary network/server failure; local sale stays safely queued for bounded retry. */
   data class TransientFailure(val reason: String) : SaleSyncAck()
@@ -158,6 +163,35 @@ interface OwnerSyncTransport {
     connectionToken: String?,
     payload: SaleSyncPayload,
   ): SaleSyncAck
+
+  /**
+   * Optional batch upload API used by encrypted LAN v2 transports so a batch shares a single
+   * ECDH session and signed `batchDigest`. Default implementation delegates sequentially to
+   * [uploadSale] and stops on auth or business-mismatch errors.
+   */
+  suspend fun uploadSalesBatch(
+    businessId: String,
+    connectionToken: String?,
+    payloads: List<SaleSyncPayload>,
+  ): Map<String, SaleSyncAck> {
+    val results = LinkedHashMap<String, SaleSyncAck>(payloads.size)
+    for (payload in payloads) {
+      val ack = try {
+        uploadSale(
+          businessId = businessId,
+          connectionToken = connectionToken,
+          payload = payload,
+        )
+      } catch (_: Exception) {
+        SaleSyncAck.TransientFailure("Connection interrupted during upload.")
+      }
+      results[payload.saleId] = ack
+      if (ack is SaleSyncAck.AuthFailed || ack is SaleSyncAck.BusinessMismatch) {
+        break
+      }
+    }
+    return results
+  }
 
   suspend fun fetchCatalog(
     businessId: String,

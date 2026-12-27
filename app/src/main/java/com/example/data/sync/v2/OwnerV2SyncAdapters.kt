@@ -1,0 +1,674 @@
+package com.example.data.sync.v2
+
+import com.example.domain.catalog.CatalogCategory
+import com.example.domain.catalog.CatalogProduct
+import com.example.domain.payment.PaymentMethod
+import com.example.domain.sync.BusinessVerificationStatus
+import com.example.domain.sync.CatalogSyncPayload
+import com.example.domain.sync.CatalogSyncResult
+import com.example.domain.sync.OwnerPairingGateway
+import com.example.domain.sync.OwnerPairingRecord
+import com.example.domain.sync.OwnerPairingRequest
+import com.example.domain.sync.OwnerPairingResult
+import com.example.domain.sync.OwnerPaymentMethodCodec
+import com.example.domain.sync.OwnerSyncTransport
+import com.example.domain.sync.SaleSyncAck
+import com.example.domain.sync.SaleSyncPayload
+import java.util.Locale
+
+/**
+ * Production Owner LAN v2 implementation of [OwnerPairingGateway].
+ *
+ * Implements:
+ * - QR URI (`kurtjumbo://pair?...`) & manual pairing field validation
+ * - Conflict detection before replacing an already-pinned Owner/business
+ * - Encrypted `/api/v2/register/complete` registration with one-time token or PIN
+ * - Honest `APPROVED`, `PENDING_APPROVAL`, `REVOKED`, and `REJECTED` handling
+ * - Immediate wiping of one-time `pairingToken` once the Owner server replies
+ */
+class LanV2OwnerPairingGateway(
+  private val identityStore: OwnerV2IdentityStore,
+  private val client: OwnerV2LanClient,
+  private val clockMs: () -> Long = { System.currentTimeMillis() },
+) : OwnerPairingGateway {
+
+  override val isContractConfigured: Boolean = true
+  override val unavailableContractReason: String? = null
+
+  override suspend fun pair(request: OwnerPairingRequest): OwnerPairingResult {
+    val existing = identityStore.loadConfig()
+    val parsed = when (val p = OwnerV2QrPairing.parsePairingPayload(request.pairingPayload)) {
+      is OwnerV2PairingParseResult.Invalid -> return OwnerPairingResult.Rejected(p.reason)
+      is OwnerV2PairingParseResult.ConflictExistingOwner -> p
+      is OwnerV2PairingParseResult.Valid -> OwnerV2QrPairing.validate(p.data, existingConfig = existing)
+    }
+
+    val data = when (parsed) {
+      is OwnerV2PairingParseResult.Valid -> parsed.data
+      is OwnerV2PairingParseResult.ConflictExistingOwner -> {
+        return OwnerPairingResult.Conflict(
+          existingBusinessId = parsed.existingBusinessId,
+          incomingBusinessId = parsed.incomingBusinessId,
+          message = "This cashier is already paired with another Owner/business. Replacing it requires confirmation.",
+        )
+      }
+      is OwnerV2PairingParseResult.Invalid -> return OwnerPairingResult.Rejected(parsed.reason)
+    }
+
+    val sessionBiz = request.activeSession.businessId?.trim().orEmpty()
+    if (sessionBiz.isBlank()) {
+      return OwnerPairingResult.BusinessVerificationFailed(
+        "Active cashier session is missing a verified business ID.",
+      )
+    }
+    if (!LanV2SecureChannel.areBusinessIdsEqual(sessionBiz, data.businessId)) {
+      return OwnerPairingResult.BusinessVerificationFailed(
+        "Owner QR business ID (${data.businessId}) does not match active cashier business ($sessionBiz).",
+      )
+    }
+
+    val deviceId = identityStore.getOrCreateDeviceId()
+    // Save pinned target configuration prior to registration (token wiped after server reply).
+    val nextSeq = existing.nextTxSequenceNumber.coerceAtLeast(1L)
+    identityStore.saveConfig(
+      OwnerV2ConnectionConfig(
+        deviceId = deviceId,
+        ownerHost = data.host,
+        ownerPort = data.port,
+        businessId = data.businessId,
+        businessName = data.deviceName,
+        trustedOwnerPublicKey = data.publicKey,
+        pendingPairingToken = data.pairingToken,
+        deviceStatus = OwnerV2DeviceStatus.NOT_PAIRED,
+        lastStatusMessage = "",
+        lastPairedAtEpochMs = existing.lastPairedAtEpochMs,
+        nextTxSequenceNumber = nextSeq,
+      ),
+    )
+
+    val cashierName = request.activeSession.displayName.trim().ifBlank { request.activeSession.cashierId }
+    val regResult = client.registerDevice(
+      host = data.host,
+      port = data.port,
+      businessId = data.businessId,
+      trustedOwnerPublicKey = data.publicKey,
+      cashierName = cashierName,
+      pairingToken = data.pairingToken,
+      manualPin = data.manualPin,
+    )
+
+    return when (regResult) {
+      is OwnerV2CallResult.Success -> {
+        val outcome = regResult.value
+        val now = clockMs()
+        val finalBizName = outcome.businessName.ifBlank { data.deviceName }
+        identityStore.saveConfig(
+          OwnerV2ConnectionConfig(
+            deviceId = deviceId,
+            ownerHost = data.host,
+            ownerPort = data.port,
+            businessId = outcome.businessId,
+            businessName = finalBizName,
+            trustedOwnerPublicKey = data.publicKey,
+            pendingPairingToken = "",
+            deviceStatus = outcome.deviceStatus,
+            lastStatusMessage = outcome.message,
+            lastPairedAtEpochMs = if (outcome.deviceStatus == OwnerV2DeviceStatus.APPROVED) now else existing.lastPairedAtEpochMs,
+            nextTxSequenceNumber = nextSeq,
+          ),
+        )
+        when (outcome.deviceStatus) {
+          OwnerV2DeviceStatus.APPROVED -> OwnerPairingResult.Paired(
+            pairingRecord = buildVerifiedRecord(
+              businessId = outcome.businessId,
+              businessName = finalBizName,
+              trustedOwnerPublicKey = data.publicKey,
+              nowEpochMs = now,
+            ),
+            connectionToken = "lan_v2_${LanV2SecureChannel.computeKeyThumbprint(data.publicKey)}",
+          )
+          OwnerV2DeviceStatus.PENDING_APPROVAL -> OwnerPairingResult.PendingApproval(
+            statusMessage = outcome.message,
+            businessId = outcome.businessId,
+            businessName = finalBizName,
+          )
+          OwnerV2DeviceStatus.REVOKED -> OwnerPairingResult.Rejected(
+            "Device is revoked by Owner. Ask the Owner to re-authorize this cashier device.",
+          )
+          OwnerV2DeviceStatus.REJECTED,
+          OwnerV2DeviceStatus.NOT_PAIRED,
+          -> OwnerPairingResult.Rejected(outcome.message)
+        }
+      }
+
+      is OwnerV2CallResult.IdentityMismatch -> {
+        saveStatus(OwnerV2DeviceStatus.REJECTED, regResult.message)
+        OwnerPairingResult.BusinessVerificationFailed(regResult.message)
+      }
+
+      is OwnerV2CallResult.ProtocolDowngradeBlocked -> {
+        saveStatus(OwnerV2DeviceStatus.REJECTED, regResult.message)
+        OwnerPairingResult.Rejected(regResult.message)
+      }
+
+      is OwnerV2CallResult.AuthOrApprovalError -> {
+        val status = regResult.status ?: OwnerV2DeviceStatus.REJECTED
+        saveStatus(status, regResult.message)
+        OwnerPairingResult.Rejected(regResult.message)
+      }
+
+      is OwnerV2CallResult.NetworkError -> {
+        saveStatus(OwnerV2DeviceStatus.NOT_PAIRED, regResult.message)
+        OwnerPairingResult.Unavailable(regResult.message)
+      }
+    }
+  }
+
+  override suspend fun verifyConnection(
+    pairingRecord: OwnerPairingRecord,
+    connectionToken: String?,
+    nowEpochMs: Long,
+  ): OwnerPairingResult {
+    val cfg = identityStore.loadConfig()
+    if (!cfg.hasPinnedOwner) {
+      return OwnerPairingResult.Unavailable("No Owner LAN v2 pairing configuration stored.")
+    }
+    return when (
+      val sessionRes = client.establishSession(
+        host = cfg.ownerHost,
+        port = cfg.ownerPort,
+        businessId = cfg.businessId,
+        trustedOwnerPublicKey = cfg.trustedOwnerPublicKey,
+      )
+    ) {
+      is OwnerV2CallResult.Success -> sessionRes.value.use {
+        val updated = cfg.copy(
+          deviceStatus = OwnerV2DeviceStatus.APPROVED,
+          lastStatusMessage = "Connected over encrypted LAN v2.",
+          lastPairedAtEpochMs = nowEpochMs,
+        )
+        identityStore.saveConfig(updated)
+        OwnerPairingResult.Paired(
+          pairingRecord = buildVerifiedRecord(
+            businessId = cfg.businessId,
+            businessName = cfg.businessName,
+            trustedOwnerPublicKey = cfg.trustedOwnerPublicKey,
+            nowEpochMs = nowEpochMs,
+          ),
+          connectionToken = connectionToken
+            ?: "lan_v2_${LanV2SecureChannel.computeKeyThumbprint(cfg.trustedOwnerPublicKey)}",
+        )
+      }
+
+      is OwnerV2CallResult.AuthOrApprovalError -> {
+        val newStatus = when (sessionRes.status) {
+          OwnerV2DeviceStatus.REVOKED -> OwnerV2DeviceStatus.REVOKED
+          OwnerV2DeviceStatus.PENDING_APPROVAL -> OwnerV2DeviceStatus.PENDING_APPROVAL
+          else -> cfg.deviceStatus
+        }
+        identityStore.saveConfig(cfg.copy(deviceStatus = newStatus, lastStatusMessage = sessionRes.message))
+        when (newStatus) {
+          OwnerV2DeviceStatus.PENDING_APPROVAL -> OwnerPairingResult.PendingApproval(
+            statusMessage = sessionRes.message,
+            businessId = cfg.businessId,
+            businessName = cfg.businessName,
+          )
+          OwnerV2DeviceStatus.REVOKED -> OwnerPairingResult.Rejected(
+            "Device was revoked by Owner. Ask the Owner to approve or re-pair this device.",
+          )
+          else -> OwnerPairingResult.AuthExpired(sessionRes.message)
+        }
+      }
+
+      is OwnerV2CallResult.IdentityMismatch -> {
+        identityStore.saveConfig(cfg.copy(lastStatusMessage = sessionRes.message))
+        OwnerPairingResult.BusinessVerificationFailed(sessionRes.message)
+      }
+
+      is OwnerV2CallResult.ProtocolDowngradeBlocked -> {
+        identityStore.saveConfig(cfg.copy(lastStatusMessage = sessionRes.message))
+        OwnerPairingResult.Rejected(sessionRes.message)
+      }
+
+      is OwnerV2CallResult.NetworkError -> {
+        OwnerPairingResult.Unavailable(sessionRes.message)
+      }
+    }
+  }
+
+  override suspend fun unpair(
+    pairingRecord: OwnerPairingRecord,
+    connectionToken: String?,
+  ) {
+    identityStore.clearPairing()
+  }
+
+  private fun saveStatus(status: OwnerV2DeviceStatus, message: String) {
+    val cfg = identityStore.loadConfig()
+    identityStore.saveConfig(
+      cfg.copy(
+        deviceStatus = status,
+        lastStatusMessage = message.take(200),
+        pendingPairingToken = "",
+      ),
+    )
+  }
+
+  private fun buildVerifiedRecord(
+    businessId: String,
+    businessName: String,
+    trustedOwnerPublicKey: String,
+    nowEpochMs: Long,
+  ): OwnerPairingRecord = OwnerPairingRecord(
+    pairedBusinessId = businessId,
+    pairedBusinessName = businessName.ifBlank { null },
+    pairedOwnerId = "owner_${LanV2SecureChannel.computeKeyThumbprint(trustedOwnerPublicKey)}",
+    pairedAtEpochMs = nowEpochMs,
+    lastVerifiedEpochMs = nowEpochMs,
+    expiresAtEpochMs = null,
+    verificationStatus = BusinessVerificationStatus.VERIFIED,
+    isRevoked = false,
+  )
+}
+
+/**
+ * Production Owner LAN v2 implementation of [OwnerSyncTransport].
+ *
+ * Guarantees:
+ * - Single ephemeral ECDH-P256 / HKDF-SHA256 / AES-256-GCM session per batch or catalog sync
+ * - Exact canonical `%.4f` SHA-256 checksum & `batchDigest` signed by Cashier EC identity key
+ * - Sets wire `cashierId = deviceId` to satisfy Owner's strict `SPOOFED_IDENTITY` rule while
+ *   keeping `cashierName` set to the real cashier name and local Room `sales.cashierId` untouched
+ * - Maps payment methods via [OwnerPaymentMethodCodec] (fails closed on unmapped methods)
+ * - Uses `BigDecimal` conversion between Cashier integer minor units and Owner decimal wire fields
+ * - Never fabricates `ownerReference` (absent from Owner v2 push response)
+ */
+class LanV2OwnerSyncTransport(
+  private val identityStore: OwnerV2IdentityStore,
+  private val client: OwnerV2LanClient,
+  private val clockMs: () -> Long = { System.currentTimeMillis() },
+) : OwnerSyncTransport {
+
+  override val isConfigured: Boolean = true
+  override val unavailableReason: String? = null
+
+  override suspend fun uploadSale(
+    businessId: String,
+    connectionToken: String?,
+    payload: SaleSyncPayload,
+  ): SaleSyncAck {
+    val map = uploadSalesBatch(businessId, connectionToken, listOf(payload))
+    return map[payload.saleId] ?: SaleSyncAck.TransientFailure("No Owner response for sale.")
+  }
+
+  override suspend fun uploadSalesBatch(
+    businessId: String,
+    connectionToken: String?,
+    payloads: List<SaleSyncPayload>,
+  ): Map<String, SaleSyncAck> {
+    if (payloads.isEmpty()) return emptyMap()
+    val cfg = identityStore.loadConfig()
+    if (!cfg.hasPinnedOwner) {
+      val ack = SaleSyncAck.TransientFailure("Owner LAN v2 pairing is not configured.")
+      return payloads.associate { it.saleId to ack }
+    }
+    if (!LanV2SecureChannel.areBusinessIdsEqual(cfg.businessId, businessId)) {
+      val ack = SaleSyncAck.BusinessMismatch(
+        "Paired Owner business does not match active cashier business.",
+      )
+      return payloads.associate { it.saleId to ack }
+    }
+    if (cfg.deviceStatus == OwnerV2DeviceStatus.REVOKED) {
+      val ack = SaleSyncAck.AuthFailed("Device has been revoked by Owner.")
+      return payloads.associate { it.saleId to ack }
+    }
+    if (cfg.deviceStatus == OwnerV2DeviceStatus.PENDING_APPROVAL) {
+      val ack = SaleSyncAck.AuthFailed("Device is still awaiting Owner approval.")
+      return payloads.associate { it.saleId to ack }
+    }
+
+    val results = LinkedHashMap<String, SaleSyncAck>(payloads.size)
+    val wireTransactions = ArrayList<CashierTransactionPushWireDto>(payloads.size)
+    val deviceId = identityStore.getOrCreateDeviceId()
+
+    for (payload in payloads) {
+      val converted = convertPayloadToWireDto(payload, deviceId)
+      if (converted is WireConversionResult.Ok) {
+        wireTransactions.add(converted.dto)
+      } else if (converted is WireConversionResult.Rejected) {
+        results[payload.saleId] = SaleSyncAck.Rejected(
+          reason = converted.reason,
+          code = converted.code,
+        )
+      }
+    }
+
+    if (wireTransactions.isEmpty()) return results
+
+    val sessionRes = client.establishSession(
+      host = cfg.ownerHost,
+      port = cfg.ownerPort,
+      businessId = cfg.businessId,
+      trustedOwnerPublicKey = cfg.trustedOwnerPublicKey,
+    )
+    val session = when (sessionRes) {
+      is OwnerV2CallResult.Success -> sessionRes.value
+      is OwnerV2CallResult.AuthOrApprovalError -> {
+        handleSessionAuthFailure(cfg, sessionRes)
+        val ack = SaleSyncAck.AuthFailed(sessionRes.message)
+        for (tx in wireTransactions) results[tx.id] = ack
+        return results
+      }
+      is OwnerV2CallResult.IdentityMismatch -> {
+        val ack = SaleSyncAck.BusinessMismatch(sessionRes.message)
+        for (tx in wireTransactions) results[tx.id] = ack
+        return results
+      }
+      is OwnerV2CallResult.ProtocolDowngradeBlocked -> {
+        val ack = SaleSyncAck.Rejected(sessionRes.message, code = "PROTOCOL_DOWNGRADE_BLOCKED")
+        for (tx in wireTransactions) results[tx.id] = ack
+        return results
+      }
+      is OwnerV2CallResult.NetworkError -> {
+        val ack = SaleSyncAck.TransientFailure(sessionRes.message)
+        for (tx in wireTransactions) results[tx.id] = ack
+        return results
+      }
+    }
+
+    val batchCashierName = payloads.firstOrNull { it.cashierDisplayName.isNotBlank() }
+      ?.cashierDisplayName?.trim()
+      ?: "Cashier"
+
+    return session.use { activeSession ->
+      val pushRes = client.pushTransactions(
+        session = activeSession,
+        cashierName = batchCashierName,
+        transactions = wireTransactions,
+      )
+      when (pushRes) {
+        is OwnerV2CallResult.Success -> {
+          val resp = pushRes.value
+          val ackTime = if (resp.serverTimestamp > 0L) resp.serverTimestamp else clockMs()
+          val ackSet = resp.acknowledgedIds.toSet()
+          val rejSet = resp.rejectedIds.toSet()
+          val reasonByTx = resp.rejectedReasons.associateBy { it.transactionId }
+
+          for (tx in wireTransactions) {
+            when {
+              tx.id in ackSet -> {
+                // Owner v2 PushTransactionsResponse does not include a per-transaction ownerReference.
+                results[tx.id] = SaleSyncAck.Accepted(
+                  ownerReference = null,
+                  acceptedAtEpochMs = ackTime,
+                )
+              }
+              tx.id in rejSet || reasonByTx.containsKey(tx.id) -> {
+                val info = reasonByTx[tx.id]
+                val msg = info?.reasonMessage?.takeIf { it.isNotBlank() }
+                  ?: resp.message.ifBlank { "Rejected by Owner server." }
+                results[tx.id] = SaleSyncAck.Rejected(
+                  reason = msg,
+                  code = info?.reasonCode ?: "OWNER_REJECTED",
+                )
+              }
+              else -> {
+                results[tx.id] = SaleSyncAck.TransientFailure(
+                  resp.message.ifBlank { "Owner did not acknowledge this transaction." },
+                )
+              }
+            }
+          }
+          results
+        }
+
+        is OwnerV2CallResult.AuthOrApprovalError -> {
+          handleSessionAuthFailure(cfg, pushRes)
+          val ack = SaleSyncAck.AuthFailed(pushRes.message)
+          for (tx in wireTransactions) results[tx.id] = ack
+          results
+        }
+
+        is OwnerV2CallResult.IdentityMismatch -> {
+          val ack = SaleSyncAck.BusinessMismatch(pushRes.message)
+          for (tx in wireTransactions) results[tx.id] = ack
+          results
+        }
+
+        is OwnerV2CallResult.ProtocolDowngradeBlocked -> {
+          val ack = SaleSyncAck.Rejected(pushRes.message, code = "PROTOCOL_DOWNGRADE_BLOCKED")
+          for (tx in wireTransactions) results[tx.id] = ack
+          results
+        }
+
+        is OwnerV2CallResult.NetworkError -> {
+          val ack = SaleSyncAck.TransientFailure(pushRes.message)
+          for (tx in wireTransactions) results[tx.id] = ack
+          results
+        }
+      }
+    }
+  }
+
+  override suspend fun fetchCatalog(
+    businessId: String,
+    connectionToken: String?,
+    sinceEpochMs: Long?,
+  ): CatalogSyncResult {
+    val cfg = identityStore.loadConfig()
+    if (!cfg.hasPinnedOwner) {
+      return CatalogSyncResult.Unavailable("Owner LAN v2 pairing is not configured.")
+    }
+    if (!LanV2SecureChannel.areBusinessIdsEqual(cfg.businessId, businessId)) {
+      return CatalogSyncResult.BusinessMismatch(
+        "Paired Owner business does not match active cashier business.",
+      )
+    }
+
+    val sessionRes = client.establishSession(
+      host = cfg.ownerHost,
+      port = cfg.ownerPort,
+      businessId = cfg.businessId,
+      trustedOwnerPublicKey = cfg.trustedOwnerPublicKey,
+    )
+    val session = when (sessionRes) {
+      is OwnerV2CallResult.Success -> sessionRes.value
+      is OwnerV2CallResult.AuthOrApprovalError -> {
+        handleSessionAuthFailure(cfg, sessionRes)
+        return CatalogSyncResult.AuthFailed(sessionRes.message)
+      }
+      is OwnerV2CallResult.IdentityMismatch -> return CatalogSyncResult.BusinessMismatch(sessionRes.message)
+      is OwnerV2CallResult.ProtocolDowngradeBlocked -> return CatalogSyncResult.Failed(sessionRes.message)
+      is OwnerV2CallResult.NetworkError -> return CatalogSyncResult.Unavailable(sessionRes.message)
+    }
+
+    return session.use { activeSession ->
+      when (val res = client.fetchCatalog(activeSession)) {
+        is OwnerV2CallResult.Success -> mapCatalogResponse(res.value, businessId)
+        is OwnerV2CallResult.AuthOrApprovalError -> {
+          handleSessionAuthFailure(cfg, res)
+          CatalogSyncResult.AuthFailed(res.message)
+        }
+        is OwnerV2CallResult.IdentityMismatch -> CatalogSyncResult.BusinessMismatch(res.message)
+        is OwnerV2CallResult.ProtocolDowngradeBlocked -> CatalogSyncResult.Failed(res.message)
+        is OwnerV2CallResult.NetworkError -> CatalogSyncResult.Failed(res.message)
+      }
+    }
+  }
+
+  private fun mapCatalogResponse(
+    dto: CatalogSyncResponseWireDto,
+    expectedBusinessId: String,
+  ): CatalogSyncResult {
+    if (!LanV2SecureChannel.areBusinessIdsEqual(expectedBusinessId, dto.businessId)) {
+      return CatalogSyncResult.BusinessMismatch(
+        "Catalog business ID (${dto.businessId}) does not match expected business ($expectedBusinessId).",
+      )
+    }
+    val fractionDigits = 2
+    val currencyCode = dto.currencyCode.trim().ifBlank { "ETB" }
+
+    val categories = dto.categories.mapIndexed { idx, cat ->
+      val displayName = cat.englishName.trim().ifBlank { cat.amharicName.trim() }.ifBlank { cat.id }
+      CatalogCategory(
+        id = cat.id.trim(),
+        businessId = dto.businessId,
+        name = displayName,
+        sortOrder = if (cat.displayOrder >= 0) cat.displayOrder else idx,
+        isActive = true,
+      )
+    }
+    val categoryNameById = categories.associate { it.id to it.name }
+
+    val products = ArrayList<CatalogProduct>(dto.products.size)
+    for (p in dto.products) {
+      val unitPriceMinor = LanV2SecureChannel.wireDoubleToMinorUnitsOrNull(p.price, fractionDigits)
+        ?: return CatalogSyncResult.Failed("Invalid price received from Owner for product ${p.id}.")
+      val name = p.nameEnglish.trim().ifBlank { p.nameAmharic.trim() }.ifBlank { p.id }
+      val catId = p.categoryId.trim()
+      val catName = categoryNameById[catId] ?: catId.ifBlank { "General" }
+      val trackStock = !p.isWeightBased && p.stockQty.isFinite() && p.stockQty >= 0.0
+      val stockInt = if (trackStock) p.stockQty.toInt().coerceAtLeast(0) else null
+
+      products.add(
+        CatalogProduct(
+          id = p.id.trim(),
+          businessId = dto.businessId,
+          categoryId = catId,
+          categoryName = catName,
+          name = name,
+          code = p.sku.trim().takeIf { it.isNotEmpty() },
+          unitPriceMinor = unitPriceMinor,
+          currencyCode = currencyCode,
+          isAvailable = true,
+          isActive = true,
+          trackStock = trackStock,
+          stockQuantity = stockInt,
+          isTaxable = dto.taxRate > 0.0,
+        ),
+      )
+    }
+
+    return CatalogSyncResult.Updated(
+      CatalogSyncPayload(
+        businessId = dto.businessId,
+        categories = categories,
+        products = products,
+        serverTimestampEpochMs = if (dto.timestamp > 0L) dto.timestamp else clockMs(),
+      ),
+    )
+  }
+
+  private fun convertPayloadToWireDto(
+    payload: SaleSyncPayload,
+    deviceId: String,
+  ): WireConversionResult {
+    if (payload.items.isEmpty()) {
+      return WireConversionResult.Rejected(
+        code = OwnerV2RejectionReasons.INVALID_FINANCIAL_MATH,
+        reason = "Sale has no line items and cannot be uploaded.",
+      )
+    }
+    val localMethod = PaymentMethod.entries.firstOrNull {
+      it.code.equals(payload.paymentMethodCode, ignoreCase = true)
+    } ?: return WireConversionResult.Rejected(
+      code = "UNMAPPED_PAYMENT_METHOD",
+      reason = "Unsupported local payment method '${payload.paymentMethodCode}' for Owner v2.",
+    )
+    val ownerWireMethod = OwnerPaymentMethodCodec.toOwnerWireCodeOrNull(localMethod)
+      ?: return WireConversionResult.Rejected(
+        code = "UNMAPPED_PAYMENT_METHOD",
+        reason = "Payment method '${localMethod.code}' is not mapped in Owner v2 (supported: cash, credit).",
+      )
+
+    val fd = payload.currencyFractionDigits.coerceIn(0, 4)
+    val subtotal = LanV2SecureChannel.minorUnitsToWireDouble(payload.subtotalMinor, fd)
+    val tax = LanV2SecureChannel.minorUnitsToWireDouble(payload.taxAmountMinor, fd)
+    val total = LanV2SecureChannel.minorUnitsToWireDouble(payload.grandTotalMinor, fd)
+    val tendered = LanV2SecureChannel.minorUnitsToWireDouble(payload.paymentAmountReceivedMinor, fd)
+    val changeDue = LanV2SecureChannel.minorUnitsToWireDouble(payload.paymentChangeDueMinor, fd)
+
+    val cashAmount = if (ownerWireMethod == "cash") total else 0.0
+    val creditAmount = if (ownerWireMethod == "credit") total else 0.0
+
+    val wireItems = payload.items.map { item ->
+      val unitPrice = LanV2SecureChannel.minorUnitsToWireDouble(item.unitPriceSnapshotMinor, fd)
+      val lineTotal = LanV2SecureChannel.minorUnitsToWireDouble(item.finalLineTotalMinor, fd)
+      SyncCartItemWireDto(
+        id = item.saleItemId,
+        productId = item.productId,
+        productNameAmharic = "",
+        productNameEnglish = item.productNameSnapshot,
+        productCategoryId = item.categoryNameSnapshot,
+        unitPrice = unitPrice,
+        costPrice = 0.0,
+        unit = "PIECE",
+        isWeightBased = false,
+        quantity = item.quantity,
+        weightKg = 0.0,
+        servingLabel = item.configurationSummary,
+        cookingStyle = "",
+        customPriceMultiplier = 1.0,
+        totalPrice = lineTotal,
+      )
+    }
+
+    val expectedTaxRate = payload.taxRateBasisPoints?.let { bps ->
+      bps.toDouble() / 10_000.0
+    }
+
+    // OwnerSyncServer strictly requires tx.cashierId == req.deviceId (otherwise SPOOFED_IDENTITY).
+    // Local Room `sales.cashierId` remains completely untouched.
+    val unsigned = CashierTransactionPushWireDto(
+      id = payload.saleId,
+      orderNumber = payload.localReference,
+      sequenceNumber = identityStore.nextTransactionSequenceNumber(),
+      timestamp = payload.createdAtEpochMs,
+      cashierId = deviceId,
+      cashierName = payload.cashierDisplayName.trim().ifBlank { payload.cashierId },
+      deviceId = deviceId,
+      customerName = null,
+      subtotal = subtotal,
+      tax = tax,
+      total = total,
+      totalCost = 0.0,
+      paymentMethod = ownerWireMethod,
+      amountTendered = tendered,
+      changeDue = changeDue,
+      telebirrRef = null,
+      cashAmount = cashAmount,
+      telebirrAmount = 0.0,
+      cbeAmount = 0.0,
+      creditAmount = creditAmount,
+      items = wireItems,
+      expectedTaxRate = expectedTaxRate,
+    )
+    return WireConversionResult.Ok(
+      unsigned.copy(checksum = LanV2SecureChannel.computeTransactionChecksum(unsigned)),
+    )
+  }
+
+  private fun handleSessionAuthFailure(
+    cfg: OwnerV2ConnectionConfig,
+    err: OwnerV2CallResult.AuthOrApprovalError,
+  ) {
+    val nextStatus = when (err.status) {
+      OwnerV2DeviceStatus.REVOKED -> OwnerV2DeviceStatus.REVOKED
+      OwnerV2DeviceStatus.PENDING_APPROVAL -> OwnerV2DeviceStatus.PENDING_APPROVAL
+      else -> cfg.deviceStatus
+    }
+    if (nextStatus != cfg.deviceStatus || err.message != cfg.lastStatusMessage) {
+      identityStore.saveConfig(
+        cfg.copy(
+          deviceStatus = nextStatus,
+          lastStatusMessage = err.message.take(200),
+        ),
+      )
+    }
+  }
+
+  private sealed class WireConversionResult {
+    data class Ok(val dto: CashierTransactionPushWireDto) : WireConversionResult()
+    data class Rejected(val code: String, val reason: String) : WireConversionResult()
+  }
+}

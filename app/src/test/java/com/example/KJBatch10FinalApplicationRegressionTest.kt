@@ -209,19 +209,20 @@ class KJBatch10FinalApplicationRegressionTest {
       v1Db.version = 1
       v1Db.close()
 
-      // 2. Open with Room v5 applying MIGRATION_1_2 -> MIGRATION_2_3 -> MIGRATION_3_4 -> MIGRATION_4_5
+      // 2. Open with Room v6 applying MIGRATION_1_2 -> ... -> MIGRATION_5_6
       val migratedDb = Room.databaseBuilder(context, KurtJamboDatabase::class.java, dbFile.absolutePath)
         .addMigrations(
           KurtJamboDatabase.MIGRATION_1_2,
           KurtJamboDatabase.MIGRATION_2_3,
           KurtJamboDatabase.MIGRATION_3_4,
           KurtJamboDatabase.MIGRATION_4_5,
+          KurtJamboDatabase.MIGRATION_5_6,
         )
         .allowMainThreadQueries()
         .build()
 
       try {
-        assertEquals(5, migratedDb.openHelper.readableDatabase.version)
+        assertEquals(6, migratedDb.openHelper.readableDatabase.version)
         val cats = migratedDb.catalogDao().observeCategories(bizA).first()
         val products = migratedDb.catalogDao().observeProducts(bizA, null, "", false).first()
         assertEquals(1, cats.size)

@@ -542,6 +542,49 @@ interface SaleDao {
     newSyncStatus: String,
   ): Int
 
+  @Query(
+    """
+    UPDATE sales
+    SET ownerReference = :ownerReference
+    WHERE businessId = :businessId AND saleId = :saleId
+    """,
+  )
+  suspend fun updateSaleOwnerReference(
+    businessId: String,
+    saleId: String,
+    ownerReference: String?,
+  ): Int
+
+  @Query(
+    """
+    UPDATE sync_outbox
+    SET ownerAckTimestampMs = :ownerAckTimestampMs,
+        lastRejectionCode = NULL,
+        lastRejectionReason = NULL
+    WHERE businessId = :businessId AND outboxId = :outboxId
+    """,
+  )
+  suspend fun updateOutboxAckMetadata(
+    businessId: String,
+    outboxId: String,
+    ownerAckTimestampMs: Long?,
+  ): Int
+
+  @Query(
+    """
+    UPDATE sync_outbox
+    SET lastRejectionCode = :reasonCode,
+        lastRejectionReason = :reasonMessage
+    WHERE businessId = :businessId AND outboxId = :outboxId
+    """,
+  )
+  suspend fun updateOutboxRejectionMetadata(
+    businessId: String,
+    outboxId: String,
+    reasonCode: String?,
+    reasonMessage: String?,
+  ): Int
+
   /**
    * Process-death recovery: resets outbox & sale rows stranded in `IN_PROGRESS` back to `PENDING`
    * without touching finalized totals, items, payments, or `saleStatus`.
@@ -633,6 +676,10 @@ interface SaleDao {
     newOutboxStatus: String,
     newSaleStatus: String,
     updatedAtEpochMs: Long,
+    ownerReference: String? = null,
+    ownerAckTimestampMs: Long? = null,
+    rejectionCode: String? = null,
+    rejectionReason: String? = null,
   ): Boolean {
     val entry = getOutboxEntryById(businessId, outboxId) ?: return false
     val sale = getSaleById(businessId, saleId) ?: return false
@@ -656,6 +703,27 @@ interface SaleDao {
       newSaleStatus = newSaleStatus,
       newSyncStatus = newOutboxStatus,
     )
+    if (!ownerReference.isNullOrBlank()) {
+      updateSaleOwnerReference(
+        businessId = businessId,
+        saleId = saleId,
+        ownerReference = ownerReference,
+      )
+    }
+    if (newOutboxStatus == "SYNCED") {
+      updateOutboxAckMetadata(
+        businessId = businessId,
+        outboxId = outboxId,
+        ownerAckTimestampMs = ownerAckTimestampMs,
+      )
+    } else if (!rejectionCode.isNullOrBlank() || !rejectionReason.isNullOrBlank()) {
+      updateOutboxRejectionMetadata(
+        businessId = businessId,
+        outboxId = outboxId,
+        reasonCode = rejectionCode?.take(80),
+        reasonMessage = rejectionReason?.take(240),
+      )
+    }
     return true
   }
 

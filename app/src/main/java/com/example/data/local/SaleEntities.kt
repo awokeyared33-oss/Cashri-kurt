@@ -43,6 +43,7 @@ data class LocalSaleEntity(
   val syncStatus: String,
   val isProvisionalReference: Boolean,
   val receiptCreatedAtEpochMs: Long,
+  val ownerReference: String? = null,
 )
 
 /**
@@ -140,4 +141,7 @@ data class LocalSyncOutboxEntity(
   val attemptCount: Int,
   val createdAtEpochMs: Long,
   val updatedAtEpochMs: Long,
+  val ownerAckTimestampMs: Long? = null,
+  val lastRejectionCode: String? = null,
+  val lastRejectionReason: String? = null,
 )

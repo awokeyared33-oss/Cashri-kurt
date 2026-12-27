@@ -203,11 +203,12 @@ class KJPhaseAHardeningTest {
           KurtJamboDatabase.MIGRATION_2_3,
           KurtJamboDatabase.MIGRATION_3_4,
           KurtJamboDatabase.MIGRATION_4_5,
+          KurtJamboDatabase.MIGRATION_5_6,
         )
         .allowMainThreadQueries()
         .build()
       try {
-        assertEquals(5, upgraded.openHelper.readableDatabase.version)
+        assertEquals(6, upgraded.openHelper.readableDatabase.version)
         val repo = RoomCatalogRepository(upgraded.catalogDao(), ioDispatcher = Dispatchers.Unconfined)
         val loaded = repo.observeProducts(bizId).first()
         assertEquals(1, loaded.size)
