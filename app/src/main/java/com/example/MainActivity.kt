@@ -6,7 +6,6 @@ import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
-import com.example.data.auth.FailClosedOwnerAuthRepository
 import com.example.data.auth.SessionManager
 import com.example.data.cart.RoomCartRepository
 import com.example.data.history.RoomTransactionHistoryRepository
@@ -20,23 +19,26 @@ import com.example.data.security.KeystoreSessionStorage
 import com.example.data.staff.RoomStaffAndShiftRepository
 import androidx.lifecycle.lifecycleScope
 import com.example.data.sync.RoomOwnerSyncCoordinator
+import com.example.data.sync.v2.AndroidOwnerV2NetworkHelper
 import com.example.data.sync.v2.KeystoreOwnerV2IdentityStore
+import com.example.data.sync.v2.LanV2OwnerEndpointResolver
 import com.example.data.sync.v2.LanV2OwnerPairingGateway
 import com.example.data.sync.v2.LanV2OwnerSyncTransport
-import com.example.data.sync.v2.OwnerV2DeviceStatus
+import com.example.data.sync.v2.OwnerV2AutoSyncManager
+import com.example.data.sync.v2.OwnerV2CashierAuthRepository
 import com.example.data.sync.v2.OwnerV2LanClient
 import com.example.data.sync.v2.OwnerV2NetworkMonitor
-import com.example.domain.auth.SessionSource
+import com.example.data.sync.v2.OwnerV2PreAuthPairingController
+import com.example.data.sync.v2.OwnerV2SyncDiagnostics
 import com.example.domain.auth.SessionState
 import com.example.ui.navigation.KJAppRoot
 import com.example.ui.theme.KurtJamboCashierTheme
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.launch
 
 class MainActivity : ComponentActivity() {
   private lateinit var sessionManager: SessionManager
   private lateinit var ownerV2IdentityStore: KeystoreOwnerV2IdentityStore
   private lateinit var ownerSyncCoordinator: RoomOwnerSyncCoordinator
+  private var autoSyncManager: OwnerV2AutoSyncManager? = null
   private var networkMonitor: OwnerV2NetworkMonitor? = null
 
   override fun onCreate(savedInstanceState: Bundle?) {
@@ -68,7 +70,17 @@ class MainActivity : ComponentActivity() {
     val reportingRepository = RoomReportingRepository(database.reportingDao())
     val ownerPairingStorage = KeystoreOwnerPairingStorage(applicationContext)
     ownerV2IdentityStore = KeystoreOwnerV2IdentityStore(applicationContext)
-    val ownerV2Client = OwnerV2LanClient(identityStore = ownerV2IdentityStore)
+    val syncDiagnostics = OwnerV2SyncDiagnostics.default
+    val ownerV2Client = OwnerV2LanClient(
+      identityStore = ownerV2IdentityStore,
+      diagnostics = syncDiagnostics,
+    )
+    val endpointResolver = LanV2OwnerEndpointResolver(
+      context = applicationContext,
+      client = ownerV2Client,
+      identityStore = ownerV2IdentityStore,
+      diagnostics = syncDiagnostics,
+    )
     val ownerV2PairingGateway = LanV2OwnerPairingGateway(
       identityStore = ownerV2IdentityStore,
       client = ownerV2Client,
@@ -76,7 +88,17 @@ class MainActivity : ComponentActivity() {
     val ownerV2SyncTransport = LanV2OwnerSyncTransport(
       identityStore = ownerV2IdentityStore,
       client = ownerV2Client,
+      endpointResolver = endpointResolver,
+      diagnostics = syncDiagnostics,
     )
+    val networkHelper = AndroidOwnerV2NetworkHelper(applicationContext)
+    val preAuthPairingController = OwnerV2PreAuthPairingController(
+      identityStore = ownerV2IdentityStore,
+      client = ownerV2Client,
+      pairingStorage = ownerPairingStorage,
+      networkHelper = networkHelper,
+    )
+
     ownerSyncCoordinator = RoomOwnerSyncCoordinator(
       saleDao = database.saleDao(),
       saleFinalizer = saleRepository,
@@ -84,20 +106,37 @@ class MainActivity : ComponentActivity() {
       pairingStorage = ownerPairingStorage,
       pairingGateway = ownerV2PairingGateway,
       syncTransport = ownerV2SyncTransport,
+      diagnostics = syncDiagnostics,
     )
     val staffAndShiftRepository = RoomStaffAndShiftRepository(database.staffShiftDao())
 
+    val ownerV2CashierAuthRepository = OwnerV2CashierAuthRepository(
+      identityStore = ownerV2IdentityStore,
+      client = ownerV2Client,
+    )
     sessionManager = SessionManager(
-      authRepository = FailClosedOwnerAuthRepository(),
+      authRepository = ownerV2CashierAuthRepository,
       sessionStorage = KeystoreSessionStorage(applicationContext),
       isDebugBuild = BuildConfig.DEBUG,
     )
     sessionManager.restoreSession()
 
+    autoSyncManager = OwnerV2AutoSyncManager(
+      scope = lifecycleScope,
+      identityStore = ownerV2IdentityStore,
+      syncCoordinator = ownerSyncCoordinator,
+      sessionProvider = { (sessionManager.sessionState.value as? SessionState.Authenticated)?.session },
+      onInvalidateCachedSession = { ownerV2CashierAuthRepository.clearCachedSession() },
+      diagnostics = syncDiagnostics,
+    )
+
     networkMonitor = OwnerV2NetworkMonitor(
       context = applicationContext,
       onLocalNetworkAvailable = {
-        triggerBoundedAutoRetry()
+        autoSyncManager?.onNetworkChanged()
+      },
+      onLocalNetworkLost = {
+        autoSyncManager?.onNetworkLost()
       },
     )
 
@@ -113,6 +152,8 @@ class MainActivity : ComponentActivity() {
           reportingRepository = reportingRepository,
           ownerSyncCoordinator = ownerSyncCoordinator,
           ownerV2IdentityStore = ownerV2IdentityStore,
+          preAuthPairingController = preAuthPairingController,
+          networkHelper = networkHelper,
           staffAndShiftRepository = staffAndShiftRepository,
         )
       }
@@ -122,10 +163,12 @@ class MainActivity : ComponentActivity() {
   override fun onStart() {
     super.onStart()
     networkMonitor?.start()
+    autoSyncManager?.onAppForegrounded()
   }
 
   override fun onStop() {
     networkMonitor?.stop()
+    autoSyncManager?.cancelPendingRetries()
     super.onStop()
   }
 
@@ -134,17 +177,6 @@ class MainActivity : ComponentActivity() {
     if (::sessionManager.isInitialized) {
       sessionManager.verifyActiveSession()
     }
-  }
-
-  private fun triggerBoundedAutoRetry() {
-    val active = (sessionManager.sessionState.value as? SessionState.Authenticated)?.session ?: return
-    if (active.source != SessionSource.OWNER_AUTHENTICATED) return
-    val cfg = ownerV2IdentityStore.loadConfig()
-    if (!cfg.hasPinnedOwner || cfg.deviceStatus != OwnerV2DeviceStatus.APPROVED) return
-    lifecycleScope.launch(Dispatchers.IO) {
-      runCatching {
-        ownerSyncCoordinator.retryFailed(active)
-      }
-    }
+    autoSyncManager?.onAppForegrounded()
   }
 }

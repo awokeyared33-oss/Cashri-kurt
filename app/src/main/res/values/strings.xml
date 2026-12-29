@@ -55,6 +55,8 @@
     <string name="login_error_pin_long">PIN must be 8 digits or fewer.</string>
     <string name="login_error_invalid_credentials">Invalid Cashier ID or PIN.</string>
     <string name="login_error_account_unavailable">This cashier account is unavailable.</string>
+    <string name="login_error_rate_limited">Too many failed sign-in attempts. Please wait and try again.</string>
+    <string name="login_error_rate_limited_seconds">Too many failed sign-in attempts. Try again in %1$d seconds.</string>
     <string name="login_error_connection_unavailable">Cannot reach Kurt &amp; Jambo Owner right now.</string>
     <string name="login_error_auth_unavailable">Owner authentication is not configured yet. Real credentials require Owner integration.</string>
     <string name="login_session_expired">Your session expired. Please sign in again.</string>
@@ -429,6 +431,33 @@
     <string name="sync_qr_grant_camera">Allow Camera</string>
     <string name="sync_qr_pick_from_gallery">Pick QR Image</string>
     <string name="sync_qr_image_not_found">No QR code found in the selected image.</string>
+
+    <!-- Pre-login Owner QR Pairing & Approval Flow -->
+    <string name="login_scan_owner_qr_action">SCAN OWNER QR CODE</string>
+    <string name="login_scan_new_owner_qr_action">Scan New Owner QR</string>
+    <string name="login_pair_subtitle">Connect this terminal to Kurt &amp; Jambo Owner — no Cashier ID or PIN needed first.</string>
+    <string name="login_paired_login_section_title">Paired Device Login</string>
+    <string name="login_paired_login_toggle_show">Already paired? Sign in with Cashier ID &amp; PIN</string>
+    <string name="login_paired_login_toggle_hide">Hide Cashier ID &amp; PIN form</string>
+    <string name="login_checking_network">Checking Owner network reachability…</string>
+    <string name="login_pairing_in_progress">Registering securely over LAN v2…</string>
+    <string name="login_pairing_pending_title">PENDING OWNER APPROVAL</string>
+    <string name="login_pairing_approved_title">APPROVED</string>
+    <string name="login_pairing_approved_verified_badge">LAN v2 Verified</string>
+    <string name="login_pairing_rejected_title">DEVICE REJECTED</string>
+    <string name="login_pairing_revoked_title">DEVICE REVOKED</string>
+    <string name="login_pairing_network_title">Connect to Owner Network</string>
+    <string name="login_pairing_hotspot_guidance">Turn on the Owner phone\'s mobile hotspot (or connect both phones to the same local Wi-Fi network), then tap Recheck Connection. Android may ask you to confirm Wi-Fi changes.</string>
+    <string name="login_action_open_wifi_settings">Open Wi-Fi Settings</string>
+    <string name="login_action_recheck_connection">Recheck Connection</string>
+    <string name="login_action_check_approval">Check Approval Status</string>
+    <string name="login_action_verify_connection">Verify Connection</string>
+    <string name="login_action_dismiss">Dismiss</string>
+    <string name="login_pairing_conflict_title">Replace Paired Owner?</string>
+    <string name="login_pairing_conflict_message">This terminal is already paired with business \"%1$s\". Replace it with \"%2$s\"?</string>
+    <string name="login_pairing_conflict_confirm">Replace Owner</string>
+    <string name="login_credential_contract_note">Device pairing uses encrypted LAN v2. Cashier ID &amp; PIN sign-in requires the Owner credential-verification endpoint.</string>
+    <string name="login_wifi_settings_unavailable">Unable to open Wi-Fi settings automatically. Open your phone Settings &gt; Wi-Fi manually.</string>
 
     <!-- Batch 8 Staff Identity, Access Control & Shift Operations -->
     <string name="profile_screen_title">Profile &amp; Shift</string>

@@ -99,20 +99,88 @@ interface CatalogDao {
   @Insert(onConflict = OnConflictStrategy.REPLACE)
   suspend fun upsertProducts(products: List<LocalProductEntity>)
 
+  @Query(
+    """
+    UPDATE products
+    SET isActive = 0, isAvailable = 0, updatedAtEpochMs = :updatedAtEpochMs
+    WHERE businessId = :businessId AND isActive = 1 AND id NOT IN (:activeIds)
+    """,
+  )
+  suspend fun deactivateProductsNotIn(
+    businessId: String,
+    activeIds: List<String>,
+    updatedAtEpochMs: Long,
+  )
+
+  @Query(
+    """
+    UPDATE products
+    SET isActive = 0, isAvailable = 0, updatedAtEpochMs = :updatedAtEpochMs
+    WHERE businessId = :businessId AND isActive = 1
+    """,
+  )
+  suspend fun deactivateAllProductsForBusiness(
+    businessId: String,
+    updatedAtEpochMs: Long,
+  )
+
+  @Query(
+    """
+    UPDATE product_categories
+    SET isActive = 0, updatedAtEpochMs = :updatedAtEpochMs
+    WHERE businessId = :businessId AND isActive = 1 AND id NOT IN (:activeIds)
+    """,
+  )
+  suspend fun deactivateCategoriesNotIn(
+    businessId: String,
+    activeIds: List<String>,
+    updatedAtEpochMs: Long,
+  )
+
+  @Query(
+    """
+    UPDATE product_categories
+    SET isActive = 0, updatedAtEpochMs = :updatedAtEpochMs
+    WHERE businessId = :businessId AND isActive = 1
+    """,
+  )
+  suspend fun deactivateAllCategoriesForBusiness(
+    businessId: String,
+    updatedAtEpochMs: Long,
+  )
+
   /**
    * Atomically persists categories and products inside a single SQLite transaction so any failure
-   * rolls back partial writes cleanly.
+   * rolls back partial writes cleanly. When [reconcileBusinessId] is non-null, products and
+   * categories absent from the authoritative full snapshot are marked inactive/unavailable
+   * without deleting rows so historical sale references remain intact.
    */
   @Transaction
   suspend fun saveCatalogAtomically(
     categories: List<LocalProductCategoryEntity>,
     products: List<LocalProductEntity>,
+    reconcileBusinessId: String? = null,
+    updatedAtEpochMs: Long = 0L,
   ) {
     if (categories.isNotEmpty()) {
       upsertCategories(categories)
     }
     if (products.isNotEmpty()) {
       upsertProducts(products)
+    }
+    if (!reconcileBusinessId.isNullOrBlank()) {
+      val categoryIds = categories.map { it.id }
+      if (categoryIds.isEmpty()) {
+        deactivateAllCategoriesForBusiness(reconcileBusinessId, updatedAtEpochMs)
+      } else {
+        deactivateCategoriesNotIn(reconcileBusinessId, categoryIds, updatedAtEpochMs)
+      }
+      val productIds = products.map { it.id }
+      if (productIds.isEmpty()) {
+        deactivateAllProductsForBusiness(reconcileBusinessId, updatedAtEpochMs)
+      } else {
+        deactivateProductsNotIn(reconcileBusinessId, productIds, updatedAtEpochMs)
+      }
     }
   }
 

@@ -347,9 +347,7 @@ private fun Camera2QrPreview(
                   if (isDecoding.compareAndSet(false, true)) {
                     val plane = img.planes.firstOrNull()
                     if (plane != null) {
-                      val buf = plane.buffer
-                      val bytes = ByteArray(buf.remaining())
-                      buf.get(bytes)
+                      val bytes = extractLuminancePlane(plane.buffer, img.width, img.height, plane.rowStride, plane.pixelStride)
                       val source = PlanarYUVLuminanceSource(
                         bytes,
                         img.width,
@@ -361,8 +359,13 @@ private fun Camera2QrPreview(
                         false,
                       )
                       val bitmap = BinaryBitmap(HybridBinarizer(source))
-                      val result = runCatching { reader.decodeWithState(bitmap) }.getOrNull()
-                      reader.reset()
+                      val result = try {
+                        reader.decodeWithState(bitmap)
+                      } catch (_: Exception) {
+                        null
+                      } finally {
+                        reader.reset()
+                      }
                       val text = result?.text?.trim()
                       if (!text.isNullOrEmpty()) {
                         Handler(ctx.mainLooper).post { onDecoded(text) }
@@ -480,3 +483,39 @@ private fun decodeQrFromUri(context: Context, uri: Uri): String? = runCatching {
     bitmap.recycle()
   }
 }.getOrNull()
+
+internal fun extractLuminancePlane(
+  buffer: java.nio.ByteBuffer,
+  width: Int,
+  height: Int,
+  rowStride: Int,
+  pixelStride: Int,
+): ByteArray {
+  val dup = buffer.duplicate()
+  dup.rewind()
+  if (rowStride == width && pixelStride == 1 && dup.remaining() >= width * height) {
+    return ByteArray(width * height).also { dup.get(it) }
+  }
+  val out = ByteArray(width * height)
+  val rowBuf = ByteArray(rowStride.coerceAtLeast(width))
+  for (row in 0 until height) {
+    val rowOffset = row * rowStride
+    if (rowOffset >= dup.limit()) break
+    dup.position(rowOffset)
+    val toRead = minOf(rowBuf.size, dup.remaining())
+    dup.get(rowBuf, 0, toRead)
+    val destOffset = row * width
+    if (pixelStride == 1) {
+      val copyLen = minOf(width, toRead)
+      System.arraycopy(rowBuf, 0, out, destOffset, copyLen)
+    } else {
+      for (col in 0 until width) {
+        val srcIdx = col * pixelStride
+        if (srcIdx >= toRead) break
+        out[destOffset + col] = rowBuf[srcIdx]
+      }
+    }
+  }
+  return out
+}
+

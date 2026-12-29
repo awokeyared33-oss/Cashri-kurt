@@ -275,7 +275,10 @@ class KJOwnerV2IntegrationTest {
             frameDto,
           )
           val inner = JSONObject(innerJson)
-          lastReceivedToken = inner.optString("pairingToken", "")
+          if (inner.optString("pin", "").isNotBlank()) {
+            return 400 to """{"message":"PIN pairing not allowed"}"""
+          }
+          lastReceivedToken = inner.optString("pairingNonce", "")
           if (registerStatus == "APPROVED") {
             approvedDevices[deviceId] = clientPub
           } else {
@@ -755,7 +758,7 @@ class KJOwnerV2IntegrationTest {
       assertTrue(pendingRes is OwnerPairingResult.PendingApproval)
       assertEquals("", identityStore.loadConfig().pendingPairingToken)
       assertEquals(OwnerV2DeviceStatus.PENDING_APPROVAL, identityStore.loadConfig().deviceStatus)
-      assertEquals("one_time_token", server.lastReceivedToken)
+      assertEquals("n1", server.lastReceivedToken)
 
       // 2. Owner approves and Cashier re-pairs -> Paired
       server.registerStatus = "APPROVED"

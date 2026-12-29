@@ -124,6 +124,8 @@ class KeystoreSessionStorage(
       put("source", session.source.name)
       put("authenticatedAtEpochMs", session.authenticatedAtEpochMs)
       put("expiresAtEpochMs", session.expiresAtEpochMs ?: JSONObject.NULL)
+      put("credentialVersion", session.credentialVersion)
+      put("verifiedAtMs", session.verifiedAtMs ?: JSONObject.NULL)
     }.toString()
 
   private fun decodeSession(json: String): CashierSession? {
@@ -137,6 +139,12 @@ class KeystoreSessionStorage(
     val businessId = if (obj.isNull("businessId")) null else obj.optString("businessId").takeIf { it.isNotBlank() }
     val authenticatedAt = obj.optLong("authenticatedAtEpochMs", -1L).takeIf { it >= 0L } ?: return null
     val expiresAt = if (obj.isNull("expiresAtEpochMs")) null else obj.optLong("expiresAtEpochMs")
+    val credentialVersion = obj.optInt("credentialVersion", 0).coerceAtLeast(0)
+    val verifiedAtMs = if (!obj.has("verifiedAtMs") || obj.isNull("verifiedAtMs")) {
+      null
+    } else {
+      obj.optLong("verifiedAtMs", -1L).takeIf { it >= 0L }
+    }
     return CashierSession(
       sessionId = sessionId,
       cashierId = cashierId,
@@ -146,6 +154,8 @@ class KeystoreSessionStorage(
       source = source,
       authenticatedAtEpochMs = authenticatedAt,
       expiresAtEpochMs = expiresAt,
+      credentialVersion = credentialVersion,
+      verifiedAtMs = verifiedAtMs,
     )
   }
 

@@ -22,6 +22,8 @@ data class CashierSession(
   val source: SessionSource,
   val authenticatedAtEpochMs: Long,
   val expiresAtEpochMs: Long?,
+  val credentialVersion: Int = 0,
+  val verifiedAtMs: Long? = null,
 ) {
   val isDevelopmentSession: Boolean
     get() = source == SessionSource.DEBUG_PREVIEW
@@ -75,6 +77,7 @@ sealed class AuthResult {
   data class Success(val session: CashierSession) : AuthResult()
   data object InvalidCredentials : AuthResult()
   data object AccountUnavailable : AuthResult()
+  data class RateLimited(val retryAfterSeconds: Int = 0) : AuthResult()
   data object ConnectionUnavailable : AuthResult()
   data object AuthUnavailable : AuthResult()
 }

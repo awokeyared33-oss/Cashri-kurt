@@ -39,6 +39,8 @@ import com.example.data.reporting.ReportingRepository
 import com.example.data.staff.StaffAndShiftRepository
 import com.example.data.sync.OwnerSyncCoordinator
 import com.example.data.sync.v2.OwnerV2IdentityStore
+import com.example.data.sync.v2.OwnerV2NetworkHelper
+import com.example.data.sync.v2.OwnerV2PreAuthPairingController
 import com.example.domain.auth.CashierSession
 import com.example.domain.auth.SessionSource
 import com.example.domain.auth.SessionState
@@ -284,6 +286,8 @@ fun KJAppRoot(
   reportingRepository: ReportingRepository? = null,
   ownerSyncCoordinator: OwnerSyncCoordinator? = null,
   ownerV2IdentityStore: OwnerV2IdentityStore? = null,
+  preAuthPairingController: OwnerV2PreAuthPairingController? = null,
+  networkHelper: OwnerV2NetworkHelper? = null,
   staffAndShiftRepository: StaffAndShiftRepository? = null,
   receiptPrinter: ReceiptPrinter = UnconfiguredReceiptPrinter,
 ) {
@@ -308,8 +312,13 @@ fun KJAppRoot(
     is SessionState.Expired,
     is SessionState.Invalid,
     -> {
+      val loginContext = LocalContext.current
       val loginViewModel: LoginViewModel = viewModel(
-        factory = LoginViewModel.Factory(sessionManager),
+        factory = LoginViewModel.Factory(
+          sessionManager = sessionManager,
+          preAuthPairingController = preAuthPairingController,
+          networkHelper = networkHelper,
+        ),
       )
       val loginUiState by loginViewModel.uiState.collectAsStateWithLifecycle()
       val sessionNotice = when (state) {
@@ -331,6 +340,15 @@ fun KJAppRoot(
         onDebugPreviewAccess = loginViewModel::onDebugPreviewAccessClick,
         sessionNotice = sessionNotice,
         showDebugQuickAccess = showDebugQuickAccess,
+        onScanOwnerQrClick = loginViewModel::onOpenQrScanner,
+        onDismissQrScanner = loginViewModel::onDismissQrScanner,
+        onQrScanned = loginViewModel::onQrScanned,
+        onCheckApprovalStatus = loginViewModel::onCheckApprovalStatus,
+        onRecheckNetworkAndPair = loginViewModel::onRecheckNetworkAndPair,
+        onOpenWifiSettings = { loginViewModel.onOpenWifiSettings(loginContext) },
+        onConfirmReplaceExistingOwner = loginViewModel::onConfirmReplaceExistingOwner,
+        onCancelReplaceExistingOwner = loginViewModel::onCancelReplaceExistingOwner,
+        onDismissPairingBanner = loginViewModel::onDismissPairingBanner,
         modifier = modifier,
       )
     }

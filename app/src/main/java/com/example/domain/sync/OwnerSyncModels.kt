@@ -198,6 +198,15 @@ interface OwnerSyncTransport {
     connectionToken: String?,
     sinceEpochMs: Long?,
   ): CatalogSyncResult
+
+  /**
+   * Optional scope allowing coordinated two-way sync (sales upload + catalog pull) to reuse
+   * one verified encrypted session with shared monotonic sequence counters.
+   */
+  suspend fun <T> withSyncSession(
+    businessId: String,
+    block: suspend () -> T,
+  ): T = block()
 }
 
 /**

@@ -1,0 +1,6 @@
+{
+  "name": "Kurt & Jambo Cashier",
+  "description": "Native Android restaurant POS and cashier application for Kurt & Jambo Restaurant.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

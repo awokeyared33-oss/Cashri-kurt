@@ -1,0 +1,64 @@
+KURT & JAMBO CASHIER — FINAL OWNER QR PAIRING BUILD REPORT
+==========================================================
+Generated: 2026-12-27T15:51:31Z
+
+1. BUILD RESULT
+   - Command: ./gradlew --no-daemon clean assembleDebug --console=plain
+   - Status: BUILD SUCCESSFUL
+   - applicationId: com.example (preserved)
+   - versionCode: 1 (preserved)
+   - versionName: 1.0 (preserved — copied to requested filename Kurt_Jambo_Cashier_3.0.0.apk)
+   - minSdk: 24 (Android 7.0+)
+   - targetSdk / compileSdk: 37
+
+2. APK DETAILS
+   - Source build output: app/build/outputs/apk/debug/app-debug.apk
+   - Packaged path: KURT_JAMBO_CASHIER_FINAL/APK/Kurt_Jambo_Cashier_3.0.0.apk
+   - Size: 21205527 bytes (~20.22 MiB)
+   - SHA-256: 8f753248cb166876bf29ab82fd85d14bb62228ada179cbf3c16b34d1c35f6ed2
+   - Signature: Verified (APK Signature Scheme v2, Android Debug keystore)
+
+3. AUTOMATED TEST RESULTS
+   - Command: ./gradlew :app:testDebugUnitTest --console=plain
+   - Suites: 22
+   - Tests: 181
+   - Failures: 0
+   - Errors: 0
+   - Skipped: 0
+
+4. FILES CHANGED / ADDED
+   Modified:
+   - app/src/main/java/com/example/data/sync/v2/OwnerV2QrPairing.kt
+   - app/src/main/java/com/example/ui/sync/OwnerQrScannerDialog.kt
+   - app/src/main/java/com/example/ui/auth/LoginViewModel.kt
+   - app/src/main/java/com/example/ui/screens/LoginScreen.kt
+   - app/src/main/java/com/example/ui/navigation/KJAppShell.kt
+   - app/src/main/java/com/example/MainActivity.kt
+   - app/src/main/res/values/strings.xml
+   Added:
+   - app/src/main/java/com/example/data/sync/v2/OwnerV2NetworkHelper.kt
+   - app/src/main/java/com/example/data/sync/v2/OwnerV2PreAuthPairingController.kt
+   - app/src/test/java/com/example/KJLoginOwnerQrPairingTest.kt
+
+5. DATABASE & BUSINESS LOGIC PRESERVATION
+   - Room database version: v6 (schemas 4.json, 5.json, 6.json preserved)
+   - Migrations 1->2, 2->3, 3->4, 4->5, 5->6 preserved and tested
+   - Offline sales, sync outbox, immutable finalized sale snapshots, and financial logic unchanged
+   - Zero new Gradle dependencies added
+
+6. OWNER LAN v2 COMPATIBILITY & REMAINING BLOCKERS
+   - Matched source bundle: public/assets/aistudio/Owner_v2_protocol_source_bundle_6dd26350.txt
+   - Exact endpoints: GET /api/status, POST /api/v2/handshake/init, POST /api/v2/register/complete,
+     POST /api/v2/handshake/complete, POST /api/v2/catalog, POST /api/v2/transactions/push
+   - Blocker A (Physical Device QA): No emulator, ADB, or two physical phones exist in this environment.
+     Live camera QR scan, hotspot/Wi-Fi switching, and two-phone LAN sync require physical QA.
+   - Blocker B (Credential Provisioning Contract): Owner LAN v2 server does not expose a Cashier ID/PIN
+     login or credential-provisioning endpoint. Pre-login device pairing/approval/session setup works
+     without Cashier ID/PIN; Cashier ID/PIN sign-in remains fail-closed.
+   - Blocker C (Release Signing & Version Label): Debug-signed APK retaining manifest versionName "1.0".
+
+7. SECURITY & HYGIENE
+   - Source files copied: 262
+   - Excluded: build/, app/build/, .gradle/, .git/, debug.keystore*, *.jks, *.keystore, local.properties, .env*
+   - No plaintext auth, no v1 fallback, no Dev Preview production bypass
+   - One-time pairing tokens wiped immediately after server response

@@ -35,6 +35,13 @@ interface CatalogRepository {
     updatedAtEpochMs: Long = System.currentTimeMillis(),
   )
 
+  suspend fun saveFullCatalogSnapshot(
+    businessId: String,
+    categories: List<CatalogCategory>,
+    products: List<CatalogProduct>,
+    updatedAtEpochMs: Long = System.currentTimeMillis(),
+  ) = saveCatalog(categories, products, updatedAtEpochMs)
+
   suspend fun clearCatalogForBusiness(businessId: String)
 }
 
@@ -103,6 +110,21 @@ class RoomCatalogRepository(
     dao.saveCatalogAtomically(
       categories = categories.map { it.toEntity(updatedAtEpochMs) },
       products = products.map { it.toEntity(updatedAtEpochMs) },
+    )
+  }
+
+  override suspend fun saveFullCatalogSnapshot(
+    businessId: String,
+    categories: List<CatalogCategory>,
+    products: List<CatalogProduct>,
+    updatedAtEpochMs: Long,
+  ) = withContext(ioDispatcher) {
+    if (businessId.isBlank()) return@withContext
+    dao.saveCatalogAtomically(
+      categories = categories.map { it.toEntity(updatedAtEpochMs) },
+      products = products.map { it.toEntity(updatedAtEpochMs) },
+      reconcileBusinessId = businessId,
+      updatedAtEpochMs = updatedAtEpochMs,
     )
   }
 

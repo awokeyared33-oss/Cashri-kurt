@@ -81,6 +81,8 @@ class RoomOwnerSyncCoordinator(
   private val retryPolicy: SyncRetryPolicy = SyncRetryPolicy(),
   private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
   private val clockMs: () -> Long = { System.currentTimeMillis() },
+  private val diagnostics: com.example.data.sync.v2.OwnerV2SyncDiagnostics =
+    com.example.data.sync.v2.OwnerV2SyncDiagnostics.default,
 ) : OwnerSyncCoordinator {
 
   private val syncMutex = Mutex()
@@ -454,187 +456,260 @@ class RoomOwnerSyncCoordinator(
           payloads.add(SaleSyncPayload.fromFinalizedSale(claimed.outboxId, finalizedSale))
         }
 
-        if (payloads.isNotEmpty()) {
-          val ackMap = try {
-            syncTransport.uploadSalesBatch(
+        syncTransport.withSyncSession(verifiedBusinessId) {
+          if (payloads.isNotEmpty()) {
+            val ackMap = try {
+              syncTransport.uploadSalesBatch(
+                businessId = verifiedBusinessId,
+                connectionToken = currentSnapshot.connectionToken,
+                payloads = payloads,
+              )
+            } catch (_: Exception) {
+              payloads.associate {
+                it.saleId to SaleSyncAck.TransientFailure("Connection interrupted during upload.")
+              }
+            }
+
+            for ((claimed, finalizedSale) in validBatch) {
+              if (authFailedReason != null || mismatchReason != null) {
+                // Leave remaining claimed items safely pending for next run.
+                saleDao.applySaleSyncOutcome(
+                  businessId = verifiedBusinessId,
+                  outboxId = claimed.outboxId,
+                  saleId = finalizedSale.saleId,
+                  newOutboxStatus = SyncOutboxStatus.PENDING.name,
+                  newSaleStatus = SaleStatus.PENDING_OWNER_SYNC.name,
+                  updatedAtEpochMs = clockMs(),
+                )
+                continue
+              }
+
+              val ack = ackMap[finalizedSale.saleId]
+                ?: SaleSyncAck.TransientFailure("Owner did not return an acknowledgement for this sale.")
+
+              when (ack) {
+                is SaleSyncAck.Accepted -> {
+                  saleDao.applySaleSyncOutcome(
+                    businessId = verifiedBusinessId,
+                    outboxId = claimed.outboxId,
+                    saleId = finalizedSale.saleId,
+                    newOutboxStatus = SyncOutboxStatus.SYNCED.name,
+                    newSaleStatus = SaleStatus.ACCEPTED_BY_OWNER.name,
+                    updatedAtEpochMs = clockMs(),
+                    ownerReference = ack.ownerReference,
+                    ownerAckTimestampMs = ack.acceptedAtEpochMs,
+                  )
+                  acceptedCount++
+                }
+
+                is SaleSyncAck.DuplicateAccepted -> {
+                  saleDao.applySaleSyncOutcome(
+                    businessId = verifiedBusinessId,
+                    outboxId = claimed.outboxId,
+                    saleId = finalizedSale.saleId,
+                    newOutboxStatus = SyncOutboxStatus.SYNCED.name,
+                    newSaleStatus = SaleStatus.ACCEPTED_BY_OWNER.name,
+                    updatedAtEpochMs = clockMs(),
+                    ownerReference = ack.ownerReference,
+                    ownerAckTimestampMs = ack.acceptedAtEpochMs,
+                  )
+                  duplicateAcceptedCount++
+                }
+
+                is SaleSyncAck.Rejected -> {
+                  val safeReason = sanitizeErrorSummary(ack.reason, "Owner rejected one or more sales.")
+                  saleDao.applySaleSyncOutcome(
+                    businessId = verifiedBusinessId,
+                    outboxId = claimed.outboxId,
+                    saleId = finalizedSale.saleId,
+                    newOutboxStatus = SyncOutboxStatus.FAILED.name,
+                    newSaleStatus = SaleStatus.REJECTED_BY_OWNER.name,
+                    updatedAtEpochMs = clockMs(),
+                    rejectionCode = ack.code ?: "OWNER_REJECTED",
+                    rejectionReason = safeReason,
+                  )
+                  rejectedCount++
+                  lastError = safeReason
+                }
+
+                is SaleSyncAck.TransientFailure -> {
+                  val safeReason = sanitizeErrorSummary(
+                    ack.reason,
+                    "Temporary connection issue. Sales stay saved locally.",
+                  )
+                  saleDao.applySaleSyncOutcome(
+                    businessId = verifiedBusinessId,
+                    outboxId = claimed.outboxId,
+                    saleId = finalizedSale.saleId,
+                    newOutboxStatus = SyncOutboxStatus.FAILED.name,
+                    newSaleStatus = SaleStatus.PENDING_OWNER_SYNC.name,
+                    updatedAtEpochMs = clockMs(),
+                    rejectionCode = "TRANSIENT_FAILURE",
+                    rejectionReason = safeReason,
+                  )
+                  failedCount++
+                  lastError = safeReason
+                }
+
+                is SaleSyncAck.AuthFailed -> {
+                  saleDao.applySaleSyncOutcome(
+                    businessId = verifiedBusinessId,
+                    outboxId = claimed.outboxId,
+                    saleId = finalizedSale.saleId,
+                    newOutboxStatus = SyncOutboxStatus.PENDING.name,
+                    newSaleStatus = SaleStatus.PENDING_OWNER_SYNC.name,
+                    updatedAtEpochMs = clockMs(),
+                  )
+                  authFailedReason = sanitizeErrorSummary(ack.reason, "Owner authentication expired.")
+                }
+
+                is SaleSyncAck.BusinessMismatch -> {
+                  saleDao.applySaleSyncOutcome(
+                    businessId = verifiedBusinessId,
+                    outboxId = claimed.outboxId,
+                    saleId = finalizedSale.saleId,
+                    newOutboxStatus = SyncOutboxStatus.PENDING.name,
+                    newSaleStatus = SaleStatus.PENDING_OWNER_SYNC.name,
+                    updatedAtEpochMs = clockMs(),
+                  )
+                  mismatchReason = sanitizeErrorSummary(ack.reason, "Business identity verification failed.")
+                }
+              }
+            }
+          }
+
+          if (authFailedReason != null) {
+            val expiredPairing = currentSnapshot.pairingRecord?.copy(
+              expiresAtEpochMs = clockMs(),
+            )
+            saveSnapshot(
+              currentSnapshot.copy(
+                pairingRecord = expiredPairing,
+                syncMetadata = currentSnapshot.syncMetadata.copy(
+                  lastSyncAttemptEpochMs = clockMs(),
+                  lastSyncErrorSummary = authFailedReason,
+                ),
+              ),
+            )
+            return@withSyncSession SyncRunResult.AuthRequired(authFailedReason)
+          }
+
+          if (mismatchReason != null) {
+            val failedPairing = currentSnapshot.pairingRecord?.copy(
+              verificationStatus = BusinessVerificationStatus.MISMATCH_FAILED,
+            )
+            saveSnapshot(
+              currentSnapshot.copy(
+                pairingRecord = failedPairing,
+                syncMetadata = currentSnapshot.syncMetadata.copy(
+                  lastSyncAttemptEpochMs = clockMs(),
+                  lastSyncErrorSummary = mismatchReason,
+                ),
+              ),
+            )
+            return@withSyncSession SyncRunResult.BusinessVerificationFailed(mismatchReason)
+          }
+
+          // Pull catalog updates safely (strictly single-business verified; never modifies historical sales)
+          var catalogUpdatedCount = 0
+          var catalogSyncEpochMs = currentSnapshot.syncMetadata.lastCatalogSyncEpochMs
+          val catalogResult = try {
+            syncTransport.fetchCatalog(
               businessId = verifiedBusinessId,
               connectionToken = currentSnapshot.connectionToken,
-              payloads = payloads,
+              sinceEpochMs = currentSnapshot.syncMetadata.lastCatalogSyncEpochMs,
             )
           } catch (_: Exception) {
-            payloads.associate {
-              it.saleId to SaleSyncAck.TransientFailure("Connection interrupted during upload.")
-            }
+            CatalogSyncResult.Failed("Unable to refresh catalog from Owner.")
           }
 
-          for ((claimed, finalizedSale) in validBatch) {
-            if (authFailedReason != null || mismatchReason != null) {
-              // Leave remaining claimed items safely pending for next run.
-              saleDao.applySaleSyncOutcome(
-                businessId = verifiedBusinessId,
-                outboxId = claimed.outboxId,
-                saleId = finalizedSale.saleId,
-                newOutboxStatus = SyncOutboxStatus.PENDING.name,
-                newSaleStatus = SaleStatus.PENDING_OWNER_SYNC.name,
-                updatedAtEpochMs = clockMs(),
+          when (catalogResult) {
+            is CatalogSyncResult.Updated -> {
+              val payload = catalogResult.payload
+              val allCategoriesMatch = payload.categories.all {
+                BusinessIdentityVerifier.verifyRecordBelongsToBusiness(verifiedBusinessId, it.businessId)
+              }
+              val allProductsMatch = payload.products.all {
+                BusinessIdentityVerifier.verifyRecordBelongsToBusiness(verifiedBusinessId, it.businessId)
+              }
+              val envelopeMatches = BusinessIdentityVerifier.verifyRecordBelongsToBusiness(
+                expectedBusinessId = verifiedBusinessId,
+                recordBusinessId = payload.businessId,
               )
-              continue
-            }
-
-            val ack = ackMap[finalizedSale.saleId]
-              ?: SaleSyncAck.TransientFailure("Owner did not return an acknowledgement for this sale.")
-
-            when (ack) {
-              is SaleSyncAck.Accepted -> {
-                saleDao.applySaleSyncOutcome(
-                  businessId = verifiedBusinessId,
-                  outboxId = claimed.outboxId,
-                  saleId = finalizedSale.saleId,
-                  newOutboxStatus = SyncOutboxStatus.SYNCED.name,
-                  newSaleStatus = SaleStatus.ACCEPTED_BY_OWNER.name,
-                  updatedAtEpochMs = clockMs(),
-                  ownerReference = ack.ownerReference,
-                  ownerAckTimestampMs = ack.acceptedAtEpochMs,
+              if (!envelopeMatches || !allCategoriesMatch || !allProductsMatch) {
+                val msg = "Catalog update rejected due to business identity mismatch."
+                diagnostics.record(
+                  com.example.data.sync.v2.SyncDiagnosticStage.IDENTITY_VERIFICATION,
+                  false,
+                  msg,
                 )
-                acceptedCount++
+                saveSnapshot(
+                  currentSnapshot.copy(
+                    pairingRecord = currentSnapshot.pairingRecord?.copy(
+                      verificationStatus = BusinessVerificationStatus.MISMATCH_FAILED,
+                    ),
+                    syncMetadata = currentSnapshot.syncMetadata.copy(
+                      lastSyncAttemptEpochMs = clockMs(),
+                      lastSyncErrorSummary = msg,
+                    ),
+                  ),
+                )
+                return@withSyncSession SyncRunResult.BusinessVerificationFailed(msg)
               }
-
-              is SaleSyncAck.DuplicateAccepted -> {
-                saleDao.applySaleSyncOutcome(
+              try {
+                catalogRepository.saveFullCatalogSnapshot(
                   businessId = verifiedBusinessId,
-                  outboxId = claimed.outboxId,
-                  saleId = finalizedSale.saleId,
-                  newOutboxStatus = SyncOutboxStatus.SYNCED.name,
-                  newSaleStatus = SaleStatus.ACCEPTED_BY_OWNER.name,
-                  updatedAtEpochMs = clockMs(),
-                  ownerReference = ack.ownerReference,
-                  ownerAckTimestampMs = ack.acceptedAtEpochMs,
+                  categories = payload.categories,
+                  products = payload.products,
+                  updatedAtEpochMs = payload.serverTimestampEpochMs,
                 )
-                duplicateAcceptedCount++
-              }
-
-              is SaleSyncAck.Rejected -> {
-                val safeReason = sanitizeErrorSummary(ack.reason, "Owner rejected one or more sales.")
-                saleDao.applySaleSyncOutcome(
-                  businessId = verifiedBusinessId,
-                  outboxId = claimed.outboxId,
-                  saleId = finalizedSale.saleId,
-                  newOutboxStatus = SyncOutboxStatus.FAILED.name,
-                  newSaleStatus = SaleStatus.REJECTED_BY_OWNER.name,
-                  updatedAtEpochMs = clockMs(),
-                  rejectionCode = ack.code ?: "OWNER_REJECTED",
-                  rejectionReason = safeReason,
+                catalogUpdatedCount = payload.products.size
+                catalogSyncEpochMs = clockMs()
+                diagnostics.record(
+                  com.example.data.sync.v2.SyncDiagnosticStage.ROOM_TRANSACTION,
+                  true,
+                  "Committed catalog snapshot: products=${payload.products.size}, categories=${payload.categories.size}",
                 )
-                rejectedCount++
-                lastError = safeReason
-              }
-
-              is SaleSyncAck.TransientFailure -> {
-                val safeReason = sanitizeErrorSummary(
-                  ack.reason,
-                  "Temporary connection issue. Sales stay saved locally.",
-                )
-                saleDao.applySaleSyncOutcome(
-                  businessId = verifiedBusinessId,
-                  outboxId = claimed.outboxId,
-                  saleId = finalizedSale.saleId,
-                  newOutboxStatus = SyncOutboxStatus.FAILED.name,
-                  newSaleStatus = SaleStatus.PENDING_OWNER_SYNC.name,
-                  updatedAtEpochMs = clockMs(),
-                  rejectionCode = "TRANSIENT_FAILURE",
-                  rejectionReason = safeReason,
-                )
+              } catch (dbErr: Exception) {
                 failedCount++
-                lastError = safeReason
-              }
-
-              is SaleSyncAck.AuthFailed -> {
-                saleDao.applySaleSyncOutcome(
-                  businessId = verifiedBusinessId,
-                  outboxId = claimed.outboxId,
-                  saleId = finalizedSale.saleId,
-                  newOutboxStatus = SyncOutboxStatus.PENDING.name,
-                  newSaleStatus = SaleStatus.PENDING_OWNER_SYNC.name,
-                  updatedAtEpochMs = clockMs(),
+                val msg = sanitizeErrorSummary(
+                  "Local catalog save failed (${dbErr.javaClass.simpleName}). Previous catalog kept.",
+                  "Local catalog save failed. Previous catalog kept.",
                 )
-                authFailedReason = sanitizeErrorSummary(ack.reason, "Owner authentication expired.")
-              }
-
-              is SaleSyncAck.BusinessMismatch -> {
-                saleDao.applySaleSyncOutcome(
-                  businessId = verifiedBusinessId,
-                  outboxId = claimed.outboxId,
-                  saleId = finalizedSale.saleId,
-                  newOutboxStatus = SyncOutboxStatus.PENDING.name,
-                  newSaleStatus = SaleStatus.PENDING_OWNER_SYNC.name,
-                  updatedAtEpochMs = clockMs(),
+                lastError = msg
+                diagnostics.record(
+                  com.example.data.sync.v2.SyncDiagnosticStage.ROOM_TRANSACTION,
+                  false,
+                  msg,
                 )
-                mismatchReason = sanitizeErrorSummary(ack.reason, "Business identity verification failed.")
               }
             }
-          }
-        }
 
-        if (authFailedReason != null) {
-          val expiredPairing = currentSnapshot.pairingRecord?.copy(
-            expiresAtEpochMs = clockMs(),
-          )
-          saveSnapshot(
-            currentSnapshot.copy(
-              pairingRecord = expiredPairing,
-              syncMetadata = currentSnapshot.syncMetadata.copy(
-                lastSyncAttemptEpochMs = clockMs(),
-                lastSyncErrorSummary = authFailedReason,
-              ),
-            ),
-          )
-          return@withContext SyncRunResult.AuthRequired(authFailedReason)
-        }
-
-        if (mismatchReason != null) {
-          val failedPairing = currentSnapshot.pairingRecord?.copy(
-            verificationStatus = BusinessVerificationStatus.MISMATCH_FAILED,
-          )
-          saveSnapshot(
-            currentSnapshot.copy(
-              pairingRecord = failedPairing,
-              syncMetadata = currentSnapshot.syncMetadata.copy(
-                lastSyncAttemptEpochMs = clockMs(),
-                lastSyncErrorSummary = mismatchReason,
-              ),
-            ),
-          )
-          return@withContext SyncRunResult.BusinessVerificationFailed(mismatchReason)
-        }
-
-        // Pull catalog updates safely (strictly single-business verified; never modifies historical sales)
-        var catalogUpdatedCount = 0
-        var catalogSyncEpochMs = currentSnapshot.syncMetadata.lastCatalogSyncEpochMs
-        val catalogResult = try {
-          syncTransport.fetchCatalog(
-            businessId = verifiedBusinessId,
-            connectionToken = currentSnapshot.connectionToken,
-            sinceEpochMs = currentSnapshot.syncMetadata.lastCatalogSyncEpochMs,
-          )
-        } catch (_: Exception) {
-          CatalogSyncResult.Failed("Unable to refresh catalog from Owner.")
-        }
-
-        when (catalogResult) {
-          is CatalogSyncResult.Updated -> {
-            val payload = catalogResult.payload
-            val allCategoriesMatch = payload.categories.all {
-              BusinessIdentityVerifier.verifyRecordBelongsToBusiness(verifiedBusinessId, it.businessId)
+            CatalogSyncResult.NoChanges -> {
+              catalogSyncEpochMs = clockMs()
+              diagnostics.record(
+                com.example.data.sync.v2.SyncDiagnosticStage.ROOM_TRANSACTION,
+                true,
+                "Catalog unchanged.",
+              )
             }
-            val allProductsMatch = payload.products.all {
-              BusinessIdentityVerifier.verifyRecordBelongsToBusiness(verifiedBusinessId, it.businessId)
+
+            is CatalogSyncResult.AuthFailed -> {
+              val msg = sanitizeErrorSummary(catalogResult.reason, "Owner authentication expired.")
+              saveSnapshot(
+                currentSnapshot.copy(
+                  pairingRecord = currentSnapshot.pairingRecord?.copy(expiresAtEpochMs = clockMs()),
+                  syncMetadata = currentSnapshot.syncMetadata.copy(
+                    lastSyncAttemptEpochMs = clockMs(),
+                    lastSyncErrorSummary = msg,
+                  ),
+                ),
+              )
+              return@withSyncSession SyncRunResult.AuthRequired(msg)
             }
-            val envelopeMatches = BusinessIdentityVerifier.verifyRecordBelongsToBusiness(
-              expectedBusinessId = verifiedBusinessId,
-              recordBusinessId = payload.businessId,
-            )
-            if (!envelopeMatches || !allCategoriesMatch || !allProductsMatch) {
-              val msg = "Catalog update rejected due to business identity mismatch."
+
+            is CatalogSyncResult.BusinessMismatch -> {
+              val msg = sanitizeErrorSummary(catalogResult.reason, "Business verification failed.")
               saveSnapshot(
                 currentSnapshot.copy(
                   pairingRecord = currentSnapshot.pairingRecord?.copy(
@@ -646,93 +721,73 @@ class RoomOwnerSyncCoordinator(
                   ),
                 ),
               )
-              return@withContext SyncRunResult.BusinessVerificationFailed(msg)
+              return@withSyncSession SyncRunResult.BusinessVerificationFailed(msg)
             }
-            catalogRepository.saveCatalog(
-              categories = payload.categories,
-              products = payload.products,
-              updatedAtEpochMs = payload.serverTimestampEpochMs,
+
+            is CatalogSyncResult.Unavailable -> {
+              failedCount++
+              lastError = sanitizeErrorSummary(
+                catalogResult.reason,
+                "Owner is unreachable on the local network.",
+              )
+              diagnostics.record(
+                com.example.data.sync.v2.SyncDiagnosticStage.TCP_HTTP_CONNECT,
+                false,
+                lastError.orEmpty(),
+              )
+            }
+
+            is CatalogSyncResult.Failed -> {
+              failedCount++
+              lastError = sanitizeErrorSummary(catalogResult.reason, "Catalog refresh failed.")
+              diagnostics.record(
+                com.example.data.sync.v2.SyncDiagnosticStage.CATALOG_PARSE,
+                false,
+                lastError.orEmpty(),
+              )
+            }
+          }
+
+          val finishedAt = clockMs()
+          val hasFailures = failedCount > 0 || rejectedCount > 0
+          val updatedMeta = SyncMetadataRecord(
+            lastSuccessfulSyncEpochMs = if (!hasFailures) {
+              finishedAt
+            } else {
+              currentSnapshot.syncMetadata.lastSuccessfulSyncEpochMs
+            },
+            lastCatalogSyncEpochMs = catalogSyncEpochMs,
+            lastSyncAttemptEpochMs = finishedAt,
+            lastSyncErrorSummary = if (hasFailures) lastError else null,
+            lastRejectedCount = currentSnapshot.syncMetadata.lastRejectedCount + rejectedCount,
+          )
+          saveSnapshot(currentSnapshot.copy(syncMetadata = updatedMeta))
+
+          if (hasFailures) {
+            diagnostics.record(
+              com.example.data.sync.v2.SyncDiagnosticStage.UI_REFRESH_COMPLETE,
+              false,
+              "Sync partial/failed: accepted=${acceptedCount + duplicateAcceptedCount}, failed=$failedCount, rejected=$rejectedCount",
             )
-            catalogUpdatedCount = payload.products.size
-            catalogSyncEpochMs = clockMs()
-          }
-
-          CatalogSyncResult.NoChanges -> {
-            catalogSyncEpochMs = clockMs()
-          }
-
-          is CatalogSyncResult.AuthFailed -> {
-            val msg = sanitizeErrorSummary(catalogResult.reason, "Owner authentication expired.")
-            saveSnapshot(
-              currentSnapshot.copy(
-                pairingRecord = currentSnapshot.pairingRecord?.copy(expiresAtEpochMs = clockMs()),
-                syncMetadata = currentSnapshot.syncMetadata.copy(
-                  lastSyncAttemptEpochMs = clockMs(),
-                  lastSyncErrorSummary = msg,
-                ),
-              ),
+            SyncRunResult.PartialFailure(
+              acceptedCount = acceptedCount + duplicateAcceptedCount,
+              failedCount = failedCount,
+              rejectedCount = rejectedCount,
+              message = lastError ?: "Some items could not be synchronized. Saved sales remain safe.",
             )
-            return@withContext SyncRunResult.AuthRequired(msg)
-          }
-
-          is CatalogSyncResult.BusinessMismatch -> {
-            val msg = sanitizeErrorSummary(catalogResult.reason, "Business verification failed.")
-            saveSnapshot(
-              currentSnapshot.copy(
-                pairingRecord = currentSnapshot.pairingRecord?.copy(
-                  verificationStatus = BusinessVerificationStatus.MISMATCH_FAILED,
-                ),
-                syncMetadata = currentSnapshot.syncMetadata.copy(
-                  lastSyncAttemptEpochMs = clockMs(),
-                  lastSyncErrorSummary = msg,
-                ),
-              ),
-            )
-            return@withContext SyncRunResult.BusinessVerificationFailed(msg)
-          }
-
-          is CatalogSyncResult.Unavailable -> {
-            lastError = lastError ?: sanitizeErrorSummary(
-              catalogResult.reason,
-              "Catalog sync unavailable.",
-            )
-          }
-
-          is CatalogSyncResult.Failed -> {
-            failedCount++
-            lastError = sanitizeErrorSummary(catalogResult.reason, "Catalog refresh failed.")
-          }
-        }
-
-        val finishedAt = clockMs()
-        val hasFailures = failedCount > 0 || rejectedCount > 0
-        val updatedMeta = SyncMetadataRecord(
-          lastSuccessfulSyncEpochMs = if (!hasFailures) {
-            finishedAt
           } else {
-            currentSnapshot.syncMetadata.lastSuccessfulSyncEpochMs
-          },
-          lastCatalogSyncEpochMs = catalogSyncEpochMs,
-          lastSyncAttemptEpochMs = finishedAt,
-          lastSyncErrorSummary = if (hasFailures) lastError else null,
-          lastRejectedCount = currentSnapshot.syncMetadata.lastRejectedCount + rejectedCount,
-        )
-        saveSnapshot(currentSnapshot.copy(syncMetadata = updatedMeta))
-
-        if (hasFailures) {
-          SyncRunResult.PartialFailure(
-            acceptedCount = acceptedCount + duplicateAcceptedCount,
-            failedCount = failedCount,
-            rejectedCount = rejectedCount,
-            message = lastError ?: "Some items could not be synchronized. Saved sales remain safe.",
-          )
-        } else {
-          SyncRunResult.Completed(
-            acceptedCount = acceptedCount,
-            duplicateAcceptedCount = duplicateAcceptedCount,
-            catalogUpdatedCount = catalogUpdatedCount,
-            syncedAtEpochMs = finishedAt,
-          )
+            diagnostics.record(
+              com.example.data.sync.v2.SyncDiagnosticStage.UI_REFRESH_COMPLETE,
+              true,
+              "Sync complete: accepted=$acceptedCount, dup=$duplicateAcceptedCount, catalog=$catalogUpdatedCount, at=$finishedAt",
+            )
+            SyncRunResult.Completed(
+              acceptedCount = acceptedCount,
+              duplicateAcceptedCount = duplicateAcceptedCount,
+              catalogUpdatedCount = catalogUpdatedCount,
+              syncedAtEpochMs = finishedAt,
+            )
+          }
         }
       }
     } finally {

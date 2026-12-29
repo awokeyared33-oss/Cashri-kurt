@@ -1,0 +1,41 @@
+KURT & JAMBO CASHIER — APK VERIFICATION
+=======================================
+Generated: 2026-12-27T15:51:31Z
+Requested APK filename: Kurt_Jambo_Cashier_3.0.0.apk
+Preserved manifest applicationId: com.example
+Preserved manifest versionCode: 1
+Preserved manifest versionName: 1.0 (preserved per project requirement)
+File size (bytes): 21205527
+SHA-256: 8f753248cb166876bf29ab82fd85d14bb62228ada179cbf3c16b34d1c35f6ed2
+
+--- ZIP INTEGRITY (unzip -tq) ---
+No errors detected in compressed data of KURT_JAMBO_CASHIER_FINAL/APK/Kurt_Jambo_Cashier_3.0.0.apk.
+
+--- PACKAGE & PERMISSIONS (aapt2 dump badging) ---
+package: name='com.example' versionCode='1' versionName='1.0' platformBuildVersionName='17' platformBuildVersionCode='37' compileSdkVersion='37' compileSdkVersionCodename='17'
+targetSdkVersion:'37'
+uses-permission: name='android.permission.INTERNET'
+uses-permission: name='android.permission.ACCESS_NETWORK_STATE'
+uses-permission: name='android.permission.CAMERA'
+uses-permission: name='com.example.DYNAMIC_RECEIVER_NOT_EXPORTED_PERMISSION'
+  uses-feature-not-required: name='android.hardware.camera'
+  uses-feature: name='android.hardware.faketouch'
+
+--- SIGNATURE VERIFICATION (apksigner) ---
+Verifies
+Verified using v1 scheme (JAR signing): false
+Verified using v2 scheme (APK Signature Scheme v2): true
+Verified using v3 scheme (APK Signature Scheme v3): false
+Verified using v3.1 scheme (APK Signature Scheme v3.1): false
+Verified using v4 scheme (APK Signature Scheme v4): false
+Verified for SourceStamp: false
+Number of signers: 1
+Signer #1 certificate DN: CN=Android Debug, O=Android, C=US
+Signer #1 certificate SHA-256 digest: 0fe64841ccfef7d58e0842300ddfbe059b6116107dfa7d0a36dfb267c8792624
+Signer #1 certificate SHA-1 digest: f9fcae92cacf6c0e7965b78aa48459caacc333ee
+Signer #1 certificate MD5 digest: 677f4415380365b2c611e4854c0c5312
+Signer #1 key algorithm: RSA
+Signer #1 key size (bits): 2048
+Signer #1 public key SHA-256 digest: b1d96d7384bfff53bceee5ee86539e0fb026b73cd70c95422465f71688420765
+Signer #1 public key SHA-1 digest: 551c1586ac9f3107950fec76fd361b19246223be
+Signer #1 public key MD5 digest: c269b156368cd2ac6c48d8d35b03719e

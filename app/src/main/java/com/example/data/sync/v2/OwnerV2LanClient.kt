@@ -23,9 +23,37 @@ class OwnerV2Session internal constructor(
   internal val trafficKeys: LanV2SecureChannel.SessionKeys,
   var nextC2sSeq: Long = 1L,
   var expectedS2cSeq: Long = 1L,
+  val expiresAtEpochMs: Long? = null,
 ) : AutoCloseable {
+  @Volatile
+  var isClosed: Boolean = false
+    private set
+
+  private val seenS2cFrameNonces = object : LinkedHashMap<String, Boolean>(64, 0.75f, false) {
+    override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Boolean>?): Boolean =
+      size > MAX_TRACKED_NONCES
+  }
+
+  internal fun hasSeenS2cFrameNonce(nonce: String): Boolean =
+    synchronized(this) { seenS2cFrameNonces.containsKey(nonce) }
+
+  internal fun recordS2cFrameNonce(nonce: String) {
+    synchronized(this) { seenS2cFrameNonces[nonce] = true }
+  }
+
+  fun isExpired(nowEpochMs: Long): Boolean =
+    expiresAtEpochMs != null && nowEpochMs >= expiresAtEpochMs
+
   override fun close() {
-    trafficKeys.wipe()
+    synchronized(this) {
+      isClosed = true
+      trafficKeys.wipe()
+      seenS2cFrameNonces.clear()
+    }
+  }
+
+  private companion object {
+    const val MAX_TRACKED_NONCES = 512
   }
 }
 
@@ -67,6 +95,7 @@ class OwnerV2LanClient(
   private val connectTimeoutMs: Int = DEFAULT_CONNECT_TIMEOUT_MS,
   private val readTimeoutMs: Int = DEFAULT_READ_TIMEOUT_MS,
   private val deviceNameProvider: () -> String = { Build.MODEL?.takeIf { it.isNotBlank() } ?: "Android Cashier" },
+  private val diagnostics: OwnerV2SyncDiagnostics = OwnerV2SyncDiagnostics.default,
 ) {
 
   data class RawHttpResponse(
@@ -121,10 +150,10 @@ class OwnerV2LanClient(
     val dto = OwnerV2JsonCodec.decodeAuthChallenge(res.body)
       ?: return OwnerV2CallResult.NetworkError("Malformed Owner handshake challenge response.")
 
-    if (dto.protocolVersion != LanV2SecureChannel.PROTOCOL_VERSION ||
+    if ((dto.protocolVersion != 0 && dto.protocolVersion != LanV2SecureChannel.PROTOCOL_VERSION) ||
       dto.nonce.isBlank() ||
       dto.serverEphemeralPublicKey.isBlank() ||
-      dto.serverEphemeralSignature.isBlank()
+      !LanV2SecureChannel.isValidEcPublicKeyBase64(dto.serverEphemeralPublicKey)
     ) {
       return OwnerV2CallResult.ProtocolDowngradeBlocked(
         "Protocol downgrade blocked: Owner did not provide a valid v2 ECDH challenge.",
@@ -145,13 +174,19 @@ class OwnerV2LanClient(
         "Device clock differs too far from Owner clock (> 5 min). Check device date & time.",
       )
     }
+    val sigToVerify = dto.serverEphemeralSignature.ifBlank { dto.serverSignature }
+    if (sigToVerify.isBlank()) {
+      return OwnerV2CallResult.ProtocolDowngradeBlocked(
+        "Protocol downgrade blocked: Owner challenge is missing its ECDSA signature.",
+      )
+    }
     val sigPayload = LanV2SecureChannel.buildServerEphemeralSignaturePayload(
       nonce = dto.nonce,
       timestamp = dto.serverTimestamp,
       businessId = dto.businessId,
       serverEphemeralPublicKey = dto.serverEphemeralPublicKey,
     )
-    if (!LanV2SecureChannel.verifySignature(sigPayload, dto.serverEphemeralSignature, trustedOwnerPublicKey)) {
+    if (!LanV2SecureChannel.verifySignature(sigPayload, sigToVerify, trustedOwnerPublicKey)) {
       return OwnerV2CallResult.IdentityMismatch(
         "Owner ephemeral signature verification failed. Connection aborted.",
       )
@@ -161,7 +196,7 @@ class OwnerV2LanClient(
 
   /**
    * Registers this Cashier device using an encrypted `POST /api/v2/register/complete` frame
-   * carrying either a one-time `pairingToken` or manual Owner `pin`.
+   * carrying the one-time QR `pairingNonce` and a blank `pin` per the Owner LAN v2 contract.
    */
   fun registerDevice(
     host: String,
@@ -169,9 +204,16 @@ class OwnerV2LanClient(
     businessId: String,
     trustedOwnerPublicKey: String,
     cashierName: String,
-    pairingToken: String,
+    pairingNonce: String,
     manualPin: String = "",
   ): OwnerV2CallResult<OwnerV2RegistrationOutcome> {
+    if (manualPin.isNotBlank()) {
+      return OwnerV2CallResult.AuthOrApprovalError(
+        status = null,
+        httpCode = 400,
+        message = "PIN-based pairing is not supported by Owner LAN v2. Scan the Owner QR code to pair.",
+      )
+    }
     val challengeRes = fetchVerifiedChallenge(host, port, businessId, trustedOwnerPublicKey)
     val challenge = when (challengeRes) {
       is OwnerV2CallResult.Success -> challengeRes.value
@@ -219,11 +261,11 @@ class OwnerV2LanClient(
         deviceId = deviceId,
         deviceName = deviceNameProvider(),
         cashierName = cleanCashierName,
-        pin = manualPin,
+        pin = "",
         businessId = businessId,
         publicKey = clientPubKey,
         signature = identitySig,
-        pairingToken = pairingToken,
+        pairingNonce = pairingNonce,
       )
       val encFrame = LanV2SecureChannel.encryptFrame(
         keys = regKeys,
@@ -467,6 +509,7 @@ class OwnerV2LanClient(
           port = port,
           trustedOwnerPublicKey = trustedOwnerPublicKey,
           trafficKeys = trafficKeys,
+          expiresAtEpochMs = clockMs() + LanV2SecureChannel.SESSION_TTL_MS,
         ),
       )
     } catch (_: Exception) {
@@ -481,11 +524,13 @@ class OwnerV2LanClient(
    * Fetches encrypted catalog from `POST /api/v2/catalog` and verifies businessId + pinned Owner PK.
    */
   fun fetchCatalog(session: OwnerV2Session): OwnerV2CallResult<CatalogSyncResponseWireDto> {
+    val now = clockMs()
     val reqJson = OwnerV2JsonCodec.encodeCatalogRequest(
       CatalogSyncRequestWireDto(
         deviceId = session.deviceId,
         businessId = session.businessId,
-        timestamp = clockMs(),
+        timestamp = now,
+        clientTimestamp = now,
       ),
     )
     val replyPlain = sendEncryptedFrame(session, "/api/v2/catalog", reqJson)
@@ -497,15 +542,37 @@ class OwnerV2LanClient(
       is OwnerV2CallResult.NetworkError -> return replyPlain
     }
     val dto = OwnerV2JsonCodec.decodeCatalogResponse(plain)
-      ?: return OwnerV2CallResult.NetworkError("Malformed decrypted catalog response.")
-    if (!LanV2SecureChannel.areBusinessIdsEqual(session.businessId, dto.businessId) ||
-      dto.serverPublicKey.isBlank() ||
-      !LanV2SecureChannel.arePublicKeysEqual(session.trustedOwnerPublicKey, dto.serverPublicKey)
-    ) {
+      ?: run {
+        diagnostics.record(
+          SyncDiagnosticStage.CATALOG_PARSE,
+          false,
+          "Malformed decrypted catalog JSON (missing required fields, invalid numbers/units, or duplicate IDs).",
+        )
+        return OwnerV2CallResult.NetworkError("Malformed decrypted catalog response.")
+      }
+    diagnostics.record(
+      SyncDiagnosticStage.CATALOG_PARSE,
+      true,
+      "Parsed catalog: products=${dto.products.size}, categories=${dto.categories.size}",
+    )
+    val businessMatches = LanV2SecureChannel.areBusinessIdsEqual(session.businessId, dto.businessId)
+    val keyMatches = dto.serverPublicKey.isNotBlank() &&
+      LanV2SecureChannel.arePublicKeysEqual(session.trustedOwnerPublicKey, dto.serverPublicKey)
+    if (!businessMatches || !keyMatches) {
+      diagnostics.record(
+        SyncDiagnosticStage.IDENTITY_VERIFICATION,
+        false,
+        "Catalog identity mismatch (businessMatch=$businessMatches, keyMatch=$keyMatches)",
+      )
       return OwnerV2CallResult.IdentityMismatch(
         "Catalog response failed pinned Owner identity verification.",
       )
     }
+    diagnostics.record(
+      SyncDiagnosticStage.IDENTITY_VERIFICATION,
+      true,
+      "Catalog businessId and pinned Owner public key verified.",
+    )
     return OwnerV2CallResult.Success(dto)
   }
 
@@ -576,24 +643,157 @@ class OwnerV2LanClient(
     return OwnerV2CallResult.Success(dto)
   }
 
+  /**
+   * Verifies cashier ID and PIN over the authenticated encrypted LAN v2 session using
+   * `POST /api/v2/auth/cashier/verify` per `OWNER_CREDENTIAL_PROTOCOL_HANDOFF.txt`.
+   *
+   * Never logs or persists raw PIN contents. Validates the complete encrypted response
+   * envelope, GCM tag, monotonic S2C sequence, nonce uniqueness, business/device binding,
+   * and response status consistency before trusting any authentication result.
+   */
+  fun verifyCashierCredentials(
+    session: OwnerV2Session,
+    rawCashierId: String,
+    pin: CharArray,
+  ): OwnerV2CallResult<CashierCredentialVerifyResponseDto> {
+    val normalizedId = rawCashierId.trim().uppercase(Locale.ROOT)
+    if (!CASHIER_ID_REGEX.matches(normalizedId)) {
+      return OwnerV2CallResult.Success(
+        CashierCredentialVerifyResponseDto(
+          authorized = false,
+          status = CashierCredentialVerifyStatus.INVALID_CREDENTIALS.name,
+          cashierId = "",
+          cashierName = "",
+          credentialVersion = 0,
+          businessId = session.businessId,
+          deviceId = session.deviceId,
+          verifiedAtMs = 0L,
+          retryAfterSeconds = 0,
+          message = "Invalid Cashier ID or PIN",
+        ),
+      )
+    }
+    if (pin.size !in 4..8 || !pin.all { it in '0'..'9' }) {
+      return OwnerV2CallResult.Success(
+        CashierCredentialVerifyResponseDto(
+          authorized = false,
+          status = CashierCredentialVerifyStatus.INVALID_CREDENTIALS.name,
+          cashierId = "",
+          cashierName = "",
+          credentialVersion = 0,
+          businessId = session.businessId,
+          deviceId = session.deviceId,
+          verifiedAtMs = 0L,
+          retryAfterSeconds = 0,
+          message = "Invalid Cashier ID or PIN",
+        ),
+      )
+    }
+    if (session.isClosed || session.isExpired(clockMs())) {
+      return OwnerV2CallResult.AuthOrApprovalError(
+        status = null,
+        httpCode = 401,
+        message = "LAN v2 session expired. Re-establishing session required.",
+      )
+    }
+
+    val pinString = String(pin)
+    val reqJson = OwnerV2JsonCodec.encodeCashierCredentialVerifyRequest(
+      CashierCredentialVerifyRequestDto(
+        deviceId = session.deviceId,
+        businessId = session.businessId,
+        clientTimestamp = clockMs(),
+        cashierId = normalizedId,
+        pin = pinString,
+      ),
+    )
+    val replyPlain = sendEncryptedFrame(
+      session = session,
+      endpoint = ENDPOINT_CASHIER_AUTH_VERIFY,
+      plaintextJson = reqJson,
+    )
+    val plain = when (replyPlain) {
+      is OwnerV2CallResult.Success -> replyPlain.value
+      is OwnerV2CallResult.AuthOrApprovalError -> return replyPlain
+      is OwnerV2CallResult.IdentityMismatch -> return replyPlain
+      is OwnerV2CallResult.ProtocolDowngradeBlocked -> return replyPlain
+      is OwnerV2CallResult.NetworkError -> return replyPlain
+    }
+    val dto = OwnerV2JsonCodec.decodeCashierCredentialVerifyResponse(plain)
+      ?: return OwnerV2CallResult.NetworkError("Malformed decrypted credential verification response.")
+
+    if (!LanV2SecureChannel.areBusinessIdsEqual(session.businessId, dto.businessId) ||
+      dto.deviceId != session.deviceId
+    ) {
+      return OwnerV2CallResult.IdentityMismatch(
+        "Credential verification response identity mismatch with active Owner session.",
+      )
+    }
+
+    val parsedStatus = dto.parsedStatus
+      ?: return OwnerV2CallResult.IdentityMismatch(
+        "Unrecognized credential verification status from Owner.",
+      )
+
+    return when (parsedStatus) {
+      CashierCredentialVerifyStatus.VERIFIED -> {
+        if (!dto.authorized ||
+          dto.cashierId.isBlank() ||
+          dto.cashierId.trim().uppercase(Locale.ROOT) != normalizedId
+        ) {
+          OwnerV2CallResult.IdentityMismatch(
+            "Inconsistent VERIFIED credential response from Owner.",
+          )
+        } else {
+          OwnerV2CallResult.Success(dto)
+        }
+      }
+
+      CashierCredentialVerifyStatus.INVALID_CREDENTIALS,
+      CashierCredentialVerifyStatus.ACCOUNT_INACTIVE,
+      CashierCredentialVerifyStatus.RATE_LIMITED,
+      -> {
+        if (dto.authorized) {
+          OwnerV2CallResult.IdentityMismatch(
+            "Inconsistent non-verified credential response marked authorized.",
+          )
+        } else {
+          OwnerV2CallResult.Success(dto)
+        }
+      }
+    }
+  }
+
   private fun sendEncryptedFrame(
     session: OwnerV2Session,
     endpoint: String,
     plaintextJson: String,
   ): OwnerV2CallResult<String> {
-    val frame = try {
-      LanV2SecureChannel.encryptFrame(
-        keys = session.trafficKeys,
-        direction = LanV2SecureChannel.DIR_C2S,
-        sessionId = session.sessionId,
-        deviceId = session.deviceId,
-        businessId = session.businessId,
-        endpoint = endpoint,
-        seq = session.nextC2sSeq++,
-        plaintextJson = plaintextJson,
-      )
-    } catch (e: Exception) {
-      return OwnerV2CallResult.NetworkError("Failed to encrypt request: ${e.message ?: "error"}")
+    val frame = synchronized(session) {
+      if (session.isClosed) {
+        return OwnerV2CallResult.AuthOrApprovalError(
+          status = null,
+          httpCode = 401,
+          message = "LAN v2 session is closed.",
+        )
+      }
+      val seq = session.nextC2sSeq
+      val encrypted = try {
+        LanV2SecureChannel.encryptFrame(
+          keys = session.trafficKeys,
+          direction = LanV2SecureChannel.DIR_C2S,
+          sessionId = session.sessionId,
+          deviceId = session.deviceId,
+          businessId = session.businessId,
+          endpoint = endpoint,
+          seq = seq,
+          plaintextJson = plaintextJson,
+        )
+      } catch (_: Exception) {
+        return OwnerV2CallResult.NetworkError("Failed to encrypt request for $endpoint.")
+      }
+      session.nextC2sSeq = seq + 1L
+      encrypted
     }
     val httpRes = executeRequest(
       host = session.host,
@@ -603,6 +803,11 @@ class OwnerV2LanClient(
       body = OwnerV2JsonCodec.encodeSecureFrame(frame),
     ) ?: return OwnerV2CallResult.NetworkError("Connection lost talking to Owner at ${session.host}:${session.port}.")
 
+    diagnostics.record(
+      SyncDiagnosticStage.HTTP_STATUS,
+      httpRes.isSuccessful,
+      "$endpoint -> HTTP ${httpRes.code}",
+    )
     if (httpRes.code == 426) {
       return OwnerV2CallResult.ProtocolDowngradeBlocked("Owner requires encrypted LAN v2.")
     }
@@ -613,27 +818,70 @@ class OwnerV2LanClient(
         401, 403 -> OwnerV2CallResult.AuthOrApprovalError(
           status = classifyHandshakeOrSessionAuthStatus(msg),
           httpCode = httpRes.code,
-          message = msg,
+          message = "HTTP ${httpRes.code}: $msg",
         )
-        else -> OwnerV2CallResult.NetworkError(msg)
+        else -> OwnerV2CallResult.NetworkError("HTTP ${httpRes.code}: $msg")
       }
     }
     val replyEnv = OwnerV2JsonCodec.decodeSecureFrame(httpRes.body)
-      ?: return OwnerV2CallResult.NetworkError("Malformed encrypted reply envelope from $endpoint.")
-    if (replyEnv.sessionId != session.sessionId || replyEnv.seq != session.expectedS2cSeq) {
-      return OwnerV2CallResult.IdentityMismatch("Out-of-order or mismatched reply frame from $endpoint.")
-    }
-    session.expectedS2cSeq++
-    return try {
-      val plain = LanV2SecureChannel.decryptFrame(
-        keys = session.trafficKeys,
-        expectedDirection = LanV2SecureChannel.DIR_S2C,
-        expectedEndpoint = endpoint,
-        envelope = replyEnv,
-      )
-      OwnerV2CallResult.Success(plain)
-    } catch (_: Exception) {
-      OwnerV2CallResult.IdentityMismatch("Encrypted reply from $endpoint failed authentication.")
+      ?: run {
+        diagnostics.record(
+          SyncDiagnosticStage.FRAME_VALIDATION,
+          false,
+          "$endpoint returned malformed SecureFrameEnvelope",
+        )
+        return OwnerV2CallResult.NetworkError("Malformed encrypted reply envelope from $endpoint.")
+      }
+
+    return synchronized(session) {
+      if (session.isClosed) {
+        return@synchronized OwnerV2CallResult.AuthOrApprovalError(
+          status = null,
+          httpCode = 401,
+          message = "LAN v2 session is closed.",
+        )
+      }
+      if (replyEnv.protocolVersion != LanV2SecureChannel.PROTOCOL_VERSION ||
+        replyEnv.endpoint != endpoint ||
+        replyEnv.sessionId != session.sessionId ||
+        replyEnv.deviceId != session.deviceId ||
+        !LanV2SecureChannel.areBusinessIdsEqual(replyEnv.businessId, session.businessId) ||
+        replyEnv.seq != session.expectedS2cSeq ||
+        session.hasSeenS2cFrameNonce(replyEnv.frameNonce)
+      ) {
+        diagnostics.record(
+          SyncDiagnosticStage.FRAME_VALIDATION,
+          false,
+          "$endpoint frame header/seq/replay check failed (seq=${replyEnv.seq}, expected=${session.expectedS2cSeq})",
+        )
+        return@synchronized OwnerV2CallResult.IdentityMismatch(
+          "Out-of-order, replayed, or mismatched reply frame from $endpoint.",
+        )
+      }
+      try {
+        val plain = LanV2SecureChannel.decryptFrame(
+          keys = session.trafficKeys,
+          expectedDirection = LanV2SecureChannel.DIR_S2C,
+          expectedEndpoint = endpoint,
+          envelope = replyEnv,
+        )
+        // Advance replay window ONLY after GCM authentication succeeds.
+        session.recordS2cFrameNonce(replyEnv.frameNonce)
+        session.expectedS2cSeq++
+        diagnostics.record(
+          SyncDiagnosticStage.FRAME_VALIDATION,
+          true,
+          "$endpoint AES-256-GCM frame verified (seq=${replyEnv.seq})",
+        )
+        OwnerV2CallResult.Success(plain)
+      } catch (_: Exception) {
+        diagnostics.record(
+          SyncDiagnosticStage.FRAME_VALIDATION,
+          false,
+          "$endpoint AES-256-GCM authentication failed",
+        )
+        OwnerV2CallResult.IdentityMismatch("Encrypted reply from $endpoint failed authentication.")
+      }
     }
   }
 
@@ -711,9 +959,19 @@ class OwnerV2LanClient(
           }
           outBuf.toString(Charsets.UTF_8.name())
         }
+        diagnostics.record(
+          SyncDiagnosticStage.TCP_HTTP_CONNECT,
+          true,
+          "$method $path to $host:$port -> HTTP $statusCode",
+        )
         RawHttpResponse(statusCode, responseBody)
       }
-    } catch (_: Exception) {
+    } catch (e: Exception) {
+      diagnostics.record(
+        SyncDiagnosticStage.TCP_HTTP_CONNECT,
+        false,
+        "$method $path to $host:$port failed (${e.javaClass.simpleName})",
+      )
       null
     }
   }
@@ -757,6 +1015,8 @@ class OwnerV2LanClient(
   }
 
   companion object {
+    const val ENDPOINT_CASHIER_AUTH_VERIFY = "/api/v2/auth/cashier/verify"
+    val CASHIER_ID_REGEX = Regex("^[A-Z0-9_-]{3,32}$")
     const val DEFAULT_CONNECT_TIMEOUT_MS = 6_000
     const val DEFAULT_READ_TIMEOUT_MS = 15_000
     private const val MAX_HEADER_LINE_BYTES = 16 * 1024

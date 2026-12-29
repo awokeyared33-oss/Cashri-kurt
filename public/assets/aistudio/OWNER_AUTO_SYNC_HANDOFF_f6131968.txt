@@ -1,0 +1,203 @@
+KURT & JAMBO OWNER -> CASHIER AUTO-SYNC HANDOFF
+Prepared from the two uploaded project ZIPs
+Date: 2026-12-29
+
+PURPOSE
+This document gives the separate Cashier workspace the Owner-side contract needed to fix product synchronization and implement automatic reconnect/sync. The Owner and Cashier projects are separate. Do not upload or merge project ZIPs into one workspace. Upload this TXT into the Cashier workspace and ask Gemini to inspect its existing Cashier source against this contract.
+
+IMPORTANT SOURCE-OF-TRUTH RULE
+The uploaded Owner source contains a live encrypted LAN v2 catalog endpoint and transaction-push endpoint. The Cashier source already contains fetchCatalog(session) and pushTransactions(session, ...). Do not invent a new endpoint or JSON schema. Inspect the exact current source files in the Cashier workspace and match the Owner implementation. If the current files differ from this handoff, report the exact discrepancy and use the live Owner source as authority.
+
+1. EXISTING OWNER LAN V2 ENDPOINTS
+The Owner server dispatches these routes in OwnerSyncServer.kt:
+- POST /api/v2/handshake/init
+- POST /api/v2/register/complete
+- POST /api/v2/handshake/complete
+- POST /api/v2/catalog
+- POST /api/v2/transactions/push
+- POST /api/v2/auth/cashier/verify (credential verification implementation/handoff is also present)
+
+Catalog and transaction operations MUST use the existing authenticated encrypted LAN v2 SecureFrameEnvelope. Do not use legacy plaintext /api/catalog or /api/transactions/push. Legacy plaintext v1 is disabled by default.
+
+2. ENCRYPTED SESSION RULES
+Preserve the existing LAN v2 session established by QR registration and the ECDH P-256 handshake. Existing protocol uses ECDH P-256, HKDF-SHA256, AES-256-GCM, directional C2S/S2C keys, monotonic sequence numbers, frame nonce/replay checks, session identity checks and session expiry. Use the already implemented OwnerV2LanClient session and sendEncryptedFrame path. Do not create a second independent cipher/session for catalog sync or sales upload. Keep the same session counters across endpoints.
+
+Outer SecureFrameEnvelope fields include:
+protocolVersion, sessionId, deviceId, businessId, endpoint, seq, frameNonce, ciphertextB64.
+
+3. PRODUCT CATALOG REQUEST
+Endpoint: POST /api/v2/catalog
+Outer endpoint field must exactly equal /api/v2/catalog.
+The encrypted inner JSON request is CatalogSyncRequestDto:
+{
+  "deviceId": "<approved paired cashier device id>",
+  "businessId": "<owner business id>",
+  "clientTimestamp": <epoch milliseconds>
+}
+
+Owner validates the inner deviceId and businessId against the authenticated session and checks timestamp skew (±5 minutes). Cashier must send its actual paired identity values and current epoch-millisecond timestamp.
+
+4. PRODUCT CATALOG RESPONSE
+Owner currently returns a full catalogue snapshot encrypted in the S2C frame. The response type is CatalogSyncResponse and includes:
+{
+  "businessId": "...",
+  "businessNameEnglish": "...",
+  "businessNameAmharic": "...",
+  "branch": "...",
+  "taxRate": <number>,
+  "currencyCode": "...",
+  "currencySymbol": "...",
+  "serverPublicKey": "<standard Base64 pinned Owner public key>",
+  "products": [
+    {
+      "id": "...",
+      "nameAmharic": "...",
+      "nameEnglish": "...",
+      "categoryId": "...",
+      "price": <number>,
+      "unit": "<ProductUnit enum name>",
+      "isWeightBased": <boolean>,
+      "stockQty": <number>,
+      "sku": "...",
+      "emojiIcon": "...",
+      "badge": null,
+      "requiresCrateReturn": <boolean>,
+      "customUnitName": null,
+      "packagingUnitName": null,
+      "packagingFactor": <number>
+    }
+  ],
+  "categories": [
+    {
+      "id": "...",
+      "amharicName": "...",
+      "englishName": "...",
+      "emojiIcon": "...",
+      "displayOrder": <integer>
+    }
+  ],
+  "timestamp": <epoch milliseconds>
+}
+
+Owner source builds this snapshot from repository.products.value and repository.categories. ProductSyncDto includes the fields above. Note that Owner ProductSyncDto does not include costPrice; Cashier's DTO may have a costPrice field with a default, but must not assume Owner transmits it. The Owner conversion preserves the existing product id and price/unit/stock fields. Owner's response includes serverPublicKey and Cashier must compare it to the already pinned Owner public key, as the current Cashier fetchCatalog implementation is designed to do.
+
+There is currently no catalog version/cursor field in the Owner CatalogSyncResponse DTO shown in the uploaded source. Do not invent one or make it mandatory. Use timestamp/full-snapshot semantics unless both projects are deliberately and compatibly changed with tests.
+
+5. CATALOG APPLY REQUIREMENTS IN CASHIER
+Inspect the current Cashier implementation, especially:
+- app/src/main/java/com/example/data/sync/v2/OwnerV2LanClient.kt (fetchCatalog)
+- app/src/main/java/com/example/data/sync/v2/OwnerV2ProtocolModels.kt
+- app/src/main/java/com/example/data/local/CatalogDao.kt
+- app/src/main/java/com/example/data/local/CatalogEntities.kt
+- app/src/main/java/com/example/data/local/CatalogRepository.kt
+- catalog sync adapters / repositories / ViewModels and Sync Now UI.
+
+Trace the entire path from Sync Now click -> approved session -> encrypted fetchCatalog -> decoded response -> business/key validation -> Room transaction -> UI Flow refresh -> truthful success/failure status.
+
+Requirements:
+- Apply the full catalogue atomically in a Room transaction.
+- Validate businessId and pinned Owner public key before applying.
+- Validate product IDs, category IDs, numeric values and enum unit values; reject malformed catalogue safely.
+- Upsert by stable Owner product/category IDs; do not generate new random IDs for existing products.
+- Update existing products when Owner changes name, price, category or stock fields.
+- Handle products absent from a full Owner snapshot safely. Prefer marking unavailable/inactive or a documented safe reconciliation strategy; do not delete historical sale references or local records required by existing transactions.
+- Preserve Cashier's historical sale line snapshots and already-created offline sales. Catalog updates must never rewrite old transaction prices.
+- Preserve local-only fields only where the existing model explicitly requires them; do not invent data.
+- Commit the Room transaction before reporting sync success.
+- On any decode, identity, DB or network failure, retain the last valid catalogue and report a useful error.
+- Make the product list UI observe the correct Room Flow so new products appear without requiring app restart.
+
+6. OWNER SALES RECEIVING CONTRACT
+Endpoint: POST /api/v2/transactions/push
+Use the existing encrypted LAN v2 session and exact endpoint value in the envelope.
+Owner inner request type PushTransactionsRequest includes:
+- deviceId
+- cashierName
+- authToken
+- businessId
+- signature
+- transactions
+- clientTimestamp
+- batchDigest
+
+Each CashierTransactionPushDto includes transaction id, orderNumber, sequenceNumber, timestamp, cashierId, cashierName, deviceId, customerName, subtotal, tax, total, paymentMethod, amountTendered, changeDue, telebirrRef, cashAmount, telebirrAmount, cbeAmount, creditAmount, items and checksum. The totalCost field is ignored in JSON in Owner's DTO. Each item includes the existing transaction snapshot fields such as productId, product names, category, unitPrice, unit, quantity, weightKg, servingLabel, cookingStyle and totalPrice.
+
+Owner response PushTransactionsResponse includes:
+- success
+- acknowledgedIds
+- rejectedIds
+- message
+- serverTimestamp
+- rejectedReasons (transactionId, reasonCode, reasonMessage)
+
+Cashier must remove/acknowledge only IDs explicitly acknowledged by Owner. Keep rejected and unacknowledged transactions in the outbox with their existing rejection state/reason. Retry must be idempotent and must not create duplicate sales. Never clear the outbox on network error or partial failure.
+
+7. AUTOMATIC RECONNECT AND SYNC BEHAVIOR
+Owner source includes LocalNetworkDiscoveryHelper and OwnerSyncServer.refreshNetworkAdvertising(), which re-registers Owner NSD service after a hotspot/Wi-Fi transition while the server is running. OwnerSyncServer starts a ServerSocket and dispatches the LAN v2 routes. Inspect the exact current implementation before altering it.
+
+Cashier source includes OwnerV2NetworkHelper and OwnerV2LanClient. Add efficient lifecycle-aware connectivity observation and use the existing discovery/pairing identity. After first approved pairing:
+- When Cashier joins a local Wi-Fi network or Owner hotspot, discover the paired Owner or re-resolve its service/address.
+- When network changes, invalidate only stale network address/session state, not the pinned Owner identity or approval.
+- Re-establish an authenticated LAN v2 session using the existing pinned Owner key and approved device identity.
+- Fetch the catalogue automatically after a verified connection.
+- Upload pending sales automatically after verified connection.
+- Retry transient failures with bounded exponential backoff and jitter.
+- Resume pending work after app restart and network return.
+- Avoid constant polling, duplicate jobs, battery-draining loops and unnecessary foreground services.
+- Keep Sync Now as a manual fallback.
+- Never silently trust a new Owner key or bypass approval. If the Owner identity genuinely changed, require secure re-pairing.
+
+Both supported network cases:
+A. Owner phone hotspot ON; Cashier joins Owner hotspot by Wi-Fi.
+B. Both phones join the same ordinary Wi-Fi router.
+No cloud or internet service is required. The Owner must be reachable on the local network. Do not hardcode an IP address or assume one hotspot subnet. Use the existing Owner discovery/address contract and verify the actual server reachability.
+
+8. DEBUGGING THE CURRENT SYNC NOW FAILURE
+The user observed: product is visible in Owner Inventory, absent from Cashier, and Cashier Sync Now reports failure.
+Do not guess. Add safe, redacted diagnostics for each stage:
+1. approved device/session state;
+2. discovered Owner host and port;
+3. TCP/HTTP connection result;
+4. HTTP status;
+5. encrypted frame validation result;
+6. decrypted catalog parse result and product/category counts;
+7. businessId and pinned-key verification result;
+8. Room transaction result;
+9. final UI refresh and sync timestamp.
+Never log PINs, private keys, session keys, auth secrets or full sensitive payloads. Surface a concise actionable error to the user and keep a detailed redacted diagnostic for development.
+
+9. TESTS REQUIRED
+Add tests for:
+- catalog fetch using the existing approved encrypted session;
+- exact endpoint and request identity/timestamp;
+- pinned Owner public-key mismatch rejection;
+- malformed product/category rejection;
+- new product insertion;
+- existing product price/name/stock update;
+- category update;
+- idempotent repeated full snapshot;
+- failed Room transaction rollback;
+- historical sale snapshot preservation;
+- network loss and recovery;
+- automatic reconnect on both hotspot and router Wi-Fi where testable;
+- automatic catalog fetch after reconnect;
+- pending sales upload after reconnect;
+- partial acknowledgement and duplicate prevention;
+- server restart and Cashier restart;
+- bounded retry/no duplicate background jobs.
+
+Run the full existing Cashier test suite plus new tests and a clean debug build. Report actual results; do not claim physical tests unless performed on real devices.
+
+10. HANDOFF / ACCEPTANCE
+The Cashier workspace should implement the client side only. Do not modify Owner source from the Cashier workspace. Keep current package ID, Room v6, migrations, offline sales, financial logic and working QR/credential security unchanged.
+
+Acceptance:
+- Owner adds product -> Cashier receives it automatically after connection/sync.
+- Owner edits price -> Cashier receives new price for future sales.
+- Cashier offline sale -> Owner receives it after reconnection exactly once.
+- Both Owner-hotspot/Cashier-Wi-Fi and same-router Wi-Fi modes work.
+- Reconnection happens without scanning QR again during ordinary network changes, while still verifying the pinned Owner identity.
+- Sync Now reports truthful success or a useful failure.
+- No unsynchronized sale is lost and no duplicate sale is created.
+
+END OF HANDOFF

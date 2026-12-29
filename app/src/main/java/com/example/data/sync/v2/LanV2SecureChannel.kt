@@ -139,7 +139,22 @@ object LanV2SecureChannel {
 
   fun decodeEcPublicKey(publicKeyBase64: String): ECPublicKey {
     require(publicKeyBase64.isNotBlank()) { "Blank EC public key" }
+    require(
+      publicKeyBase64.length == 124 &&
+        publicKeyBase64.endsWith("==") &&
+        publicKeyBase64.all {
+          it in 'A'..'Z' || it in 'a'..'z' || it in '0'..'9' || it == '+' || it == '/' || it == '='
+        },
+    ) {
+      "EC public key must be canonical standard Base64 (124 chars, NO_WRAP, ending in ==)"
+    }
     val bytes = Base64.decode(publicKeyBase64, Base64.NO_WRAP)
+    require(bytes.size == 91) {
+      "EC public key must be a 91-byte DER X.509 SPKI NIST P-256 key"
+    }
+    require(Base64.encodeToString(bytes, Base64.NO_WRAP) == publicKeyBase64) {
+      "Non-canonical Base64 encoding for EC public key"
+    }
     val kf = KeyFactory.getInstance("EC")
     val pub = kf.generatePublic(X509EncodedKeySpec(bytes))
     return validateNistP256PublicKey(pub)

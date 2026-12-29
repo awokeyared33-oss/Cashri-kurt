@@ -71,7 +71,7 @@ data class DeviceRegistrationRequestDto(
   val businessId: String = "",
   val publicKey: String = "",
   val signature: String = "",
-  val pairingToken: String = "",
+  val pairingNonce: String = "",
 )
 
 data class DeviceRegistrationResponseDto(
@@ -123,10 +123,52 @@ data class SecureFrameEnvelopeDto(
   val ciphertextB64: String,
 )
 
+enum class CashierCredentialVerifyStatus {
+  VERIFIED,
+  INVALID_CREDENTIALS,
+  ACCOUNT_INACTIVE,
+  RATE_LIMITED,
+  ;
+
+  companion object {
+    fun fromWireOrNull(raw: String): CashierCredentialVerifyStatus? =
+      entries.firstOrNull { it.name == raw }
+  }
+}
+
+data class CashierCredentialVerifyRequestDto(
+  val deviceId: String,
+  val businessId: String,
+  val clientTimestamp: Long,
+  val cashierId: String,
+  val pin: String,
+) {
+  override fun toString(): String =
+    "CashierCredentialVerifyRequestDto(deviceId=$deviceId, businessId=$businessId, " +
+      "clientTimestamp=$clientTimestamp, cashierId=$cashierId, pin=[REDACTED])"
+}
+
+data class CashierCredentialVerifyResponseDto(
+  val authorized: Boolean,
+  val status: String,
+  val cashierId: String,
+  val cashierName: String,
+  val credentialVersion: Int,
+  val businessId: String,
+  val deviceId: String,
+  val verifiedAtMs: Long,
+  val retryAfterSeconds: Int,
+  val message: String,
+) {
+  val parsedStatus: CashierCredentialVerifyStatus?
+    get() = CashierCredentialVerifyStatus.fromWireOrNull(status)
+}
+
 data class CatalogSyncRequestWireDto(
   val deviceId: String,
   val businessId: String,
   val timestamp: Long,
+  val clientTimestamp: Long = timestamp,
 )
 
 data class ProductSyncWireDto(
@@ -282,7 +324,7 @@ object OwnerV2JsonCodec {
     put("businessId", dto.businessId)
     put("publicKey", dto.publicKey)
     put("signature", dto.signature)
-    put("pairingToken", dto.pairingToken)
+    put("pairingNonce", dto.pairingNonce)
   }.toString()
 
   fun decodeRegistrationResponse(json: String): DeviceRegistrationResponseDto? = runCatching {
@@ -357,48 +399,67 @@ object OwnerV2JsonCodec {
     )
   }.getOrNull()
 
+  fun encodeCashierCredentialVerifyRequest(req: CashierCredentialVerifyRequestDto): String =
+    JSONObject().apply {
+      put("deviceId", req.deviceId)
+      put("businessId", req.businessId)
+      put("clientTimestamp", req.clientTimestamp)
+      put("cashierId", req.cashierId)
+      put("pin", req.pin)
+    }.toString()
+
+  fun decodeCashierCredentialVerifyResponse(json: String): CashierCredentialVerifyResponseDto? =
+    runCatching {
+      val o = JSONObject(json)
+      if (!o.has("authorized") || !o.has("status") || !o.has("businessId") || !o.has("deviceId")) {
+        return@runCatching null
+      }
+      CashierCredentialVerifyResponseDto(
+        authorized = o.optBoolean("authorized", false),
+        status = o.optString("status", "").trim(),
+        cashierId = o.optString("cashierId", "").trim(),
+        cashierName = o.optString("cashierName", "").trim(),
+        credentialVersion = o.optInt("credentialVersion", 0),
+        businessId = o.optString("businessId", "").trim(),
+        deviceId = o.optString("deviceId", "").trim(),
+        verifiedAtMs = o.optLong("verifiedAtMs", 0L),
+        retryAfterSeconds = o.optInt("retryAfterSeconds", 0),
+        message = o.optString("message", "").trim(),
+      )
+    }.getOrNull()
+
   fun encodeCatalogRequest(req: CatalogSyncRequestWireDto): String = JSONObject().apply {
     put("deviceId", req.deviceId)
     put("businessId", req.businessId)
+    // Owner bundle uses `timestamp` (Moshi required field); newer handoff uses `clientTimestamp`
+    // for ±5 min skew validation. Sending both keeps compatibility with Moshi default adapters.
     put("timestamp", req.timestamp)
+    put("clientTimestamp", req.clientTimestamp)
   }.toString()
+
+  private val VALID_UNIT_REGEX = Regex("^[A-Za-z][A-Za-z0-9_]{0,31}$")
 
   fun decodeCatalogResponse(json: String): CatalogSyncResponseWireDto? = runCatching {
     val o = JSONObject(json)
-    val productsJson = o.optJSONArray("products") ?: JSONArray()
-    val products = ArrayList<ProductSyncWireDto>(productsJson.length())
-    for (i in 0 until productsJson.length()) {
-      val p = productsJson.optJSONObject(i) ?: continue
-      val id = p.optString("id", "").trim()
-      if (id.isEmpty()) continue
-      products.add(
-        ProductSyncWireDto(
-          id = id,
-          nameAmharic = p.optString("nameAmharic", ""),
-          nameEnglish = p.optString("nameEnglish", ""),
-          categoryId = p.optString("categoryId", ""),
-          price = p.optDouble("price", Double.NaN),
-          costPrice = p.optDouble("costPrice", 0.0),
-          unit = p.optString("unit", "PIECE"),
-          isWeightBased = p.optBoolean("isWeightBased", false),
-          stockQty = p.optDouble("stockQty", 0.0),
-          sku = p.optString("sku", ""),
-          emojiIcon = p.optString("emojiIcon", ""),
-          badge = p.optNullableString("badge"),
-          requiresCrateReturn = p.optBoolean("requiresCrateReturn", false),
-          customUnitName = p.optNullableString("customUnitName"),
-          packagingUnitName = p.optNullableString("packagingUnitName"),
-          packagingFactor = p.optDouble("packagingFactor", 0.0),
-        ),
-      )
+    val businessId = o.optString("businessId", "").trim()
+    val serverPublicKey = o.optString("serverPublicKey", "").trim()
+    if (businessId.isEmpty() || serverPublicKey.isEmpty()) return@runCatching null
+
+    val taxRate = if (o.has("taxRate") && !o.isNull("taxRate")) {
+      val rate = o.optDouble("taxRate", Double.NaN)
+      if (!rate.isFinite() || rate < 0.0 || rate > 1.0) return@runCatching null
+      rate
+    } else {
+      0.0
     }
 
-    val categoriesJson = o.optJSONArray("categories") ?: JSONArray()
+    val categoriesJson = o.optJSONArray("categories") ?: return@runCatching null
     val categories = ArrayList<CategorySyncWireDto>(categoriesJson.length())
+    val seenCategoryIds = HashSet<String>(categoriesJson.length())
     for (i in 0 until categoriesJson.length()) {
-      val c = categoriesJson.optJSONObject(i) ?: continue
+      val c = categoriesJson.optJSONObject(i) ?: return@runCatching null
       val id = c.optString("id", "").trim()
-      if (id.isEmpty()) continue
+      if (id.isEmpty() || !seenCategoryIds.add(id)) return@runCatching null
       categories.add(
         CategorySyncWireDto(
           id = id,
@@ -410,15 +471,75 @@ object OwnerV2JsonCodec {
       )
     }
 
+    val productsJson = o.optJSONArray("products") ?: return@runCatching null
+    val products = ArrayList<ProductSyncWireDto>(productsJson.length())
+    val seenProductIds = HashSet<String>(productsJson.length())
+    for (i in 0 until productsJson.length()) {
+      val p = productsJson.optJSONObject(i) ?: return@runCatching null
+      val id = p.optString("id", "").trim()
+      if (id.isEmpty() || !seenProductIds.add(id)) return@runCatching null
+
+      val price = p.optDouble("price", Double.NaN)
+      if (!price.isFinite() || price < 0.0) return@runCatching null
+
+      val costPrice = if (p.has("costPrice") && !p.isNull("costPrice")) {
+        val cp = p.optDouble("costPrice", Double.NaN)
+        if (!cp.isFinite() || cp < 0.0) return@runCatching null
+        cp
+      } else {
+        0.0
+      }
+
+      val stockQty = if (p.has("stockQty") && !p.isNull("stockQty")) {
+        val sq = p.optDouble("stockQty", Double.NaN)
+        if (!sq.isFinite() || sq < 0.0) return@runCatching null
+        sq
+      } else {
+        0.0
+      }
+
+      val unit = p.optString("unit", "PIECE").trim()
+      if (unit.isEmpty() || !VALID_UNIT_REGEX.matches(unit)) return@runCatching null
+
+      val packagingFactor = if (p.has("packagingFactor") && !p.isNull("packagingFactor")) {
+        val pf = p.optDouble("packagingFactor", Double.NaN)
+        if (!pf.isFinite() || pf < 0.0) return@runCatching null
+        pf
+      } else {
+        0.0
+      }
+
+      products.add(
+        ProductSyncWireDto(
+          id = id,
+          nameAmharic = p.optString("nameAmharic", ""),
+          nameEnglish = p.optString("nameEnglish", ""),
+          categoryId = p.optString("categoryId", ""),
+          price = price,
+          costPrice = costPrice,
+          unit = unit,
+          isWeightBased = p.optBoolean("isWeightBased", false),
+          stockQty = stockQty,
+          sku = p.optString("sku", ""),
+          emojiIcon = p.optString("emojiIcon", ""),
+          badge = p.optNullableString("badge"),
+          requiresCrateReturn = p.optBoolean("requiresCrateReturn", false),
+          customUnitName = p.optNullableString("customUnitName"),
+          packagingUnitName = p.optNullableString("packagingUnitName"),
+          packagingFactor = packagingFactor,
+        ),
+      )
+    }
+
     CatalogSyncResponseWireDto(
-      businessId = o.optString("businessId", ""),
+      businessId = businessId,
       businessNameEnglish = o.optString("businessNameEnglish", ""),
       businessNameAmharic = o.optString("businessNameAmharic", ""),
       branch = o.optString("branch", ""),
-      taxRate = o.optDouble("taxRate", 0.0),
+      taxRate = taxRate,
       currencyCode = o.optString("currencyCode", "ETB"),
       currencySymbol = o.optString("currencySymbol", "ETB"),
-      serverPublicKey = o.optString("serverPublicKey", ""),
+      serverPublicKey = serverPublicKey,
       products = products,
       categories = categories,
       timestamp = o.optLong("timestamp", 0L),

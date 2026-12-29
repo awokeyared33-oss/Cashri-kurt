@@ -78,7 +78,7 @@ class LanV2OwnerPairingGateway(
         businessId = data.businessId,
         businessName = data.deviceName,
         trustedOwnerPublicKey = data.publicKey,
-        pendingPairingToken = data.pairingToken,
+        pendingPairingToken = data.effectivePairingNonce,
         deviceStatus = OwnerV2DeviceStatus.NOT_PAIRED,
         lastStatusMessage = "",
         lastPairedAtEpochMs = existing.lastPairedAtEpochMs,
@@ -93,7 +93,7 @@ class LanV2OwnerPairingGateway(
       businessId = data.businessId,
       trustedOwnerPublicKey = data.publicKey,
       cashierName = cashierName,
-      pairingToken = data.pairingToken,
+      pairingNonce = data.effectivePairingNonce,
       manualPin = data.manualPin,
     )
 
@@ -287,10 +287,131 @@ class LanV2OwnerSyncTransport(
   private val identityStore: OwnerV2IdentityStore,
   private val client: OwnerV2LanClient,
   private val clockMs: () -> Long = { System.currentTimeMillis() },
+  private val endpointResolver: OwnerV2EndpointResolver? = null,
+  private val diagnostics: OwnerV2SyncDiagnostics = OwnerV2SyncDiagnostics.default,
 ) : OwnerSyncTransport {
 
   override val isConfigured: Boolean = true
   override val unavailableReason: String? = null
+
+  private val scopedLock = Any()
+  @Volatile
+  private var inScopedSync: Boolean = false
+  private var scopedSession: OwnerV2Session? = null
+
+  override suspend fun <T> withSyncSession(
+    businessId: String,
+    block: suspend () -> T,
+  ): T {
+    synchronized(scopedLock) {
+      inScopedSync = true
+    }
+    return try {
+      block()
+    } finally {
+      closeScopedSession()
+      synchronized(scopedLock) {
+        inScopedSync = false
+      }
+    }
+  }
+
+  private fun closeScopedSession() {
+    val toClose = synchronized(scopedLock) {
+      val s = scopedSession
+      scopedSession = null
+      s
+    }
+    toClose?.close()
+  }
+
+  private fun getReusableScopedSession(cfg: OwnerV2ConnectionConfig): OwnerV2Session? {
+    val now = clockMs()
+    return synchronized(scopedLock) {
+      if (!inScopedSync) return@synchronized null
+      val s = scopedSession ?: return@synchronized null
+      if (s.isClosed ||
+        s.isExpired(now) ||
+        s.host != cfg.ownerHost ||
+        s.port != cfg.ownerPort ||
+        !LanV2SecureChannel.areBusinessIdsEqual(s.businessId, cfg.businessId) ||
+        !LanV2SecureChannel.arePublicKeysEqual(s.trustedOwnerPublicKey, cfg.trustedOwnerPublicKey)
+      ) {
+        s.close()
+        scopedSession = null
+        null
+      } else {
+        s
+      }
+    }
+  }
+
+  private fun storeScopedSessionIfActive(session: OwnerV2Session): Boolean = synchronized(scopedLock) {
+    if (inScopedSync) {
+      if (scopedSession !== session) {
+        scopedSession?.close()
+        scopedSession = session
+      }
+      true
+    } else {
+      false
+    }
+  }
+
+  private suspend fun acquireSessionWithDiscovery(
+    cfg: OwnerV2ConnectionConfig,
+  ): Pair<OwnerV2Session?, OwnerV2CallResult<OwnerV2Session>?> {
+    getReusableScopedSession(cfg)?.let { return it to null }
+
+    diagnostics.record(
+      SyncDiagnosticStage.DEVICE_SESSION_STATE,
+      true,
+      "Opening LAN v2 session for device=${cfg.deviceId.take(8)} status=${cfg.deviceStatus}",
+    )
+
+    val initialRes = client.establishSession(
+      host = cfg.ownerHost,
+      port = cfg.ownerPort,
+      businessId = cfg.businessId,
+      trustedOwnerPublicKey = cfg.trustedOwnerPublicKey,
+    )
+    if (initialRes is OwnerV2CallResult.Success) {
+      diagnostics.record(
+        SyncDiagnosticStage.DISCOVERY_ADDRESS,
+        true,
+        "Connected to pinned Owner at ${cfg.ownerHost}:${cfg.ownerPort}",
+      )
+      storeScopedSessionIfActive(initialRes.value)
+      return initialRes.value to null
+    }
+    if (initialRes !is OwnerV2CallResult.NetworkError || endpointResolver == null) {
+      return null to initialRes
+    }
+
+    val resolved = endpointResolver.resolveOwnerEndpoint(cfg) ?: return null to initialRes
+    val latestCfg = identityStore.loadConfig()
+    if (!LanV2SecureChannel.areBusinessIdsEqual(latestCfg.businessId, cfg.businessId) ||
+      !LanV2SecureChannel.arePublicKeysEqual(latestCfg.trustedOwnerPublicKey, cfg.trustedOwnerPublicKey)
+    ) {
+      return null to OwnerV2CallResult.IdentityMismatch("Pinned Owner identity changed during discovery.")
+    }
+    if (resolved.host == cfg.ownerHost && resolved.port == cfg.ownerPort) {
+      return null to initialRes
+    }
+
+    val retryRes = client.establishSession(
+      host = resolved.host,
+      port = resolved.port,
+      businessId = cfg.businessId,
+      trustedOwnerPublicKey = cfg.trustedOwnerPublicKey,
+    )
+    return if (retryRes is OwnerV2CallResult.Success) {
+      storeScopedSessionIfActive(retryRes.value)
+      retryRes.value to null
+    } else {
+      null to retryRes
+    }
+  }
 
   override suspend fun uploadSale(
     businessId: String,
@@ -345,32 +466,31 @@ class LanV2OwnerSyncTransport(
 
     if (wireTransactions.isEmpty()) return results
 
-    val sessionRes = client.establishSession(
-      host = cfg.ownerHost,
-      port = cfg.ownerPort,
-      businessId = cfg.businessId,
-      trustedOwnerPublicKey = cfg.trustedOwnerPublicKey,
-    )
-    val session = when (sessionRes) {
-      is OwnerV2CallResult.Success -> sessionRes.value
+    val (sessionOrNull, sessionErr) = acquireSessionWithDiscovery(cfg)
+    val session = sessionOrNull ?: when (sessionErr) {
       is OwnerV2CallResult.AuthOrApprovalError -> {
-        handleSessionAuthFailure(cfg, sessionRes)
-        val ack = SaleSyncAck.AuthFailed(sessionRes.message)
+        handleSessionAuthFailure(cfg, sessionErr)
+        val ack = SaleSyncAck.AuthFailed(sessionErr.message)
         for (tx in wireTransactions) results[tx.id] = ack
         return results
       }
       is OwnerV2CallResult.IdentityMismatch -> {
-        val ack = SaleSyncAck.BusinessMismatch(sessionRes.message)
+        val ack = SaleSyncAck.BusinessMismatch(sessionErr.message)
         for (tx in wireTransactions) results[tx.id] = ack
         return results
       }
       is OwnerV2CallResult.ProtocolDowngradeBlocked -> {
-        val ack = SaleSyncAck.Rejected(sessionRes.message, code = "PROTOCOL_DOWNGRADE_BLOCKED")
+        val ack = SaleSyncAck.Rejected(sessionErr.message, code = "PROTOCOL_DOWNGRADE_BLOCKED")
         for (tx in wireTransactions) results[tx.id] = ack
         return results
       }
       is OwnerV2CallResult.NetworkError -> {
-        val ack = SaleSyncAck.TransientFailure(sessionRes.message)
+        val ack = SaleSyncAck.TransientFailure(sessionErr.message)
+        for (tx in wireTransactions) results[tx.id] = ack
+        return results
+      }
+      else -> {
+        val ack = SaleSyncAck.TransientFailure("Unable to establish LAN v2 session.")
         for (tx in wireTransactions) results[tx.id] = ack
         return results
       }
@@ -380,9 +500,10 @@ class LanV2OwnerSyncTransport(
       ?.cashierDisplayName?.trim()
       ?: "Cashier"
 
-    return session.use { activeSession ->
+    val ownsSession = synchronized(scopedLock) { scopedSession !== session }
+    return try {
       val pushRes = client.pushTransactions(
-        session = activeSession,
+        session = session,
         cashierName = batchCashierName,
         transactions = wireTransactions,
       )
@@ -423,6 +544,7 @@ class LanV2OwnerSyncTransport(
         }
 
         is OwnerV2CallResult.AuthOrApprovalError -> {
+          if (!ownsSession) closeScopedSession()
           handleSessionAuthFailure(cfg, pushRes)
           val ack = SaleSyncAck.AuthFailed(pushRes.message)
           for (tx in wireTransactions) results[tx.id] = ack
@@ -430,23 +552,28 @@ class LanV2OwnerSyncTransport(
         }
 
         is OwnerV2CallResult.IdentityMismatch -> {
+          if (!ownsSession) closeScopedSession()
           val ack = SaleSyncAck.BusinessMismatch(pushRes.message)
           for (tx in wireTransactions) results[tx.id] = ack
           results
         }
 
         is OwnerV2CallResult.ProtocolDowngradeBlocked -> {
+          if (!ownsSession) closeScopedSession()
           val ack = SaleSyncAck.Rejected(pushRes.message, code = "PROTOCOL_DOWNGRADE_BLOCKED")
           for (tx in wireTransactions) results[tx.id] = ack
           results
         }
 
         is OwnerV2CallResult.NetworkError -> {
+          if (!ownsSession) closeScopedSession()
           val ack = SaleSyncAck.TransientFailure(pushRes.message)
           for (tx in wireTransactions) results[tx.id] = ack
           results
         }
       }
+    } finally {
+      if (ownsSession) session.close()
     }
   }
 
@@ -465,34 +592,42 @@ class LanV2OwnerSyncTransport(
       )
     }
 
-    val sessionRes = client.establishSession(
-      host = cfg.ownerHost,
-      port = cfg.ownerPort,
-      businessId = cfg.businessId,
-      trustedOwnerPublicKey = cfg.trustedOwnerPublicKey,
-    )
-    val session = when (sessionRes) {
-      is OwnerV2CallResult.Success -> sessionRes.value
+    val (sessionOrNull, sessionErr) = acquireSessionWithDiscovery(cfg)
+    val session = sessionOrNull ?: when (sessionErr) {
       is OwnerV2CallResult.AuthOrApprovalError -> {
-        handleSessionAuthFailure(cfg, sessionRes)
-        return CatalogSyncResult.AuthFailed(sessionRes.message)
+        handleSessionAuthFailure(cfg, sessionErr)
+        return CatalogSyncResult.AuthFailed(sessionErr.message)
       }
-      is OwnerV2CallResult.IdentityMismatch -> return CatalogSyncResult.BusinessMismatch(sessionRes.message)
-      is OwnerV2CallResult.ProtocolDowngradeBlocked -> return CatalogSyncResult.Failed(sessionRes.message)
-      is OwnerV2CallResult.NetworkError -> return CatalogSyncResult.Unavailable(sessionRes.message)
+      is OwnerV2CallResult.IdentityMismatch -> return CatalogSyncResult.BusinessMismatch(sessionErr.message)
+      is OwnerV2CallResult.ProtocolDowngradeBlocked -> return CatalogSyncResult.Failed(sessionErr.message)
+      is OwnerV2CallResult.NetworkError -> return CatalogSyncResult.Unavailable(sessionErr.message)
+      else -> return CatalogSyncResult.Unavailable("Unable to establish LAN v2 session.")
     }
 
-    return session.use { activeSession ->
-      when (val res = client.fetchCatalog(activeSession)) {
+    val ownsSession = synchronized(scopedLock) { scopedSession !== session }
+    return try {
+      when (val res = client.fetchCatalog(session)) {
         is OwnerV2CallResult.Success -> mapCatalogResponse(res.value, businessId)
         is OwnerV2CallResult.AuthOrApprovalError -> {
+          if (!ownsSession) closeScopedSession()
           handleSessionAuthFailure(cfg, res)
           CatalogSyncResult.AuthFailed(res.message)
         }
-        is OwnerV2CallResult.IdentityMismatch -> CatalogSyncResult.BusinessMismatch(res.message)
-        is OwnerV2CallResult.ProtocolDowngradeBlocked -> CatalogSyncResult.Failed(res.message)
-        is OwnerV2CallResult.NetworkError -> CatalogSyncResult.Failed(res.message)
+        is OwnerV2CallResult.IdentityMismatch -> {
+          if (!ownsSession) closeScopedSession()
+          CatalogSyncResult.BusinessMismatch(res.message)
+        }
+        is OwnerV2CallResult.ProtocolDowngradeBlocked -> {
+          if (!ownsSession) closeScopedSession()
+          CatalogSyncResult.Failed(res.message)
+        }
+        is OwnerV2CallResult.NetworkError -> {
+          if (!ownsSession) closeScopedSession()
+          CatalogSyncResult.Failed(res.message)
+        }
       }
+    } finally {
+      if (ownsSession) session.close()
     }
   }
 
@@ -505,34 +640,59 @@ class LanV2OwnerSyncTransport(
         "Catalog business ID (${dto.businessId}) does not match expected business ($expectedBusinessId).",
       )
     }
+    if (!dto.taxRate.isFinite() || dto.taxRate < 0.0 || dto.taxRate > 1.0) {
+      return CatalogSyncResult.Failed("Invalid tax rate received from Owner catalog.")
+    }
     val fractionDigits = 2
     val currencyCode = dto.currencyCode.trim().ifBlank { "ETB" }
 
-    val categories = dto.categories.mapIndexed { idx, cat ->
-      val displayName = cat.englishName.trim().ifBlank { cat.amharicName.trim() }.ifBlank { cat.id }
-      CatalogCategory(
-        id = cat.id.trim(),
-        businessId = dto.businessId,
-        name = displayName,
-        sortOrder = if (cat.displayOrder >= 0) cat.displayOrder else idx,
-        isActive = true,
+    val seenCategoryIds = HashSet<String>(dto.categories.size)
+    val categories = ArrayList<CatalogCategory>(dto.categories.size)
+    for ((idx, cat) in dto.categories.withIndex()) {
+      val cleanId = cat.id.trim()
+      if (cleanId.isEmpty() || !seenCategoryIds.add(cleanId)) {
+        return CatalogSyncResult.Failed("Malformed or duplicate category ID received from Owner.")
+      }
+      val displayName = cat.englishName.trim().ifBlank { cat.amharicName.trim() }.ifBlank { cleanId }
+      categories.add(
+        CatalogCategory(
+          id = cleanId,
+          businessId = dto.businessId,
+          name = displayName,
+          sortOrder = if (cat.displayOrder >= 0) cat.displayOrder else idx,
+          isActive = true,
+        ),
       )
     }
     val categoryNameById = categories.associate { it.id to it.name }
 
+    val seenProductIds = HashSet<String>(dto.products.size)
     val products = ArrayList<CatalogProduct>(dto.products.size)
     for (p in dto.products) {
+      val cleanId = p.id.trim()
+      if (cleanId.isEmpty() || !seenProductIds.add(cleanId)) {
+        return CatalogSyncResult.Failed("Malformed or duplicate product ID received from Owner.")
+      }
+      if (!p.price.isFinite() || p.price < 0.0) {
+        return CatalogSyncResult.Failed("Invalid price received from Owner for product $cleanId.")
+      }
+      if (!p.stockQty.isFinite() || p.stockQty < 0.0) {
+        return CatalogSyncResult.Failed("Invalid stock quantity received from Owner for product $cleanId.")
+      }
+      if (p.unit.trim().isEmpty()) {
+        return CatalogSyncResult.Failed("Invalid unit received from Owner for product $cleanId.")
+      }
       val unitPriceMinor = LanV2SecureChannel.wireDoubleToMinorUnitsOrNull(p.price, fractionDigits)
-        ?: return CatalogSyncResult.Failed("Invalid price received from Owner for product ${p.id}.")
-      val name = p.nameEnglish.trim().ifBlank { p.nameAmharic.trim() }.ifBlank { p.id }
+        ?: return CatalogSyncResult.Failed("Invalid price received from Owner for product $cleanId.")
+      val name = p.nameEnglish.trim().ifBlank { p.nameAmharic.trim() }.ifBlank { cleanId }
       val catId = p.categoryId.trim()
       val catName = categoryNameById[catId] ?: catId.ifBlank { "General" }
-      val trackStock = !p.isWeightBased && p.stockQty.isFinite() && p.stockQty >= 0.0
+      val trackStock = !p.isWeightBased
       val stockInt = if (trackStock) p.stockQty.toInt().coerceAtLeast(0) else null
 
       products.add(
         CatalogProduct(
-          id = p.id.trim(),
+          id = cleanId,
           businessId = dto.businessId,
           categoryId = catId,
           categoryName = catName,
