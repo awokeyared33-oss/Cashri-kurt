@@ -12,6 +12,7 @@ import com.example.data.backup.EncryptedBackupCrypto
 import com.example.data.backup.PortableBackupManager
 import com.example.data.cache.CacheHygieneManager
 import com.example.data.cart.RoomCartRepository
+import com.example.data.catalog.ProductImageStorage
 import com.example.data.diagnostics.SystemHealthDiagnosticsProvider
 import com.example.data.history.RoomTransactionHistoryRepository
 import com.example.data.local.DatabaseMaintenanceManager
@@ -123,6 +124,10 @@ class MainActivity : ComponentActivity() {
       networkHelper = networkHelper,
     )
 
+    val productImageStorage = ProductImageStorage(
+      imagesDir = java.io.File(applicationContext.filesDir, ProductImageStorage.DIRECTORY_NAME),
+    )
+
     ownerSyncCoordinator = RoomOwnerSyncCoordinator(
       saleDao = database.saleDao(),
       saleFinalizer = saleRepository,
@@ -141,12 +146,14 @@ class MainActivity : ComponentActivity() {
           currencySymbol = config.currencySymbol,
         )
       },
+      productImageStorage = productImageStorage,
     )
     val staffAndShiftRepository = RoomStaffAndShiftRepository(database.staffShiftDao())
 
     val ownerV2CashierAuthRepository = OwnerV2CashierAuthRepository(
       identityStore = ownerV2IdentityStore,
       client = ownerV2Client,
+      endpointResolver = endpointResolver,
     )
     sessionManager = SessionManager(
       authRepository = ownerV2CashierAuthRepository,
@@ -212,6 +219,9 @@ class MainActivity : ComponentActivity() {
     CacheHygieneManager.shared.configureCacheDirsProvider {
       listOf(applicationContext.cacheDir, backupStagingDir)
     }
+    CacheHygieneManager.shared.configureImageCacheClearCallback {
+      productImageStorage.clearMemoryCache()
+    }
 
     // Passive, non-blocking startup cleanup & maintenance check (never runs VACUUM on startup).
     lifecycleScope.launch(Dispatchers.IO) {
@@ -221,6 +231,7 @@ class MainActivity : ComponentActivity() {
           isProtected = { DatabaseRecoveryGate.isProtectedFile(it) },
         )
       }
+      runCatching { productImageStorage.cleanupInterruptedTempFiles() }
       if (maintenanceManager.shouldRunMaintenance()) {
         runCatching {
           maintenanceManager.runMaintenancePass(
@@ -254,6 +265,11 @@ class MainActivity : ComponentActivity() {
           onSaleCompleted = {
             autoSyncManager?.triggerSingleSync(forceImmediate = true)
           },
+          financialConfigStorage = financialConfigStorage,
+          productImageStorage = productImageStorage,
+          liveConnectionStateFlow = autoSyncManager?.liveState,
+          onManualSyncResult = { result -> autoSyncManager?.recordManualSyncResult(result) },
+          onPairingStateChanged = { autoSyncManager?.refreshLiveStateFromStore() },
         )
       }
     }

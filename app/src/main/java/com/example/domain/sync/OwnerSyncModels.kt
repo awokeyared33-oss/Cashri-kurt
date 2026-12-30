@@ -126,10 +126,52 @@ sealed class SaleSyncAck {
   data class TransientFailure(val reason: String) : SaleSyncAck()
 
   /** Owner rejected authentication token or session expired. Stop batch immediately. */
-  data class AuthFailed(val reason: String) : SaleSyncAck()
+  data class AuthFailed(
+    val reason: String,
+    val isPermanent: Boolean = false,
+  ) : SaleSyncAck()
 
   /** Owner reported business identity mismatch. Stop batch immediately and fail closed. */
   data class BusinessMismatch(val reason: String) : SaleSyncAck()
+}
+
+/**
+ * Optional transferable image metadata attached to an Owner catalog product.
+ * Never contains private Owner filesystem paths or content URIs.
+ */
+data class ProductImageDescriptor(
+  val productId: String,
+  val businessId: String,
+  val imageId: String? = null,
+  val mimeType: String? = null,
+  val sizeBytes: Long? = null,
+  val sha256: String? = null,
+  val version: String? = null,
+  val endpoint: String? = null,
+  val removed: Boolean = false,
+) {
+  val hasDownloadableImage: Boolean
+    get() = !removed &&
+      !imageId.isNullOrBlank() &&
+      (sizeBytes == null || sizeBytes > 0L)
+}
+
+/**
+ * Result of fetching a product image from the Owner LAN v2 server.
+ */
+sealed class ProductImageDownloadResult {
+  data class Success(
+    val bytes: ByteArray,
+    val mimeType: String?,
+    val sha256: String?,
+    val version: String?,
+  ) : ProductImageDownloadResult()
+
+  data class UnsupportedByOwner(val reason: String) : ProductImageDownloadResult()
+  data class NotFound(val reason: String) : ProductImageDownloadResult()
+  data class Rejected(val reason: String) : ProductImageDownloadResult()
+  data class TransientFailure(val reason: String) : ProductImageDownloadResult()
+  data class AuthFailed(val reason: String, val isPermanent: Boolean = false) : ProductImageDownloadResult()
 }
 
 /**
@@ -141,12 +183,16 @@ data class CatalogSyncPayload(
   val products: List<CatalogProduct>,
   val serverTimestampEpochMs: Long,
   val financialConfig: AuthoritativeFinancialConfig? = null,
+  val productImageDescriptors: List<ProductImageDescriptor> = emptyList(),
 )
 
 sealed class CatalogSyncResult {
   data class Updated(val payload: CatalogSyncPayload) : CatalogSyncResult()
   data object NoChanges : CatalogSyncResult()
-  data class AuthFailed(val reason: String) : CatalogSyncResult()
+  data class AuthFailed(
+    val reason: String,
+    val isPermanent: Boolean = false,
+  ) : CatalogSyncResult()
   data class BusinessMismatch(val reason: String) : CatalogSyncResult()
   data class Unavailable(val reason: String) : CatalogSyncResult()
   data class Failed(val reason: String) : CatalogSyncResult()
@@ -200,6 +246,17 @@ interface OwnerSyncTransport {
     connectionToken: String?,
     sinceEpochMs: Long?,
   ): CatalogSyncResult
+
+  /**
+   * Optional product image download endpoint over the active verified LAN v2 session.
+   * Defaults to [ProductImageDownloadResult.UnsupportedByOwner] for transports/servers
+   * that do not yet implement image transfer.
+   */
+  suspend fun downloadProductImage(
+    businessId: String,
+    descriptor: ProductImageDescriptor,
+  ): ProductImageDownloadResult =
+    ProductImageDownloadResult.UnsupportedByOwner("Owner image sync endpoint is not available.")
 
   /**
    * Optional scope allowing coordinated two-way sync (sales upload + catalog pull) to reuse

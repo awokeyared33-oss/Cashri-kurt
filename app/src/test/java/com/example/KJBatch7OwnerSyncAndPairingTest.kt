@@ -547,21 +547,30 @@ class KJBatch7OwnerSyncAndPairingTest {
   }
 
   @Test
-  fun syncNow_authFailureStopsBatchAndFlagsPairingExpired() {
+  fun syncNow_transientAuthFailurePreservesPairingAndPermanentRevocationExpiresIt() {
     runBlocking {
-      pairingStorage.save(OwnerPairingSnapshot(verifiedPairing(), "tok_expired"))
+      pairingStorage.save(OwnerPairingSnapshot(verifiedPairing(), "tok_session"))
       val s1 = finalizeSampleSale(productName = "Item 1").sale
       val s2 = finalizeSampleSale(productName = "Item 2").sale
 
-      val transport = FakeSyncTransport(
-        uploadHandler = { _, _, _ -> SaleSyncAck.AuthFailed("Token expired") },
+      val transientTransport = FakeSyncTransport(
+        uploadHandler = { _, _, _ -> SaleSyncAck.AuthFailed("Session expired", isPermanent = false) },
       )
-      val coordinator = buildCoordinator(transport = transport)
-      val res = coordinator.syncNow(ownerSession())
-      assertTrue(res is SyncRunResult.AuthRequired)
-      assertEquals(1, transport.uploadedPayloads.size)
+      val transientCoordinator = buildCoordinator(transport = transientTransport)
+      val transientRes = transientCoordinator.syncNow(ownerSession())
+      assertTrue(transientRes is SyncRunResult.AuthRequired)
+      assertEquals(1, transientTransport.uploadedPayloads.size)
       assertEquals(SyncOutboxStatus.PENDING.name, db.saleDao().getOutboxEntryForSale(bizA, s1.saleId)!!.status)
       assertEquals(SyncOutboxStatus.PENDING.name, db.saleDao().getOutboxEntryForSale(bizA, s2.saleId)!!.status)
+      assertFalse(pairingStorage.load().pairingRecord!!.isExpired(fakeNowMs))
+      assertFalse(pairingStorage.load().pairingRecord!!.isRevoked)
+
+      val revokedTransport = FakeSyncTransport(
+        uploadHandler = { _, _, _ -> SaleSyncAck.AuthFailed("Device revoked", isPermanent = true) },
+      )
+      val revokedCoordinator = buildCoordinator(transport = revokedTransport)
+      val revokedRes = revokedCoordinator.syncNow(ownerSession())
+      assertTrue(revokedRes is SyncRunResult.AuthRequired)
       assertTrue(pairingStorage.load().pairingRecord!!.isExpired(fakeNowMs))
     }
   }

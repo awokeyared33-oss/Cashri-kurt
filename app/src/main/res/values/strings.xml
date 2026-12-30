@@ -531,5 +531,38 @@
     <string name="reports_export_save_action">Save to Device</string>
     <string name="reports_export_share_action">Share Report</string>
     <string name="reports_export_security_note">Exports contain finalized local sales data only. No credentials, PINs, tokens, or other businesses\' records are included.</string>
+
+    <!-- Fix 1 & 4: Truthful Live Connection States & Automatic Two-Way Sync -->
+    <string name="live_conn_connected">Connected</string>
+    <string name="live_conn_connecting">Connecting</string>
+    <string name="live_conn_temp_disconnected">Temporarily disconnected</string>
+    <string name="live_conn_reconnecting">Reconnecting</string>
+    <string name="live_conn_pairing_required">Pairing required</string>
+    <string name="live_conn_auth_failed">Authentication failed</string>
+    <string name="live_conn_network_unavailable">Network unavailable</string>
+    <string name="sync_live_state_label">Live Status</string>
+    <string name="sync_auto_enabled_note">Automatic two-way sync runs while connected over local Wi-Fi or hotspot. Manual Sync Now is available as a fallback.</string>
+    <string name="sync_pending_badge_compact">%1$d pending</string>
+    <string name="sync_action_sync_now_optional">Sync Now (Fallback)</string>
+
+    <!-- Fix 2: Three-Click Quick Sell Workflow -->
+    <string name="quick_sell_button">SELL</string>
+    <string name="quick_sell_submitting">Saving Sale…</string>
+    <string name="quick_sell_quantity_label">Quantity</string>
+    <string name="quick_sell_total_label">Total</string>
+    <string name="quick_sell_payment_cash">Cash</string>
+    <string name="quick_sell_cash_optional_label">Cash Received (optional — defaults to exact)</string>
+    <string name="quick_sell_change_label">Change Due: %1$s %2$s</string>
+    <string name="quick_sell_completed_feedback">Sold %1$dx %2$s • %3$s %4$s</string>
+    <string name="quick_sell_completed_duplicate">Sale already recorded for %1$s</string>
+    <string name="quick_sell_view_receipt_action">Receipt</string>
+    <string name="quick_sell_tax_pending_note">Authoritative tax &amp; rounding policy required from Owner before completing sales.</string>
+    <string name="quick_sell_offline_badge">Instant Offline Sale</string>
+    <string name="quick_sell_stock_left">%1$d available</string>
+    <string name="quick_sell_add_to_cart_secondary">Add to Cart</string>
+    <string name="quick_sell_invalid_qty">Enter a quantity of at least 1.</string>
+    <string name="quick_sell_insufficient_stock">Only %1$d left in stock.</string>
+    <string name="quick_sell_unavailable">This product is currently unavailable.</string>
 </resources>
+
 

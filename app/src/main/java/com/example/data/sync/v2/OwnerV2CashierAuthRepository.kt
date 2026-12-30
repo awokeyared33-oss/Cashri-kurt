@@ -26,6 +26,7 @@ class OwnerV2CashierAuthRepository(
   private val client: OwnerV2LanClient,
   private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
   private val clockMs: () -> Long = { System.currentTimeMillis() },
+  private val endpointResolver: OwnerV2EndpointResolver? = null,
 ) : CashierAuthRepository {
 
   private val sessionLock = Any()
@@ -94,7 +95,7 @@ class OwnerV2CashierAuthRepository(
       pin.fill('\u0000')
     }
 
-  private fun getOrEstablishSession(cfg: OwnerV2ConnectionConfig): OwnerV2CallResult<OwnerV2Session> {
+  private suspend fun getOrEstablishSession(cfg: OwnerV2ConnectionConfig): OwnerV2CallResult<OwnerV2Session> {
     val now = clockMs()
     synchronized(sessionLock) {
       val cached = activeSession
@@ -112,12 +113,28 @@ class OwnerV2CashierAuthRepository(
       activeSession = null
     }
 
-    val created = client.establishSession(
+    var created = client.establishSession(
       host = cfg.ownerHost,
       port = cfg.ownerPort,
       businessId = cfg.businessId,
       trustedOwnerPublicKey = cfg.trustedOwnerPublicKey,
     )
+    if (created is OwnerV2CallResult.NetworkError && endpointResolver != null) {
+      val resolved = endpointResolver.resolveOwnerEndpoint(cfg)
+      val latestCfg = identityStore.loadConfig()
+      if (resolved != null &&
+        LanV2SecureChannel.areBusinessIdsEqual(latestCfg.businessId, cfg.businessId) &&
+        LanV2SecureChannel.arePublicKeysEqual(latestCfg.trustedOwnerPublicKey, cfg.trustedOwnerPublicKey) &&
+        (resolved.host != cfg.ownerHost || resolved.port != cfg.ownerPort)
+      ) {
+        created = client.establishSession(
+          host = resolved.host,
+          port = resolved.port,
+          businessId = cfg.businessId,
+          trustedOwnerPublicKey = cfg.trustedOwnerPublicKey,
+        )
+      }
+    }
     if (created is OwnerV2CallResult.Success) {
       synchronized(sessionLock) {
         activeSession?.close()

@@ -18,6 +18,20 @@ enum class OwnerConnectionStatus(val displayLabel: String) {
 }
 
 /**
+ * Truthful real-time LAN v2 connection states shown across Sales and Sync screens.
+ * Never reports [CONNECTED] solely from a cached pairing record without live verification.
+ */
+enum class OwnerLiveConnectionState(val displayLabel: String) {
+  CONNECTED("Connected"),
+  CONNECTING("Connecting"),
+  TEMPORARILY_DISCONNECTED("Temporarily disconnected"),
+  RECONNECTING("Reconnecting"),
+  PAIRING_REQUIRED("Pairing required"),
+  AUTHENTICATION_FAILED("Authentication failed"),
+  NETWORK_UNAVAILABLE("Network unavailable"),
+}
+
+/**
  * Explicit business identity verification state separating authenticated pairing
  * from unverified or mismatched business identities.
  */

@@ -169,9 +169,18 @@ class OwnerV2LanClient(
         "Owner business ID (${dto.businessId}) does not match expected business ($expectedBusinessId).",
       )
     }
-    if (abs(clockMs() - dto.serverTimestamp) > LanV2SecureChannel.MAX_TIMESTAMP_SKEW_MS) {
-      return OwnerV2CallResult.IdentityMismatch(
-        "Device clock differs too far from Owner clock (> 5 min). Check device date & time.",
+    val skewMs = abs(clockMs() - dto.serverTimestamp)
+    if (skewMs > LanV2SecureChannel.MAX_TIMESTAMP_SKEW_MS) {
+      val skewMinutes = (skewMs / 60_000L).coerceAtLeast(5L)
+      diagnostics.record(
+        SyncDiagnosticStage.IDENTITY_VERIFICATION,
+        false,
+        "Handshake deferred: clock skew is ~${skewMinutes}m (max 5m). Persistent pairing preserved.",
+      )
+      return OwnerV2CallResult.AuthOrApprovalError(
+        status = null,
+        httpCode = 401,
+        message = "Device clock differs from Owner clock by ~${skewMinutes} min (limit: 5 min). Sync date & time on both phones.",
       )
     }
     val sigToVerify = dto.serverEphemeralSignature.ifBlank { dto.serverSignature }
@@ -764,6 +773,100 @@ class OwnerV2LanClient(
     }
   }
 
+  /**
+   * Downloads a product image over the active encrypted LAN v2 session using bounded chunks
+   * (`POST /api/v2/products/image`). Fails gracefully with HTTP 404/405/501 when the Owner build
+   * does not expose the image endpoint yet.
+   */
+  fun downloadProductImage(
+    session: OwnerV2Session,
+    productId: String,
+    imageId: String,
+    endpointPath: String = ENDPOINT_PRODUCT_IMAGE,
+    maxTotalBytes: Int = MAX_PRODUCT_IMAGE_BYTES,
+  ): OwnerV2CallResult<ProductImageBytesResult> {
+    val safeEndpoint = endpointPath.trim().takeIf {
+      it.startsWith("/api/v2/") && !it.contains("..") && !it.contains('\\')
+    } ?: ENDPOINT_PRODUCT_IMAGE
+    val out = ByteArrayOutputStream()
+    var offset = 0L
+    var expectedTotal = -1L
+    var mimeType: String? = null
+    var sha256: String? = null
+    var version: String? = null
+    var chunkCount = 0
+
+    while (chunkCount < MAX_IMAGE_CHUNKS) {
+      chunkCount++
+      val reqJson = OwnerV2JsonCodec.encodeProductImageRequest(
+        ProductImageSyncRequestWireDto(
+          deviceId = session.deviceId,
+          businessId = session.businessId,
+          productId = productId,
+          imageId = imageId,
+          offset = offset,
+          maxChunkBytes = ProductImageSyncRequestWireDto.DEFAULT_IMAGE_CHUNK_BYTES,
+          clientTimestamp = clockMs(),
+        ),
+      )
+      val replyPlain = sendEncryptedFrame(session, safeEndpoint, reqJson)
+      val plain = when (replyPlain) {
+        is OwnerV2CallResult.Success -> replyPlain.value
+        is OwnerV2CallResult.AuthOrApprovalError -> return replyPlain
+        is OwnerV2CallResult.IdentityMismatch -> return replyPlain
+        is OwnerV2CallResult.ProtocolDowngradeBlocked -> return replyPlain
+        is OwnerV2CallResult.NetworkError -> return replyPlain
+      }
+      val dto = OwnerV2JsonCodec.decodeProductImageResponse(plain)
+        ?: return OwnerV2CallResult.NetworkError("Malformed product image response.")
+      if (dto.productId != productId || dto.imageId != imageId) {
+        return OwnerV2CallResult.IdentityMismatch("Product image response did not match requested item.")
+      }
+      if (dto.totalSizeBytes <= 0L || dto.totalSizeBytes > maxTotalBytes.toLong()) {
+        return OwnerV2CallResult.NetworkError("Product image size is invalid or exceeds 2 MiB limit.")
+      }
+      if (expectedTotal < 0L) {
+        expectedTotal = dto.totalSizeBytes
+      } else if (expectedTotal != dto.totalSizeBytes) {
+        return OwnerV2CallResult.NetworkError("Product image changed mid-transfer. Retry later.")
+      }
+      if (dto.offset != offset) {
+        return OwnerV2CallResult.NetworkError("Product image chunk offset mismatch.")
+      }
+      val chunkBytes = try {
+        android.util.Base64.decode(dto.chunkBase64, android.util.Base64.DEFAULT)
+      } catch (_: Exception) {
+        return OwnerV2CallResult.NetworkError("Malformed base64 product image chunk.")
+      }
+      if (out.size() + chunkBytes.size > maxTotalBytes) {
+        return OwnerV2CallResult.NetworkError("Product image exceeded maximum allowed size.")
+      }
+      out.write(chunkBytes)
+      offset += chunkBytes.size
+      if (mimeType == null) mimeType = dto.mimeType
+      if (sha256 == null) sha256 = dto.sha256
+      if (version == null) version = dto.version
+      if (dto.eof || offset >= expectedTotal) {
+        val bytes = out.toByteArray()
+        if (bytes.size.toLong() != expectedTotal) {
+          return OwnerV2CallResult.NetworkError("Incomplete product image transfer.")
+        }
+        return OwnerV2CallResult.Success(
+          ProductImageBytesResult(
+            bytes = bytes,
+            mimeType = mimeType,
+            sha256 = sha256,
+            version = version,
+          ),
+        )
+      }
+      if (chunkBytes.isEmpty()) {
+        return OwnerV2CallResult.NetworkError("Empty non-terminal product image chunk.")
+      }
+    }
+    return OwnerV2CallResult.NetworkError("Product image transfer exceeded chunk limit.")
+  }
+
   private fun sendEncryptedFrame(
     session: OwnerV2Session,
     endpoint: String,
@@ -819,6 +922,9 @@ class OwnerV2LanClient(
           status = classifyHandshakeOrSessionAuthStatus(msg),
           httpCode = httpRes.code,
           message = "HTTP ${httpRes.code}: $msg",
+        )
+        404, 405, 501 -> OwnerV2CallResult.NetworkError(
+          "HTTP ${httpRes.code}: $msg",
         )
         else -> OwnerV2CallResult.NetworkError("HTTP ${httpRes.code}: $msg")
       }
@@ -1111,12 +1217,22 @@ class OwnerV2LanClient(
 
   companion object {
     const val ENDPOINT_CASHIER_AUTH_VERIFY = "/api/v2/auth/cashier/verify"
+    const val ENDPOINT_PRODUCT_IMAGE = "/api/v2/products/image"
     val CASHIER_ID_REGEX = Regex("^[A-Z0-9_-]{3,32}$")
     const val DEFAULT_CONNECT_TIMEOUT_MS = 6_000
     const val DEFAULT_READ_TIMEOUT_MS = 15_000
+    const val MAX_PRODUCT_IMAGE_BYTES = 2 * 1024 * 1024
+    private const val MAX_IMAGE_CHUNKS = 32
     private const val MAX_HEADER_LINE_BYTES = 16 * 1024
     private const val STREAM_BUFFER_BYTES = 8 * 1024
     private const val MAX_HEADER_COUNT = 128
     private const val MAX_CHUNK_COUNT = 4096
   }
 }
+
+data class ProductImageBytesResult(
+  val bytes: ByteArray,
+  val mimeType: String?,
+  val sha256: String?,
+  val version: String?,
+)

@@ -105,10 +105,17 @@ import com.example.ui.screens.SyncScreen
 import com.example.ui.screens.TransactionDetailsScreen
 import com.example.ui.screens.TransactionHistoryScreen
 import com.example.ui.sync.SyncViewModel
+import androidx.compose.runtime.CompositionLocalProvider
+import com.example.data.catalog.ProductImageStorage
+import com.example.data.security.FinancialConfigStorage
+import com.example.domain.sync.OwnerLiveConnectionState
+import com.example.ui.components.LocalProductImageStorage
 import com.example.ui.theme.KJColors
 import java.util.TimeZone
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.flow.map
 
 private object EmptyCatalogRepository : CatalogRepository {
   override fun observeCategories(businessId: String): Flow<List<CatalogCategory>> = flowOf(emptyList())
@@ -300,6 +307,11 @@ fun KJAppRoot(
   backupRotationManager: BackupRotationManager? = null,
   onDatabaseRestored: () -> Unit = {},
   onSaleCompleted: (() -> Unit)? = null,
+  financialConfigStorage: FinancialConfigStorage? = null,
+  productImageStorage: ProductImageStorage? = null,
+  liveConnectionStateFlow: StateFlow<OwnerLiveConnectionState>? = null,
+  onManualSyncResult: ((SyncRunResult) -> Unit)? = null,
+  onPairingStateChanged: (() -> Unit)? = null,
 ) {
   val sessionState by sessionManager.sessionState.collectAsStateWithLifecycle()
 
@@ -389,6 +401,11 @@ fun KJAppRoot(
         backupRotationManager = backupRotationManager,
         onDatabaseRestored = onDatabaseRestored,
         onSaleCompleted = onSaleCompleted,
+        financialConfigStorage = financialConfigStorage,
+        productImageStorage = productImageStorage,
+        liveConnectionStateFlow = liveConnectionStateFlow,
+        onManualSyncResult = onManualSyncResult,
+        onPairingStateChanged = onPairingStateChanged,
         modifier = modifier,
       )
     }
@@ -424,6 +441,11 @@ fun KJAppShell(
   backupRotationManager: BackupRotationManager? = null,
   onDatabaseRestored: () -> Unit = {},
   onSaleCompleted: (() -> Unit)? = null,
+  financialConfigStorage: FinancialConfigStorage? = null,
+  productImageStorage: ProductImageStorage? = null,
+  liveConnectionStateFlow: StateFlow<OwnerLiveConnectionState>? = null,
+  onManualSyncResult: ((SyncRunResult) -> Unit)? = null,
+  onPairingStateChanged: (() -> Unit)? = null,
 ) {
   val context = LocalContext.current
   val effectiveCatalogRepo = catalogRepository ?: EmptyCatalogRepository
@@ -435,6 +457,16 @@ fun KJAppShell(
   val effectiveStaffShiftRepo = staffAndShiftRepository ?: EmptyStaffAndShiftRepository
 
   val cartItemCount by effectiveCartRepo.totalItemCount.collectAsStateWithLifecycle()
+  val pendingSyncCountFlow = remember(effectiveSyncCoordinator, activeSession?.businessId) {
+    val biz = activeSession?.businessId?.trim().orEmpty()
+    if (biz.isBlank()) {
+      flowOf(0)
+    } else {
+      effectiveSyncCoordinator.observeCounts(biz).map { counts ->
+        counts.pendingCount + counts.inProgressCount + counts.failedCount
+      }
+    }
+  }
 
   val salesViewModel: SalesViewModel = viewModel(
     key = "sales_vm_${activeSession?.sessionId ?: "anonymous"}",
@@ -443,6 +475,11 @@ fun KJAppShell(
       salesSummaryRepository = effectiveSummaryRepo,
       cartRepository = effectiveCartRepo,
       activeSession = activeSession,
+      saleFinalizer = saleFinalizer,
+      financialConfigStorage = financialConfigStorage,
+      onSaleCompleted = onSaleCompleted,
+      liveConnectionStateFlow = liveConnectionStateFlow,
+      pendingSyncCountFlow = pendingSyncCountFlow,
     ),
   )
 
@@ -488,6 +525,7 @@ fun KJAppShell(
     }
   }
 
+  CompositionLocalProvider(LocalProductImageStorage provides productImageStorage) {
   Scaffold(
     modifier = modifier
       .fillMaxSize()
@@ -527,6 +565,12 @@ fun KJAppShell(
             onLoadDebugSamples = salesViewModel::onLoadDebugSampleCatalog,
             onClearDebugSamples = salesViewModel::onClearDebugSampleCatalog,
             onOpenProductDetails = { product -> activeProductDetails = product },
+            onQuickSellQuantityChange = salesViewModel::onQuickSellQuantityChange,
+            onQuickSellCashInputChange = salesViewModel::onQuickSellCashInputChange,
+            onQuickSellSubmit = salesViewModel::onQuickSellSubmit,
+            onShareReceipt = { receipt ->
+              ReceiptShareHelper.shareReceiptText(context, receipt)
+            },
           )
         }
         composable(KJDestination.ROUTE_CART) {
@@ -591,6 +635,9 @@ fun KJAppShell(
               coordinator = effectiveSyncCoordinator,
               activeSession = activeSession,
               ownerV2IdentityStore = ownerV2IdentityStore,
+              liveConnectionStateFlow = liveConnectionStateFlow,
+              onManualSyncResult = onManualSyncResult,
+              onPairingStateChanged = onPairingStateChanged,
             ),
           )
           val syncUiState by syncViewModel.uiState.collectAsStateWithLifecycle()
@@ -852,5 +899,6 @@ fun KJAppShell(
         )
       }
     }
+  }
   }
 }

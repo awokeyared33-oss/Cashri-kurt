@@ -403,7 +403,7 @@ class RoomSaleRepository(
               payment = paymentEntity,
               saleSummary = summaryEntity,
               outboxEntry = outboxEntity,
-              clearCart = true,
+              clearCart = request.clearCartOnSuccess,
             )
           }
         }
@@ -450,7 +450,9 @@ class RoomSaleRepository(
       }
 
       // 9. Sync in-memory cart state ONLY after SQLite transaction committed successfully
-      cartRepository.refreshFromDatabase()
+      if (request.clearCartOnSuccess) {
+        cartRepository.refreshFromDatabase()
+      }
 
       val finalizedDomain = toDomain(saleEntity, itemEntities, paymentEntity)
         ?: return@withLock SaleFinalizationResult.Failure(

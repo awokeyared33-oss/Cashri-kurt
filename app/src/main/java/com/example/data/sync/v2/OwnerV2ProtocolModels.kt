@@ -188,6 +188,40 @@ data class ProductSyncWireDto(
   val customUnitName: String? = null,
   val packagingUnitName: String? = null,
   val packagingFactor: Double = 0.0,
+  // Optional backwards-compatible product image transfer metadata (zero private Owner paths/URIs)
+  val imageId: String? = null,
+  val imageMimeType: String? = null,
+  val imageSizeBytes: Long? = null,
+  val imageSha256: String? = null,
+  val imageVersion: String? = null,
+  val imageEndpoint: String? = null,
+  val imageRemoved: Boolean = false,
+)
+
+data class ProductImageSyncRequestWireDto(
+  val deviceId: String,
+  val businessId: String,
+  val productId: String,
+  val imageId: String,
+  val offset: Long = 0L,
+  val maxChunkBytes: Int = DEFAULT_IMAGE_CHUNK_BYTES,
+  val clientTimestamp: Long,
+) {
+  companion object {
+    const val DEFAULT_IMAGE_CHUNK_BYTES = 256 * 1024
+  }
+}
+
+data class ProductImageSyncResponseWireDto(
+  val productId: String,
+  val imageId: String,
+  val mimeType: String?,
+  val totalSizeBytes: Long,
+  val sha256: String?,
+  val version: String?,
+  val offset: Long,
+  val chunkBase64: String,
+  val eof: Boolean,
 )
 
 data class CategorySyncWireDto(
@@ -535,6 +569,17 @@ object OwnerV2JsonCodec {
           customUnitName = p.optNullableString("customUnitName"),
           packagingUnitName = p.optNullableString("packagingUnitName"),
           packagingFactor = packagingFactor,
+          imageId = p.optNullableString("imageId"),
+          imageMimeType = p.optNullableString("imageMimeType"),
+          imageSizeBytes = if (p.has("imageSizeBytes") && !p.isNull("imageSizeBytes")) {
+            p.optLong("imageSizeBytes", -1L).takeIf { it >= 0L }
+          } else {
+            null
+          },
+          imageSha256 = p.optNullableString("imageSha256")?.lowercase(),
+          imageVersion = p.optNullableString("imageVersion"),
+          imageEndpoint = p.optNullableString("imageEndpoint"),
+          imageRemoved = p.optBoolean("imageRemoved", false),
         ),
       )
     }
@@ -717,6 +762,38 @@ object OwnerV2JsonCodec {
       message = o.optString("message", ""),
       serverTimestamp = o.optLong("serverTimestamp", 0L),
       rejectedReasons = reasons,
+    )
+  }.getOrNull()
+
+  fun encodeProductImageRequest(req: ProductImageSyncRequestWireDto): String = JSONObject().apply {
+    put("deviceId", req.deviceId)
+    put("businessId", req.businessId)
+    put("productId", req.productId)
+    put("imageId", req.imageId)
+    put("offset", req.offset)
+    put("maxChunkBytes", req.maxChunkBytes)
+    put("clientTimestamp", req.clientTimestamp)
+  }.toString()
+
+  fun decodeProductImageResponse(json: String): ProductImageSyncResponseWireDto? = runCatching {
+    val o = JSONObject(json)
+    val productId = o.optString("productId", "").trim()
+    val imageId = o.optString("imageId", "").trim()
+    val chunkB64 = o.optString("chunkBase64", o.optString("dataBase64", ""))
+    if (productId.isEmpty() || imageId.isEmpty()) return@runCatching null
+    val totalSize = o.optLong("totalSizeBytes", -1L)
+    if (totalSize < 0L) return@runCatching null
+    val offset = o.optLong("offset", 0L).coerceAtLeast(0L)
+    ProductImageSyncResponseWireDto(
+      productId = productId,
+      imageId = imageId,
+      mimeType = o.optNullableString("mimeType"),
+      totalSizeBytes = totalSize,
+      sha256 = o.optNullableString("sha256")?.lowercase(),
+      version = o.optNullableString("version"),
+      offset = offset,
+      chunkBase64 = chunkB64,
+      eof = o.optBoolean("eof", true),
     )
   }.getOrNull()
 

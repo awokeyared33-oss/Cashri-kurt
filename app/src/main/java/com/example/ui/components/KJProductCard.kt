@@ -1,6 +1,7 @@
 package com.example.ui.components
 
 import android.annotation.SuppressLint
+import android.graphics.Bitmap
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -26,11 +27,15 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.compositionLocalOf
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalResources
@@ -45,12 +50,21 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.R
+import com.example.data.catalog.ProductImageStorage
 import com.example.domain.catalog.CatalogProduct
 import com.example.ui.theme.KJColors
 import com.example.ui.theme.KJCornerRadius
 import com.example.ui.theme.KJElevation
 import com.example.ui.theme.KJSpacing
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import java.util.concurrent.ConcurrentHashMap
+
+/**
+ * Optional CompositionLocal providing app-private [ProductImageStorage] to all product cards,
+ * quick-sell preview dialogs, and product detail views without breaking existing call sites.
+ */
+val LocalProductImageStorage = compositionLocalOf<ProductImageStorage?> { null }
 
 private val drawableIdCache = ConcurrentHashMap<String, Int>()
 
@@ -76,37 +90,72 @@ fun rememberProductDrawableResId(imageResName: String?): Int {
 }
 
 /**
- * Shared lightweight product photo / fallback renderer used by both the grid card and preview dialog.
+ * Shared lightweight product photo / fallback renderer used by the grid card, quick-sell dialog,
+ * and product details view.
+ *
+ * Render priority:
+ * 1. Synced local app-private file (`product.imageLocalPath`), decoded off-main-thread via bounded LRU cache.
+ * 2. Bundled local drawable resource (`product.imageResName`).
+ * 3. Placeholder icon (`R.drawable.ic_product_placeholder`).
  */
 @Composable
 fun KJProductImage(
   product: CatalogProduct,
   modifier: Modifier = Modifier,
+  productImageStorage: ProductImageStorage? = LocalProductImageStorage.current,
 ) {
+  val localPath = product.imageLocalPath?.takeIf { it.isNotBlank() }
+  val localBitmap by produceState<Bitmap?>(
+    initialValue = null,
+    key1 = localPath,
+    key2 = productImageStorage,
+  ) {
+    value = if (localPath != null && productImageStorage != null) {
+      withContext(Dispatchers.IO) {
+        runCatching { productImageStorage.loadThumbnail(localPath) }.getOrNull()
+      }
+    } else {
+      null
+    }
+  }
   val resId = rememberProductDrawableResId(product.imageResName)
   Box(
     modifier = modifier
       .background(KJColors.LightBlue),
     contentAlignment = Alignment.Center,
   ) {
-    if (resId != 0) {
-      Image(
-        painter = painterResource(id = resId),
-        contentDescription = product.name,
-        contentScale = ContentScale.Crop,
-        modifier = Modifier
-          .fillMaxSize()
-          .alpha(if (product.canAddToCart) 1f else 0.55f),
-      )
-    } else {
-      Image(
-        painter = painterResource(id = R.drawable.ic_product_placeholder),
-        contentDescription = product.name,
-        contentScale = ContentScale.Fit,
-        modifier = Modifier
-          .size(44.dp)
-          .alpha(if (product.canAddToCart) 0.9f else 0.45f),
-      )
+    val bmp = localBitmap
+    when {
+      bmp != null && !bmp.isRecycled -> {
+        Image(
+          bitmap = bmp.asImageBitmap(),
+          contentDescription = product.name,
+          contentScale = ContentScale.Crop,
+          modifier = Modifier
+            .fillMaxSize()
+            .alpha(if (product.canAddToCart) 1f else 0.55f),
+        )
+      }
+      resId != 0 -> {
+        Image(
+          painter = painterResource(id = resId),
+          contentDescription = product.name,
+          contentScale = ContentScale.Crop,
+          modifier = Modifier
+            .fillMaxSize()
+            .alpha(if (product.canAddToCart) 1f else 0.55f),
+        )
+      }
+      else -> {
+        Image(
+          painter = painterResource(id = R.drawable.ic_product_placeholder),
+          contentDescription = product.name,
+          contentScale = ContentScale.Fit,
+          modifier = Modifier
+            .size(44.dp)
+            .alpha(if (product.canAddToCart) 0.9f else 0.45f),
+        )
+      }
     }
   }
 }

@@ -515,7 +515,7 @@ class KJOwnerV2CashierAuthIntegrationTest {
       server.start()
       val store = approvedStore(server)
       val client = OwnerV2LanClient(identityStore = store, clockMs = { fixedNow })
-      val repo = OwnerV2CashierAuthRepository(store, client, Dispatchers.IO) { fixedNow }
+      val repo = OwnerV2CashierAuthRepository(store, client, Dispatchers.IO, clockMs = { fixedNow })
 
       // Wrong PIN
       val wrongPin = "1111".toCharArray()
@@ -596,7 +596,7 @@ class KJOwnerV2CashierAuthIntegrationTest {
       // 1. Unpaired & PENDING_APPROVAL fail closed without sending any request
       val unpairedStore = InMemoryOwnerV2IdentityStore()
       val unpairedClient = OwnerV2LanClient(identityStore = unpairedStore, clockMs = { fixedNow })
-      val unpairedRepo = OwnerV2CashierAuthRepository(unpairedStore, unpairedClient, Dispatchers.IO) { fixedNow }
+      val unpairedRepo = OwnerV2CashierAuthRepository(unpairedStore, unpairedClient, Dispatchers.IO, clockMs = { fixedNow })
       assertEquals(LoginConnectionState.AUTH_NOT_CONFIGURED, unpairedRepo.currentConnectionState())
       val pin1 = "4829".toCharArray()
       assertEquals(AuthResult.AuthUnavailable, unpairedRepo.authenticate("CSH-001", pin1))
@@ -712,7 +712,7 @@ class KJOwnerV2CashierAuthIntegrationTest {
       // 4. Device revoked HTTP 403 evicts session & marks REVOKED
       server.nextVerifyHandler = null
       server.forceDeviceRevoked403 = true
-      val repo = OwnerV2CashierAuthRepository(store, client, Dispatchers.IO) { fixedNow }
+      val repo = OwnerV2CashierAuthRepository(store, client, Dispatchers.IO, clockMs = { fixedNow })
       assertEquals(AuthResult.AuthUnavailable, repo.authenticate("CSH-001", "4829".toCharArray()))
       assertEquals(OwnerV2DeviceStatus.REVOKED, store.loadConfig().deviceStatus)
     }

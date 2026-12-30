@@ -125,7 +125,7 @@ object OwnerV2QrPairing {
     }
     if (data.expiresAtEpochMs != null && data.expiresAtEpochMs <= nowEpochMs) {
       return OwnerV2PairingParseResult.Invalid(
-        "This pairing QR code has expired. Generate a fresh QR code on the Owner device.",
+        "This temporary pairing QR code has expired (or the phones' clocks differ). Generate a fresh QR code on the Owner device and check date & time on both phones.",
       )
     }
     if (data.businessId.isBlank()) {

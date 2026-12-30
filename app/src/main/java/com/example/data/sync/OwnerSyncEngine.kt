@@ -1,5 +1,7 @@
 package com.example.data.sync
 
+import com.example.data.catalog.ProductImageSaveResult
+import com.example.data.catalog.ProductImageStorage
 import com.example.data.local.CatalogRepository
 import com.example.data.local.SaleDao
 import com.example.data.payment.SaleFinalizerRepository
@@ -22,6 +24,8 @@ import com.example.domain.sync.OwnerPairingRequest
 import com.example.domain.sync.OwnerPairingResult
 import com.example.domain.sync.OwnerPairingSnapshot
 import com.example.domain.sync.OwnerSyncTransport
+import com.example.domain.sync.ProductImageDescriptor
+import com.example.domain.sync.ProductImageDownloadResult
 import com.example.domain.sync.SaleSyncAck
 import com.example.domain.sync.SaleSyncPayload
 import com.example.domain.sync.SyncCountsSnapshot
@@ -87,6 +91,7 @@ class RoomOwnerSyncCoordinator(
     com.example.data.sync.v2.OwnerV2SyncDiagnostics.default,
   private val financialConfigStorage: FinancialConfigStorage? = null,
   private val onFinancialConfigUpdated: (suspend (AuthoritativeFinancialConfig) -> Unit)? = null,
+  private val productImageStorage: ProductImageStorage? = null,
 ) : OwnerSyncCoordinator {
 
   private val syncMutex = Mutex()
@@ -418,6 +423,7 @@ class RoomOwnerSyncCoordinator(
         var rejectedCount = 0
         var lastError: String? = null
         var authFailedReason: String? = null
+        var authFailedPermanent = false
         var mismatchReason: String? = null
 
         val validBatch = ArrayList<Pair<com.example.data.local.LocalSyncOutboxEntity, com.example.domain.payment.FinalizedSale>>(queue.size)
@@ -566,6 +572,7 @@ class RoomOwnerSyncCoordinator(
                     updatedAtEpochMs = clockMs(),
                   )
                   authFailedReason = sanitizeErrorSummary(ack.reason, "Owner authentication expired.")
+                  if (ack.isPermanent) authFailedPermanent = true
                 }
 
                 is SaleSyncAck.BusinessMismatch -> {
@@ -584,12 +591,19 @@ class RoomOwnerSyncCoordinator(
           }
 
           if (authFailedReason != null) {
-            val expiredPairing = currentSnapshot.pairingRecord?.copy(
-              expiresAtEpochMs = clockMs(),
-            )
+            // Preserve long-term persistent pairing on transient 401 session expiry / clock skew.
+            // Only expire/revoke pairing on explicit permanent revocation or identity invalidation.
+            val nextPairing = if (authFailedPermanent) {
+              currentSnapshot.pairingRecord?.copy(
+                expiresAtEpochMs = clockMs(),
+                isRevoked = true,
+              )
+            } else {
+              currentSnapshot.pairingRecord
+            }
             saveSnapshot(
               currentSnapshot.copy(
-                pairingRecord = expiredPairing,
+                pairingRecord = nextPairing,
                 syncMetadata = currentSnapshot.syncMetadata.copy(
                   lastSyncAttemptEpochMs = clockMs(),
                   lastSyncErrorSummary = authFailedReason,
@@ -695,6 +709,15 @@ class RoomOwnerSyncCoordinator(
                   true,
                   "Committed catalog snapshot: products=${payload.products.size}, categories=${payload.categories.size}, finComplete=${financialConfig?.isCompleteForCheckout}",
                 )
+                // Best-effort product image sync: never rolls back or fails the catalog commit.
+                if (productImageStorage != null && payload.productImageDescriptors.isNotEmpty()) {
+                  syncProductImagesBestEffort(
+                    businessId = verifiedBusinessId,
+                    descriptors = payload.productImageDescriptors,
+                    storage = productImageStorage,
+                    serverTimestampEpochMs = payload.serverTimestampEpochMs,
+                  )
+                }
               } catch (dbErr: Exception) {
                 if (savedNewFinancialConfig && financialConfigStorage != null) {
                   runCatching {
@@ -730,9 +753,17 @@ class RoomOwnerSyncCoordinator(
 
             is CatalogSyncResult.AuthFailed -> {
               val msg = sanitizeErrorSummary(catalogResult.reason, "Owner authentication expired.")
+              val nextPairing = if (catalogResult.isPermanent) {
+                currentSnapshot.pairingRecord?.copy(
+                  expiresAtEpochMs = clockMs(),
+                  isRevoked = true,
+                )
+              } else {
+                currentSnapshot.pairingRecord
+              }
               saveSnapshot(
                 currentSnapshot.copy(
-                  pairingRecord = currentSnapshot.pairingRecord?.copy(expiresAtEpochMs = clockMs()),
+                  pairingRecord = nextPairing,
                   syncMetadata = currentSnapshot.syncMetadata.copy(
                     lastSyncAttemptEpochMs = clockMs(),
                     lastSyncErrorSummary = msg,
@@ -844,6 +875,97 @@ class RoomOwnerSyncCoordinator(
   private fun saveSnapshot(snapshot: OwnerPairingSnapshot) {
     pairingStorage.save(snapshot)
     snapshotFlow.value = snapshot
+  }
+
+  private suspend fun syncProductImagesBestEffort(
+    businessId: String,
+    descriptors: List<ProductImageDescriptor>,
+    storage: ProductImageStorage,
+    serverTimestampEpochMs: Long,
+  ) {
+    val existingPaths = runCatching { catalogRepository.getProductImagePaths(businessId) }
+      .getOrDefault(emptyMap())
+    var downloaded = 0
+    var removed = 0
+    var failed = 0
+    var unsupported = false
+
+    for (descriptor in descriptors) {
+      if (!BusinessIdentityVerifier.verifyRecordBelongsToBusiness(businessId, descriptor.businessId)) {
+        continue
+      }
+      val previousPath = existingPaths[descriptor.productId]
+      if (descriptor.removed) {
+        if (!previousPath.isNullOrBlank()) {
+          storage.removeImageFile(previousPath)
+        }
+        runCatching {
+          catalogRepository.updateProductImageLocalPath(
+            businessId = businessId,
+            productId = descriptor.productId,
+            imageLocalPath = null,
+            updatedAtEpochMs = serverTimestampEpochMs,
+          )
+        }
+        removed++
+        continue
+      }
+      if (!descriptor.hasDownloadableImage || unsupported) continue
+      if (storage.isLocalImageCurrent(previousPath, descriptor.sha256, descriptor.sizeBytes)) {
+        continue
+      }
+      when (val result = runCatching { syncTransport.downloadProductImage(businessId, descriptor) }.getOrNull()) {
+        is ProductImageDownloadResult.Success -> {
+          val saveRes = storage.saveValidatedImage(
+            businessId = businessId,
+            productId = descriptor.productId,
+            bytes = result.bytes,
+            declaredMimeType = result.mimeType ?: descriptor.mimeType,
+            expectedSha256 = result.sha256 ?: descriptor.sha256,
+            expectedSizeBytes = descriptor.sizeBytes,
+            previousLocalPath = previousPath,
+          )
+          if (saveRes is ProductImageSaveResult.Saved) {
+            runCatching {
+              catalogRepository.updateProductImageLocalPath(
+                businessId = businessId,
+                productId = descriptor.productId,
+                imageLocalPath = saveRes.absolutePath,
+                updatedAtEpochMs = serverTimestampEpochMs,
+              )
+            }
+            downloaded++
+          } else {
+            failed++
+          }
+        }
+        is ProductImageDownloadResult.UnsupportedByOwner -> {
+          unsupported = true
+        }
+        is ProductImageDownloadResult.NotFound -> {
+          failed++
+        }
+        is ProductImageDownloadResult.Rejected,
+        is ProductImageDownloadResult.TransientFailure,
+        is ProductImageDownloadResult.AuthFailed,
+        null,
+        -> {
+          failed++
+        }
+      }
+    }
+
+    if (downloaded > 0 || removed > 0 || failed > 0 || unsupported) {
+      diagnostics.record(
+        com.example.data.sync.v2.SyncDiagnosticStage.UI_REFRESH_COMPLETE,
+        failed == 0 && !unsupported,
+        if (unsupported) {
+          "Product image sync skipped (Owner endpoint not available yet)."
+        } else {
+          "Product images synced: downloaded=$downloaded, removed=$removed, failed=$failed"
+        },
+      )
+    }
   }
 
   private fun sanitizeErrorSummary(raw: String, fallback: String): String {

@@ -44,13 +44,20 @@ class CacheHygieneManager(
   private var trimEventCount: Long = 0L
   private var invalidationCount: Long = 0L
   private var lastTempCleanupDeleted: Int = 0
+  @Volatile
   private var lastTrimEpochMs: Long? = null
+  @Volatile
+  private var onClearImageCachesCallback: (() -> Unit)? = null
 
   private val _metrics = MutableStateFlow(CacheHygieneMetrics(maxBytes = maxBytes))
   val metrics: StateFlow<CacheHygieneMetrics> = _metrics.asStateFlow()
 
   fun configureCacheDirsProvider(provider: () -> List<File>) {
     cacheDirsProvider = provider
+  }
+
+  fun configureImageCacheClearCallback(callback: (() -> Unit)?) {
+    onClearImageCachesCallback = callback
   }
 
   fun put(key: String, payloadBytes: Long, tag: String = TAG_GENERAL) {
@@ -113,6 +120,7 @@ class CacheHygieneManager(
         level >= ComponentCallbacks2.TRIM_MEMORY_MODERATE -> {
           // TRIM_MEMORY_MODERATE (60) and TRIM_MEMORY_COMPLETE (80)
           clearAllLocked()
+          onClearImageCachesCallback?.invoke()
         }
         level >= ComponentCallbacks2.TRIM_MEMORY_BACKGROUND ||
           level == ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL -> {
@@ -136,6 +144,7 @@ class CacheHygieneManager(
       clearAllLocked()
       publishMetricsLocked()
     }
+    onClearImageCachesCallback?.invoke()
     cleanupStaleCacheFiles(maxAgeMs = LOW_MEMORY_TEMP_MAX_AGE_MS)
   }
 

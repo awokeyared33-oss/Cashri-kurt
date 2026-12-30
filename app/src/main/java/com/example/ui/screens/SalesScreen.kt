@@ -46,7 +46,10 @@ import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -58,7 +61,9 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.R
 import com.example.domain.catalog.CatalogProduct
-import com.example.domain.catalog.CatalogSyncStatus
+import com.example.domain.catalog.MoneyFormatter
+import com.example.domain.receipt.ReceiptDocument
+import com.example.domain.sync.OwnerLiveConnectionState
 import com.example.ui.components.KJCategoryChip
 import com.example.ui.components.KJCompactTopBar
 import com.example.ui.components.KJEmptyState
@@ -67,6 +72,7 @@ import com.example.ui.components.KJLoadingIndicator
 import com.example.ui.components.KJPrimaryButton
 import com.example.ui.components.KJProductCard
 import com.example.ui.components.KJProductPreviewDialog
+import com.example.ui.components.KJReceiptPreviewDialog
 import com.example.ui.components.KJSearchField
 import com.example.ui.components.KJStatusIndicator
 import com.example.ui.components.KJStatusTone
@@ -107,35 +113,83 @@ fun SalesScreen(
   onLoadDebugSamples: () -> Unit = {},
   onClearDebugSamples: () -> Unit = {},
   onOpenProductDetails: ((CatalogProduct) -> Unit)? = null,
+  onQuickSellQuantityChange: ((Int) -> Unit)? = null,
+  onQuickSellCashInputChange: ((String) -> Unit)? = null,
+  onQuickSellSubmit: (() -> Unit)? = null,
+  onShareReceipt: ((ReceiptDocument) -> Unit)? = null,
 ) {
   val resources = LocalResources.current
   val snackbarHostState = remember { SnackbarHostState() }
+  var lastCompletedReceipt by remember { mutableStateOf<ReceiptDocument?>(null) }
   val formattedDate = remember {
     SimpleDateFormat("MMM d, yyyy", Locale.getDefault()).format(Date())
   }
 
   LaunchedEffect(feedbackEvents, resources) {
     feedbackEvents.collect { event ->
-      val message = when (event) {
-        is SalesFeedbackEvent.ProductAdded -> resources.getString(
-          R.string.product_added_feedback,
-          event.productName,
-          event.newQuantity,
-        )
-        is SalesFeedbackEvent.ProductUnavailable -> resources.getString(
-          R.string.product_unavailable_feedback,
-          event.productName,
-        )
-        SalesFeedbackEvent.BusinessMismatch -> resources.getString(
-          R.string.sales_error_message,
-        )
+      when (event) {
+        is SalesFeedbackEvent.ProductAdded -> {
+          snackbarHostState.currentSnackbarData?.dismiss()
+          snackbarHostState.showSnackbar(
+            message = resources.getString(
+              R.string.product_added_feedback,
+              event.productName,
+              event.newQuantity,
+            ),
+            duration = SnackbarDuration.Short,
+          )
+        }
+        is SalesFeedbackEvent.ProductUnavailable -> {
+          snackbarHostState.currentSnackbarData?.dismiss()
+          snackbarHostState.showSnackbar(
+            message = resources.getString(
+              R.string.product_unavailable_feedback,
+              event.productName,
+            ),
+            duration = SnackbarDuration.Short,
+          )
+        }
+        is SalesFeedbackEvent.QuickSaleCompleted -> {
+          val msg = if (event.wasDuplicate) {
+            resources.getString(R.string.quick_sell_completed_duplicate, event.productName)
+          } else {
+            resources.getString(
+              R.string.quick_sell_completed_feedback,
+              event.quantity,
+              event.productName,
+              MoneyFormatter.formatMinorUnits(event.sale.grandTotalMinor),
+              event.sale.currencyConfig.code,
+            )
+          }
+          snackbarHostState.currentSnackbarData?.dismiss()
+          val result = snackbarHostState.showSnackbar(
+            message = msg,
+            actionLabel = resources.getString(R.string.quick_sell_view_receipt_action),
+            duration = SnackbarDuration.Short,
+          )
+          if (result == androidx.compose.material3.SnackbarResult.ActionPerformed) {
+            lastCompletedReceipt = event.receipt
+          }
+        }
+        SalesFeedbackEvent.BusinessMismatch -> {
+          snackbarHostState.currentSnackbarData?.dismiss()
+          snackbarHostState.showSnackbar(
+            message = resources.getString(R.string.sales_error_message),
+            duration = SnackbarDuration.Short,
+          )
+        }
       }
-      snackbarHostState.currentSnackbarData?.dismiss()
-      snackbarHostState.showSnackbar(
-        message = message,
-        duration = SnackbarDuration.Short,
-      )
     }
+  }
+
+  lastCompletedReceipt?.let { receipt ->
+    KJReceiptPreviewDialog(
+      receipt = receipt,
+      onDismiss = { lastCompletedReceipt = null },
+      onPrint = {},
+      onShare = { onShareReceipt?.invoke(receipt) },
+      isPrinting = false,
+    )
   }
 
   uiState.previewProduct?.let { preview ->
@@ -144,6 +198,20 @@ fun SalesScreen(
       onAddToCart = onAddToCart,
       onDismiss = onDismissProductPreview,
       onViewFullDetails = onOpenProductDetails,
+      quickSellEnabled = uiState.quickSellEnabled,
+      quickSellQuantity = uiState.quickSellQuantity,
+      quickSellFormattedTotal = uiState.quickSellFormattedTotal,
+      quickSellCurrencySymbol = uiState.quickSellCurrencySymbol,
+      quickSellCashInput = uiState.quickSellCashInput,
+      quickSellFormattedChange = uiState.quickSellFormattedChange,
+      quickSellChangePositive = uiState.quickSellChangeDueMinor > 0L,
+      quickSellIsConfigComplete = uiState.quickSellIsConfigComplete,
+      isQuickSellSubmitting = uiState.isQuickSellSubmitting,
+      quickSellError = uiState.quickSellError,
+      canSubmitQuickSell = uiState.canSubmitQuickSell,
+      onQuickSellQuantityChange = onQuickSellQuantityChange,
+      onQuickSellCashInputChange = onQuickSellCashInputChange,
+      onQuickSellSubmit = onQuickSellSubmit,
     )
   }
 
@@ -208,11 +276,20 @@ fun SalesScreen(
     }
   }
 
-  val isConnected = uiState.syncStatus == CatalogSyncStatus.SYNCED
-  val statusLabel = if (isConnected) {
-    stringResource(R.string.login_status_connected)
+  val isConnected = uiState.liveConnectionState == OwnerLiveConnectionState.CONNECTED
+  val baseStatusLabel = when (uiState.liveConnectionState) {
+    OwnerLiveConnectionState.CONNECTED -> stringResource(R.string.live_conn_connected)
+    OwnerLiveConnectionState.CONNECTING -> stringResource(R.string.live_conn_connecting)
+    OwnerLiveConnectionState.TEMPORARILY_DISCONNECTED -> stringResource(R.string.live_conn_temp_disconnected)
+    OwnerLiveConnectionState.RECONNECTING -> stringResource(R.string.live_conn_reconnecting)
+    OwnerLiveConnectionState.PAIRING_REQUIRED -> stringResource(R.string.live_conn_pairing_required)
+    OwnerLiveConnectionState.AUTHENTICATION_FAILED -> stringResource(R.string.live_conn_auth_failed)
+    OwnerLiveConnectionState.NETWORK_UNAVAILABLE -> stringResource(R.string.live_conn_network_unavailable)
+  }
+  val statusLabel = if (uiState.pendingSyncCount > 0) {
+    "$baseStatusLabel • ${stringResource(R.string.sync_pending_badge_compact, uiState.pendingSyncCount)}"
   } else {
-    stringResource(R.string.sales_offline_browsing_badge)
+    baseStatusLabel
   }
 
   val txCountText = when (uiState.summary.transactionCount) {
@@ -510,15 +587,12 @@ fun SalesScreen(
         .testTag("sales_feedback_snackbar"),
     ) { data ->
       Snackbar(
+        snackbarData = data,
         containerColor = KJColors.DeepNavy,
         contentColor = KJColors.White,
+        actionColor = KJColors.LightBlue,
         shape = RoundedCornerShape(KJCornerRadius.Input),
-      ) {
-        Text(
-          text = data.visuals.message,
-          style = MaterialTheme.typography.labelLarge.copy(color = KJColors.White),
-        )
-      }
+      )
     }
   }
 }

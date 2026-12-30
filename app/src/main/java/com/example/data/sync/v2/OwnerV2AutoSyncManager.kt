@@ -3,12 +3,17 @@ package com.example.data.sync.v2
 import com.example.data.sync.OwnerSyncCoordinator
 import com.example.domain.auth.CashierSession
 import com.example.domain.auth.SessionSource
+import com.example.domain.sync.OwnerLiveConnectionState
 import com.example.domain.sync.SyncRunResult
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
@@ -18,12 +23,16 @@ import kotlin.random.Random
  * Lifecycle-aware, battery-friendly automatic reconnection & two-way sync orchestrator.
  *
  * Guarantees:
- * - Single serialized in-flight job (zero duplicate concurrent sync runs).
+ * - Single serialized in-flight sync job (zero duplicate concurrent sync runs).
+ * - Exposes truthful real-time [liveState] across all 7 [OwnerLiveConnectionState] values
+ *   (never reports CONNECTED solely from a cached pairing record).
  * - Invalidates only stale cached transport session state on network switch/loss; never wipes
  *   pinned Owner identity, businessId, or device approval.
- * - Bounded exponential backoff with jitter on transient failures (max 5 attempts per outage).
- * - Zero continuous polling loops and zero unnecessary foreground services.
- * - Stops immediately on auth expiration, revocation, business mismatch, or debug preview sessions.
+ * - Fast bounded exponential backoff with jitter on transient outages, plus lightweight
+ *   foreground periodic reconciliation so late Owner startup / hotspot restarts reconnect
+ *   automatically without pressing Sync Now.
+ * - Zero background polling when stopped or when local network is absent.
+ * - Stops immediately on revocation, permanent auth failure, business mismatch, or debug session.
  */
 class OwnerV2AutoSyncManager(
   private val scope: CoroutineScope,
@@ -38,22 +47,64 @@ class OwnerV2AutoSyncManager(
   private val baseBackoffMs: Long = DEFAULT_BASE_BACKOFF_MS,
   private val maxBackoffMs: Long = DEFAULT_MAX_BACKOFF_MS,
   private val minForegroundIntervalMs: Long = DEFAULT_MIN_FOREGROUND_INTERVAL_MS,
+  private val foregroundPollIntervalMs: Long = DEFAULT_FOREGROUND_POLL_INTERVAL_MS,
   private val jitterFactorProvider: () -> Double = { Random.nextDouble(0.8, 1.2) },
   private val delayFn: suspend (Long) -> Unit = { delay(it) },
+  private val pollDelayFn: suspend (Long) -> Unit = { delay(it) },
 ) {
   private val jobLock = Any()
   private val running = AtomicBoolean(false)
   private val reconnectRequested = AtomicBoolean(false)
   private val retryAttempt = AtomicInteger(0)
   private var activeJob: Job? = null
+  private var periodicJob: Job? = null
+
   @Volatile
   private var lastAttemptEpochMs: Long = 0L
+
+  @Volatile
+  private var isForegrounded: Boolean = false
+
+  @Volatile
+  private var isNetworkAvailable: Boolean = true
+
+  @Volatile
+  private var hasConfirmedLiveConnection: Boolean = false
+
+  private val _liveState = MutableStateFlow(resolveIdleLiveState())
+  val liveState: StateFlow<OwnerLiveConnectionState> = _liveState.asStateFlow()
+
+  private val _isSyncing = MutableStateFlow(false)
+  val isSyncing: StateFlow<Boolean> = _isSyncing.asStateFlow()
+
+  private val _lastSuccessfulSyncEpochMs = MutableStateFlow<Long?>(null)
+  val lastSuccessfulSyncEpochMs: StateFlow<Long?> = _lastSuccessfulSyncEpochMs.asStateFlow()
+
+  private val _lastErrorMessage = MutableStateFlow<String?>(null)
+  val lastErrorMessage: StateFlow<String?> = _lastErrorMessage.asStateFlow()
+
+  /**
+   * Re-evaluates live connection state after pairing, unpairing, login, or logout without
+   * falsely claiming [OwnerLiveConnectionState.CONNECTED].
+   */
+  fun refreshLiveStateFromStore() {
+    if (running.get()) return
+    val current = _liveState.value
+    val next = resolveIdleLiveState(preserveAuthFailure = current == OwnerLiveConnectionState.AUTHENTICATION_FAILED)
+    if (next == OwnerLiveConnectionState.PAIRING_REQUIRED) {
+      hasConfirmedLiveConnection = false
+      _lastErrorMessage.value = null
+    }
+    _liveState.value = next
+  }
 
   /**
    * Called when Wi-Fi / LAN becomes available or switches networks (hotspot <-> router).
    * Invalidates stale session cache only, resets outage retry counter, and launches one sync.
    */
   fun onNetworkChanged() {
+    isNetworkAvailable = true
+    hasConfirmedLiveConnection = false
     onInvalidateCachedSession()
     retryAttempt.set(0)
     diagnostics.record(
@@ -61,21 +112,36 @@ class OwnerV2AutoSyncManager(
       true,
       "Local network changed; invalidated cached session and scheduled auto-sync.",
     )
+    if (currentEligibleSession() == null) {
+      _liveState.value = resolveIdleLiveState()
+      return
+    }
+    _liveState.value = OwnerLiveConnectionState.RECONNECTING
     if (running.get()) {
       reconnectRequested.set(true)
       return
     }
     cancelScheduledJobOnly()
     triggerSingleSync(forceImmediate = true)
+    if (isForegrounded) {
+      ensurePeriodicForegroundLoop()
+    }
   }
 
   /**
    * Called when the active local Wi-Fi / Ethernet network disconnects.
    */
   fun onNetworkLost() {
+    isNetworkAvailable = false
+    hasConfirmedLiveConnection = false
     onInvalidateCachedSession()
     reconnectRequested.set(false)
     cancelPendingRetries()
+    _liveState.value = if (hasApprovedPairing()) {
+      OwnerLiveConnectionState.NETWORK_UNAVAILABLE
+    } else {
+      resolveIdleLiveState()
+    }
     diagnostics.record(
       SyncDiagnosticStage.DEVICE_SESSION_STATE,
       false,
@@ -85,9 +151,19 @@ class OwnerV2AutoSyncManager(
 
   /**
    * Called on Activity start/resume to resume pending uploads & catalog pull after app restart
-   * or background return without spamming on rapid lifecycle flaps.
+   * or background return, and to keep lightweight foreground periodic reconciliation running.
    */
   fun onAppForegrounded() {
+    isForegrounded = true
+    if (currentEligibleSession() == null) {
+      _liveState.value = resolveIdleLiveState()
+      return
+    }
+    if (!isNetworkAvailable) {
+      _liveState.value = OwnerLiveConnectionState.NETWORK_UNAVAILABLE
+      return
+    }
+    ensurePeriodicForegroundLoop()
     val now = clockMs()
     if (lastAttemptEpochMs > 0L && now - lastAttemptEpochMs < minForegroundIntervalMs) {
       return
@@ -96,10 +172,19 @@ class OwnerV2AutoSyncManager(
     triggerSingleSync(forceImmediate = true)
   }
 
+  /**
+   * Called when the app moves to background (`onStop`) to cancel active retries and periodic polling.
+   */
   fun cancelPendingRetries() {
+    isForegrounded = false
     synchronized(jobLock) {
       activeJob?.cancel()
       activeJob = null
+      periodicJob?.cancel()
+      periodicJob = null
+    }
+    if (!running.get()) {
+      _isSyncing.value = false
     }
   }
 
@@ -112,8 +197,48 @@ class OwnerV2AutoSyncManager(
     }
   }
 
+  private fun ensurePeriodicForegroundLoop() {
+    if (foregroundPollIntervalMs <= 0L) return
+    synchronized(jobLock) {
+      if (periodicJob?.isActive == true) return
+      periodicJob = scope.launch(dispatcher) {
+        while (isActive && isForegrounded) {
+          pollDelayFn(foregroundPollIntervalMs)
+          if (!isActive || !isForegrounded) break
+          if (!isNetworkAvailable) {
+            _liveState.value = if (hasApprovedPairing()) {
+              OwnerLiveConnectionState.NETWORK_UNAVAILABLE
+            } else {
+              resolveIdleLiveState()
+            }
+            continue
+          }
+          val cfg = identityStore.loadConfig()
+          if (!cfg.hasPinnedOwner || cfg.deviceStatus != OwnerV2DeviceStatus.APPROVED) {
+            _liveState.value = resolveIdleLiveState()
+            break
+          }
+          if (currentEligibleSession() == null) {
+            _liveState.value = resolveIdleLiveState()
+            continue
+          }
+          if (!running.get()) {
+            triggerSingleSync(forceImmediate = false)
+          }
+        }
+      }
+    }
+  }
+
   fun triggerSingleSync(forceImmediate: Boolean = false) {
-    if (currentEligibleSession() == null) return
+    if (currentEligibleSession() == null) {
+      _liveState.value = resolveIdleLiveState()
+      return
+    }
+    if (!isNetworkAvailable && !forceImmediate) {
+      _liveState.value = OwnerLiveConnectionState.NETWORK_UNAVAILABLE
+      return
+    }
     synchronized(jobLock) {
       if (running.get()) return
       if (!forceImmediate && activeJob?.isActive == true) return
@@ -124,12 +249,73 @@ class OwnerV2AutoSyncManager(
     }
   }
 
+  /**
+   * Allows manual sync callers (e.g., SyncViewModel) to mirror an explicit completed sync result
+   * into the shared live connection state immediately.
+   */
+  fun recordManualSyncResult(result: SyncRunResult) {
+    when (result) {
+      is SyncRunResult.Completed -> {
+        hasConfirmedLiveConnection = true
+        retryAttempt.set(0)
+        _lastSuccessfulSyncEpochMs.value = result.syncedAtEpochMs
+        _lastErrorMessage.value = null
+        _liveState.value = OwnerLiveConnectionState.CONNECTED
+      }
+      is SyncRunResult.AuthRequired,
+      is SyncRunResult.BusinessVerificationFailed,
+      -> {
+        hasConfirmedLiveConnection = false
+        _lastErrorMessage.value = when (result) {
+          is SyncRunResult.AuthRequired -> result.reason
+          is SyncRunResult.BusinessVerificationFailed -> result.reason
+          else -> null
+        }
+        _liveState.value = if (hasApprovedPairing()) {
+          OwnerLiveConnectionState.AUTHENTICATION_FAILED
+        } else {
+          OwnerLiveConnectionState.PAIRING_REQUIRED
+        }
+      }
+      is SyncRunResult.PartialFailure -> {
+        hasConfirmedLiveConnection = false
+        _lastErrorMessage.value = result.message
+        _liveState.value = if (isNetworkAvailable) {
+          OwnerLiveConnectionState.TEMPORARILY_DISCONNECTED
+        } else {
+          OwnerLiveConnectionState.NETWORK_UNAVAILABLE
+        }
+      }
+      is SyncRunResult.Unavailable -> {
+        hasConfirmedLiveConnection = false
+        _lastErrorMessage.value = result.reason
+        _liveState.value = resolveIdleLiveState()
+      }
+      is SyncRunResult.BlockedDebugSession -> {
+        hasConfirmedLiveConnection = false
+        _liveState.value = OwnerLiveConnectionState.PAIRING_REQUIRED
+      }
+      SyncRunResult.AlreadyRunning -> Unit
+    }
+  }
+
   private suspend fun executeWithBoundedBackoff() {
     if (!running.compareAndSet(false, true)) return
+    _isSyncing.value = true
     try {
       while (true) {
         reconnectRequested.set(false)
-        val activeSession = currentEligibleSession() ?: break
+        val activeSession = currentEligibleSession()
+        if (activeSession == null) {
+          hasConfirmedLiveConnection = false
+          _liveState.value = resolveIdleLiveState()
+          break
+        }
+        _liveState.value = if (hasConfirmedLiveConnection || retryAttempt.get() == 0) {
+          OwnerLiveConnectionState.CONNECTING
+        } else {
+          OwnerLiveConnectionState.RECONNECTING
+        }
         lastAttemptEpochMs = clockMs()
         val result = runCatching {
           syncCoordinator.retryFailed(activeSession)
@@ -150,14 +336,37 @@ class OwnerV2AutoSyncManager(
         when (result) {
           is SyncRunResult.Completed -> {
             retryAttempt.set(0)
+            hasConfirmedLiveConnection = true
+            _lastSuccessfulSyncEpochMs.value = result.syncedAtEpochMs
+            _lastErrorMessage.value = null
+            _liveState.value = OwnerLiveConnectionState.CONNECTED
             break
           }
 
-          is SyncRunResult.AuthRequired,
-          is SyncRunResult.BusinessVerificationFailed,
-          is SyncRunResult.BlockedDebugSession,
-          -> {
+          is SyncRunResult.AuthRequired -> {
             retryAttempt.set(0)
+            hasConfirmedLiveConnection = false
+            _lastErrorMessage.value = result.reason
+            _liveState.value = if (hasApprovedPairing()) {
+              OwnerLiveConnectionState.AUTHENTICATION_FAILED
+            } else {
+              OwnerLiveConnectionState.PAIRING_REQUIRED
+            }
+            break
+          }
+
+          is SyncRunResult.BusinessVerificationFailed -> {
+            retryAttempt.set(0)
+            hasConfirmedLiveConnection = false
+            _lastErrorMessage.value = result.reason
+            _liveState.value = OwnerLiveConnectionState.AUTHENTICATION_FAILED
+            break
+          }
+
+          is SyncRunResult.BlockedDebugSession -> {
+            retryAttempt.set(0)
+            hasConfirmedLiveConnection = false
+            _liveState.value = OwnerLiveConnectionState.PAIRING_REQUIRED
             break
           }
 
@@ -166,23 +375,41 @@ class OwnerV2AutoSyncManager(
           is SyncRunResult.Unavailable,
           is SyncRunResult.PartialFailure,
           -> {
+            hasConfirmedLiveConnection = false
+            val errorMsg = when (result) {
+              is SyncRunResult.Unavailable -> result.reason
+              is SyncRunResult.PartialFailure -> result.message
+              else -> null
+            }
+            _lastErrorMessage.value = errorMsg
+
             // Stop retrying if Owner pairing was revoked/unpaired while running.
-            if (currentEligibleSession() == null) break
+            if (currentEligibleSession() == null) {
+              _liveState.value = resolveIdleLiveState()
+              break
+            }
             // Do not spin endlessly on permanent owner rejections with 0 transient failures.
             if (result is SyncRunResult.PartialFailure && result.failedCount == 0 && result.rejectedCount > 0) {
               retryAttempt.set(0)
+              _liveState.value = OwnerLiveConnectionState.TEMPORARILY_DISCONNECTED
+              break
+            }
+            if (!isNetworkAvailable) {
+              _liveState.value = OwnerLiveConnectionState.NETWORK_UNAVAILABLE
               break
             }
             val attempt = retryAttempt.incrementAndGet()
             if (attempt > maxRetryAttempts) {
+              _liveState.value = OwnerLiveConnectionState.TEMPORARILY_DISCONNECTED
               diagnostics.record(
                 SyncDiagnosticStage.UI_REFRESH_COMPLETE,
                 false,
-                "Auto-sync stopped after $maxRetryAttempts bounded retries.",
+                "Fast retry window exhausted ($maxRetryAttempts attempts); foreground periodic reconciliation will keep checking.",
               )
               break
             }
             val delayMs = computeBackoffWithJitterMs(attempt)
+            _liveState.value = OwnerLiveConnectionState.RECONNECTING
             diagnostics.record(
               SyncDiagnosticStage.TCP_HTTP_CONNECT,
               false,
@@ -193,7 +420,37 @@ class OwnerV2AutoSyncManager(
         }
       }
     } finally {
+      _isSyncing.value = false
       running.set(false)
+    }
+  }
+
+  private fun hasApprovedPairing(): Boolean {
+    val cfg = identityStore.loadConfig()
+    return cfg.hasPinnedOwner && cfg.deviceStatus == OwnerV2DeviceStatus.APPROVED
+  }
+
+  private fun resolveIdleLiveState(preserveAuthFailure: Boolean = false): OwnerLiveConnectionState {
+    val active = sessionProvider()
+    if (active == null || active.source != SessionSource.OWNER_AUTHENTICATED || active.businessId.isNullOrBlank()) {
+      return OwnerLiveConnectionState.PAIRING_REQUIRED
+    }
+    val cfg = identityStore.loadConfig()
+    return when {
+      !cfg.hasPinnedOwner || cfg.deviceStatus == OwnerV2DeviceStatus.NOT_PAIRED ->
+        OwnerLiveConnectionState.PAIRING_REQUIRED
+      cfg.deviceStatus == OwnerV2DeviceStatus.REVOKED ->
+        OwnerLiveConnectionState.AUTHENTICATION_FAILED
+      cfg.deviceStatus == OwnerV2DeviceStatus.PENDING_APPROVAL ->
+        OwnerLiveConnectionState.PAIRING_REQUIRED
+      preserveAuthFailure ->
+        OwnerLiveConnectionState.AUTHENTICATION_FAILED
+      !isNetworkAvailable ->
+        OwnerLiveConnectionState.NETWORK_UNAVAILABLE
+      hasConfirmedLiveConnection ->
+        OwnerLiveConnectionState.CONNECTED
+      else ->
+        OwnerLiveConnectionState.TEMPORARILY_DISCONNECTED
     }
   }
 
@@ -221,5 +478,6 @@ class OwnerV2AutoSyncManager(
     const val DEFAULT_BASE_BACKOFF_MS = 5_000L
     const val DEFAULT_MAX_BACKOFF_MS = 80_000L
     const val DEFAULT_MIN_FOREGROUND_INTERVAL_MS = 10_000L
+    const val DEFAULT_FOREGROUND_POLL_INTERVAL_MS = 30_000L
   }
 }

@@ -16,6 +16,7 @@ import com.example.domain.sync.BusinessVerificationStatus
 import com.example.domain.sync.CatalogSyncDisplayState
 import com.example.domain.sync.OwnerAuthStatus
 import com.example.domain.sync.OwnerConnectionStatus
+import com.example.domain.sync.OwnerLiveConnectionState
 import com.example.domain.sync.OwnerPairingResult
 import com.example.domain.sync.OwnerPairingSnapshot
 import com.example.domain.sync.SyncCountsSnapshot
@@ -29,6 +30,8 @@ import kotlinx.coroutines.launch
 
 data class SyncUiState(
   val connectionStatus: OwnerConnectionStatus = OwnerConnectionStatus.NOT_CONNECTED,
+  val liveConnectionState: OwnerLiveConnectionState = OwnerLiveConnectionState.PAIRING_REQUIRED,
+  val hasLiveConnectionFeed: Boolean = false,
   val verificationStatus: BusinessVerificationStatus = BusinessVerificationStatus.UNVERIFIED,
   val authStatus: OwnerAuthStatus = OwnerAuthStatus.UNCONFIGURED,
   val catalogSyncState: CatalogSyncDisplayState = CatalogSyncDisplayState.UNAVAILABLE,
@@ -66,9 +69,15 @@ data class SyncUiState(
   val canSyncNow: Boolean
     get() = isSyncContractConfigured &&
       !isDebugPreviewSession &&
-      connectionStatus == OwnerConnectionStatus.CONNECTED &&
+      verificationStatus == BusinessVerificationStatus.VERIFIED &&
       ownerDeviceStatus != OwnerV2DeviceStatus.PENDING_APPROVAL &&
       ownerDeviceStatus != OwnerV2DeviceStatus.REVOKED &&
+      (
+        connectionStatus == OwnerConnectionStatus.CONNECTED ||
+          (hasLiveConnectionFeed &&
+            liveConnectionState != OwnerLiveConnectionState.PAIRING_REQUIRED &&
+            pairedBusinessId != null)
+        ) &&
       !isSyncing
 
   val canRetryFailed: Boolean
@@ -100,6 +109,9 @@ class SyncViewModel(
   private val activeSession: CashierSession?,
   private val clockMs: () -> Long = { System.currentTimeMillis() },
   private val ownerV2IdentityStore: OwnerV2IdentityStore? = null,
+  private val liveConnectionStateFlow: StateFlow<OwnerLiveConnectionState>? = null,
+  private val onManualSyncResult: ((SyncRunResult) -> Unit)? = null,
+  private val onPairingStateChanged: (() -> Unit)? = null,
 ) : ViewModel() {
 
   private val businessId = activeSession?.businessId?.trim().orEmpty()
@@ -114,6 +126,8 @@ class SyncViewModel(
       activeBusinessId = businessId.ifBlank { null },
       authStatus = resolveInitialAuthStatus(),
       catalogSyncState = resolveInitialCatalogState(lastCatalogSyncMs = null),
+      liveConnectionState = liveConnectionStateFlow?.value ?: OwnerLiveConnectionState.PAIRING_REQUIRED,
+      hasLiveConnectionFeed = liveConnectionStateFlow != null,
     ),
   )
   val uiState: StateFlow<SyncUiState> = _uiState.asStateFlow()
@@ -133,6 +147,30 @@ class SyncViewModel(
         .collect { snapshot ->
           applySnapshot(snapshot)
         }
+    }
+
+    liveConnectionStateFlow?.let { flow ->
+      viewModelScope.launch {
+        flow.collect { liveState ->
+          _uiState.update { current ->
+            val updatedConn = when {
+              current.isPairingInProgress -> OwnerConnectionStatus.PAIRING_IN_PROGRESS
+              liveState == OwnerLiveConnectionState.CONNECTED &&
+                current.verificationStatus == BusinessVerificationStatus.VERIFIED ->
+                OwnerConnectionStatus.CONNECTED
+              liveState == OwnerLiveConnectionState.AUTHENTICATION_FAILED ->
+                OwnerConnectionStatus.AUTH_EXPIRED
+              liveState == OwnerLiveConnectionState.PAIRING_REQUIRED ->
+                OwnerConnectionStatus.NOT_CONNECTED
+              else -> OwnerConnectionStatus.CONNECTION_UNAVAILABLE
+            }
+            current.copy(
+              liveConnectionState = liveState,
+              connectionStatus = updatedConn,
+            )
+          }
+        }
+      }
     }
 
     if (businessId.isNotBlank()) {
@@ -198,19 +236,18 @@ class SyncViewModel(
       else -> {
         when (val check = BusinessIdentityVerifier.verifyForSync(activeSession, record, now)) {
           is BusinessIdentityCheck.Verified -> {
-            if (!coordinator.isSyncContractConfigured) {
-              Triple(
-                OwnerConnectionStatus.CONNECTION_UNAVAILABLE,
-                BusinessVerificationStatus.VERIFIED,
-                OwnerAuthStatus.AUTHENTICATED,
-              )
-            } else {
-              Triple(
-                OwnerConnectionStatus.CONNECTED,
-                BusinessVerificationStatus.VERIFIED,
-                OwnerAuthStatus.AUTHENTICATED,
-              )
+            val live = liveConnectionStateFlow?.value
+            val resolvedStatus = when {
+              !coordinator.isSyncContractConfigured -> OwnerConnectionStatus.CONNECTION_UNAVAILABLE
+              liveConnectionStateFlow != null && live != OwnerLiveConnectionState.CONNECTED ->
+                OwnerConnectionStatus.CONNECTION_UNAVAILABLE
+              else -> OwnerConnectionStatus.CONNECTED
             }
+            Triple(
+              resolvedStatus,
+              BusinessVerificationStatus.VERIFIED,
+              OwnerAuthStatus.AUTHENTICATED,
+            )
           }
           is BusinessIdentityCheck.Rejected -> Triple(
             check.status,
@@ -233,6 +270,16 @@ class SyncViewModel(
         OwnerV2DeviceStatus.APPROVED
       else -> OwnerV2DeviceStatus.NOT_PAIRED
     }
+    val derivedLiveState = liveConnectionStateFlow?.value ?: when {
+      connStatus == OwnerConnectionStatus.CONNECTED -> OwnerLiveConnectionState.CONNECTED
+      connStatus == OwnerConnectionStatus.PAIRING_IN_PROGRESS -> OwnerLiveConnectionState.CONNECTING
+      connStatus == OwnerConnectionStatus.AUTH_EXPIRED ||
+        connStatus == OwnerConnectionStatus.BUSINESS_VERIFICATION_FAILED ||
+        connStatus == OwnerConnectionStatus.PAIRING_REJECTED ||
+        v2Status == OwnerV2DeviceStatus.REVOKED -> OwnerLiveConnectionState.AUTHENTICATION_FAILED
+      record == null || v2Status == OwnerV2DeviceStatus.PENDING_APPROVAL -> OwnerLiveConnectionState.PAIRING_REQUIRED
+      else -> OwnerLiveConnectionState.TEMPORARILY_DISCONNECTED
+    }
 
     _uiState.update { current ->
       current.copy(
@@ -241,6 +288,7 @@ class SyncViewModel(
         } else {
           connStatus
         },
+        liveConnectionState = derivedLiveState,
         verificationStatus = verStatus,
         authStatus = authStatus,
         catalogSyncState = if (current.isSyncing) {
@@ -500,6 +548,7 @@ class SyncViewModel(
         )
       }
     }
+    onPairingStateChanged?.invoke()
   }
 
   fun onRequestUnpair() {
@@ -514,8 +563,10 @@ class SyncViewModel(
     viewModelScope.launch {
       _uiState.update { it.copy(isUnpairDialogVisible = false) }
       coordinator.unpair(activeSession)
+      onPairingStateChanged?.invoke()
       _uiState.update {
         it.copy(
+          liveConnectionState = OwnerLiveConnectionState.PAIRING_REQUIRED,
           statusFeedback = "Disconnected from Owner.",
           isFeedbackError = false,
         )
@@ -555,6 +606,7 @@ class SyncViewModel(
       } else {
         coordinator.syncNow(activeSession)
       }
+      onManualSyncResult?.invoke(result)
       _uiState.update { current ->
         when (result) {
           is SyncRunResult.Completed -> {
@@ -615,6 +667,9 @@ class SyncViewModel(
     private val coordinator: OwnerSyncCoordinator,
     private val activeSession: CashierSession?,
     private val ownerV2IdentityStore: OwnerV2IdentityStore? = null,
+    private val liveConnectionStateFlow: StateFlow<OwnerLiveConnectionState>? = null,
+    private val onManualSyncResult: ((SyncRunResult) -> Unit)? = null,
+    private val onPairingStateChanged: (() -> Unit)? = null,
   ) : ViewModelProvider.Factory {
     @Suppress("UNCHECKED_CAST")
     override fun <T : ViewModel> create(modelClass: Class<T>): T =
@@ -622,6 +677,9 @@ class SyncViewModel(
         coordinator = coordinator,
         activeSession = activeSession,
         ownerV2IdentityStore = ownerV2IdentityStore,
+        liveConnectionStateFlow = liveConnectionStateFlow,
+        onManualSyncResult = onManualSyncResult,
+        onPairingStateChanged = onPairingStateChanged,
       ) as T
   }
 }

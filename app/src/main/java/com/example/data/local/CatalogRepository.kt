@@ -42,6 +42,15 @@ interface CatalogRepository {
     updatedAtEpochMs: Long = System.currentTimeMillis(),
   ) = saveCatalog(categories, products, updatedAtEpochMs)
 
+  suspend fun getProductImagePaths(businessId: String): Map<String, String> = emptyMap()
+
+  suspend fun updateProductImageLocalPath(
+    businessId: String,
+    productId: String,
+    imageLocalPath: String?,
+    updatedAtEpochMs: Long = System.currentTimeMillis(),
+  ) = Unit
+
   suspend fun clearCatalogForBusiness(businessId: String)
 }
 
@@ -126,6 +135,35 @@ class RoomCatalogRepository(
     }
   }
 
+  override suspend fun getProductImagePaths(businessId: String): Map<String, String> =
+    withContext(ioDispatcher) {
+      if (businessId.isBlank()) return@withContext emptyMap()
+      dao.getProductImagePaths(businessId)
+        .mapNotNull { ref ->
+          val p = ref.imageLocalPath?.takeIf { it.isNotBlank() } ?: return@mapNotNull null
+          ref.id to p
+        }
+        .toMap()
+    }
+
+  override suspend fun updateProductImageLocalPath(
+    businessId: String,
+    productId: String,
+    imageLocalPath: String?,
+    updatedAtEpochMs: Long,
+  ) = withContext(ioDispatcher) {
+    if (businessId.isBlank() || productId.isBlank()) return@withContext
+    recoveryGate.runWithWriteAccess {
+      dao.updateProductImageLocalPath(
+        businessId = businessId,
+        productId = productId,
+        imageLocalPath = imageLocalPath?.takeIf { it.isNotBlank() },
+        updatedAtEpochMs = updatedAtEpochMs,
+      )
+    }
+    Unit
+  }
+
   override suspend fun saveFullCatalogSnapshot(
     businessId: String,
     categories: List<CatalogCategory>,
@@ -136,9 +174,23 @@ class RoomCatalogRepository(
     val completed = recoveryGate.runWithWriteAccess {
       ensureStorageForSnapshot(categories.size, products.size)
       try {
+        val existingImagePaths = dao.getProductImagePaths(businessId)
+          .mapNotNull { ref ->
+            val p = ref.imageLocalPath?.takeIf { it.isNotBlank() } ?: return@mapNotNull null
+            ref.id to p
+          }
+          .toMap()
+        val preservedProducts = products.map { product ->
+          if (product.imageLocalPath.isNullOrBlank()) {
+            val existing = existingImagePaths[product.id]
+            if (existing != null) product.copy(imageLocalPath = existing) else product
+          } else {
+            product
+          }
+        }
         dao.saveCatalogAtomically(
           categories = categories.map { it.toEntity(updatedAtEpochMs) },
-          products = products.map { it.toEntity(updatedAtEpochMs) },
+          products = preservedProducts.map { it.toEntity(updatedAtEpochMs) },
           reconcileBusinessId = businessId,
           updatedAtEpochMs = updatedAtEpochMs,
         )

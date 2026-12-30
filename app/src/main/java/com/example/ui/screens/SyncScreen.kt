@@ -58,6 +58,7 @@ import com.example.domain.sync.BusinessVerificationStatus
 import com.example.domain.sync.CatalogSyncDisplayState
 import com.example.domain.sync.OwnerAuthStatus
 import com.example.domain.sync.OwnerConnectionStatus
+import com.example.domain.sync.OwnerLiveConnectionState
 import com.example.ui.components.KJConfirmationDialog
 import com.example.ui.components.KJDangerOutlineButton
 import com.example.ui.components.KJInfoCard
@@ -120,6 +121,17 @@ fun SyncScreen(
   val headerTone = when {
     isRevoked -> KJStatusTone.DANGER
     isPendingApproval -> KJStatusTone.WARNING
+    uiState.hasLiveConnectionFeed -> when (uiState.liveConnectionState) {
+      OwnerLiveConnectionState.CONNECTED -> KJStatusTone.SUCCESS
+      OwnerLiveConnectionState.CONNECTING,
+      OwnerLiveConnectionState.RECONNECTING,
+      -> KJStatusTone.INFO
+      OwnerLiveConnectionState.AUTHENTICATION_FAILED -> KJStatusTone.DANGER
+      OwnerLiveConnectionState.TEMPORARILY_DISCONNECTED,
+      OwnerLiveConnectionState.NETWORK_UNAVAILABLE,
+      OwnerLiveConnectionState.PAIRING_REQUIRED,
+      -> KJStatusTone.WARNING
+    }
     uiState.connectionStatus == OwnerConnectionStatus.CONNECTED -> KJStatusTone.SUCCESS
     uiState.connectionStatus == OwnerConnectionStatus.PAIRING_IN_PROGRESS -> KJStatusTone.INFO
     uiState.connectionStatus == OwnerConnectionStatus.PAIRING_REJECTED ||
@@ -132,6 +144,15 @@ fun SyncScreen(
   val headerLabel = when {
     isRevoked -> stringResource(R.string.sync_conn_revoked)
     isPendingApproval -> stringResource(R.string.sync_conn_pending_approval)
+    uiState.hasLiveConnectionFeed -> when (uiState.liveConnectionState) {
+      OwnerLiveConnectionState.CONNECTED -> stringResource(R.string.live_conn_connected)
+      OwnerLiveConnectionState.CONNECTING -> stringResource(R.string.live_conn_connecting)
+      OwnerLiveConnectionState.TEMPORARILY_DISCONNECTED -> stringResource(R.string.live_conn_temp_disconnected)
+      OwnerLiveConnectionState.RECONNECTING -> stringResource(R.string.live_conn_reconnecting)
+      OwnerLiveConnectionState.PAIRING_REQUIRED -> stringResource(R.string.live_conn_pairing_required)
+      OwnerLiveConnectionState.AUTHENTICATION_FAILED -> stringResource(R.string.live_conn_auth_failed)
+      OwnerLiveConnectionState.NETWORK_UNAVAILABLE -> stringResource(R.string.live_conn_network_unavailable)
+    }
     uiState.connectionStatus == OwnerConnectionStatus.NOT_CONNECTED -> stringResource(R.string.sync_conn_not_connected)
     uiState.connectionStatus == OwnerConnectionStatus.PAIRING_IN_PROGRESS -> stringResource(R.string.sync_conn_pairing)
     uiState.connectionStatus == OwnerConnectionStatus.CONNECTED -> stringResource(R.string.sync_conn_connected)
@@ -562,7 +583,7 @@ fun SyncScreen(
             horizontalArrangement = Arrangement.spacedBy(KJSpacing.Sm),
           ) {
             KJSecondaryButton(
-              text = stringResource(R.string.sync_action_sync_now),
+              text = stringResource(R.string.sync_action_sync_now_optional),
               onClick = onSyncNow,
               enabled = uiState.canSyncNow,
               leadingIcon = Icons.Rounded.Sync,
@@ -588,6 +609,14 @@ fun SyncScreen(
               modifier = Modifier.testTag("sync_unpair_button"),
             )
           }
+        }
+
+        if (uiState.isSyncContractConfigured && !uiState.isDebugPreviewSession) {
+          Text(
+            text = stringResource(R.string.sync_auto_enabled_note),
+            style = KJTextStyles.Metadata.copy(color = KJColors.PrimaryBlue),
+            modifier = Modifier.padding(horizontal = KJSpacing.Xs),
+          )
         }
 
         Text(

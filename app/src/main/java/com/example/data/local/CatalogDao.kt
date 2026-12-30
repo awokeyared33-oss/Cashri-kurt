@@ -13,6 +13,11 @@ data class LocalDailySalesAggregate(
   val transactionCount: Int,
 )
 
+data class LocalProductImagePathRef(
+  val id: String,
+  val imageLocalPath: String?,
+)
+
 @Dao
 interface CatalogDao {
 
@@ -161,6 +166,28 @@ interface CatalogDao {
     """,
   )
   suspend fun getActiveProductIds(businessId: String): List<String>
+
+  @Query(
+    """
+    SELECT id, imageLocalPath FROM products
+    WHERE businessId = :businessId AND imageLocalPath IS NOT NULL
+    """,
+  )
+  suspend fun getProductImagePaths(businessId: String): List<LocalProductImagePathRef>
+
+  @Query(
+    """
+    UPDATE products
+    SET imageLocalPath = :imageLocalPath, updatedAtEpochMs = :updatedAtEpochMs
+    WHERE businessId = :businessId AND id = :productId
+    """,
+  )
+  suspend fun updateProductImageLocalPath(
+    businessId: String,
+    productId: String,
+    imageLocalPath: String?,
+    updatedAtEpochMs: Long,
+  )
 
   @Query(
     """

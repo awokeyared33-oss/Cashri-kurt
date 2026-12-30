@@ -14,6 +14,8 @@ import com.example.domain.sync.OwnerPairingRequest
 import com.example.domain.sync.OwnerPairingResult
 import com.example.domain.sync.OwnerPaymentMethodCodec
 import com.example.domain.sync.OwnerSyncTransport
+import com.example.domain.sync.ProductImageDescriptor
+import com.example.domain.sync.ProductImageDownloadResult
 import com.example.domain.sync.SaleSyncAck
 import com.example.domain.sync.SaleSyncPayload
 import java.util.Locale
@@ -466,11 +468,11 @@ class LanV2OwnerSyncTransport(
       return payloads.associate { it.saleId to ack }
     }
     if (cfg.deviceStatus == OwnerV2DeviceStatus.REVOKED) {
-      val ack = SaleSyncAck.AuthFailed("Device has been revoked by Owner.")
+      val ack = SaleSyncAck.AuthFailed("Device has been revoked by Owner.", isPermanent = true)
       return payloads.associate { it.saleId to ack }
     }
     if (cfg.deviceStatus == OwnerV2DeviceStatus.PENDING_APPROVAL) {
-      val ack = SaleSyncAck.AuthFailed("Device is still awaiting Owner approval.")
+      val ack = SaleSyncAck.AuthFailed("Device is still awaiting Owner approval.", isPermanent = false)
       return payloads.associate { it.saleId to ack }
     }
 
@@ -505,10 +507,11 @@ class LanV2OwnerSyncTransport(
     // Step 2: Acquire encrypted session BEFORE reserving sequence numbers so offline retries
     // or failed handshakes never consume sequences.
     val (sessionOrNull, sessionErr) = acquireSessionWithDiscovery(cfg)
-    val session = sessionOrNull ?: when (sessionErr) {
+    var session = sessionOrNull ?: when (sessionErr) {
       is OwnerV2CallResult.AuthOrApprovalError -> {
         handleSessionAuthFailure(cfg, sessionErr)
-        val ack = SaleSyncAck.AuthFailed(sessionErr.message)
+        val isPerm = sessionErr.status == OwnerV2DeviceStatus.REVOKED
+        val ack = SaleSyncAck.AuthFailed(sessionErr.message, isPermanent = isPerm)
         for (draft in preparedDrafts) results[draft.id] = ack
         return results
       }
@@ -562,11 +565,27 @@ class LanV2OwnerSyncTransport(
       ?: "Cashier"
 
     return try {
-      val pushRes = client.pushTransactions(
+      var pushRes = client.pushTransactions(
         session = session,
         cashierName = batchCashierName,
         transactions = wireTransactions,
       )
+      // Retry once with a fresh handshake when a cached transport session returns HTTP 401 (stale/expired session).
+      if (pushRes is OwnerV2CallResult.AuthOrApprovalError &&
+        pushRes.httpCode == 401 &&
+        pushRes.status == null
+      ) {
+        if (!ownsSession) closeScopedSession() else session.close()
+        val (refreshed, _) = acquireSessionWithDiscovery(cfg)
+        if (refreshed != null) {
+          session = refreshed
+          pushRes = client.pushTransactions(
+            session = session,
+            cashierName = batchCashierName,
+            transactions = wireTransactions,
+          )
+        }
+      }
       when (pushRes) {
         is OwnerV2CallResult.Success -> {
           val resp = pushRes.value
@@ -613,7 +632,8 @@ class LanV2OwnerSyncTransport(
         is OwnerV2CallResult.AuthOrApprovalError -> {
           if (!ownsSession) closeScopedSession()
           handleSessionAuthFailure(cfg, pushRes)
-          val ack = SaleSyncAck.AuthFailed(pushRes.message)
+          val isPerm = pushRes.status == OwnerV2DeviceStatus.REVOKED
+          val ack = SaleSyncAck.AuthFailed(pushRes.message, isPermanent = isPerm)
           for (tx in wireTransactions) results[tx.id] = ack
           results
         }
@@ -668,10 +688,13 @@ class LanV2OwnerSyncTransport(
     }
 
     val (sessionOrNull, sessionErr) = acquireSessionWithDiscovery(cfg)
-    val session = sessionOrNull ?: when (sessionErr) {
+    var session = sessionOrNull ?: when (sessionErr) {
       is OwnerV2CallResult.AuthOrApprovalError -> {
         handleSessionAuthFailure(cfg, sessionErr)
-        return CatalogSyncResult.AuthFailed(sessionErr.message)
+        return CatalogSyncResult.AuthFailed(
+          reason = sessionErr.message,
+          isPermanent = sessionErr.status == OwnerV2DeviceStatus.REVOKED,
+        )
       }
       is OwnerV2CallResult.IdentityMismatch -> return CatalogSyncResult.BusinessMismatch(sessionErr.message)
       is OwnerV2CallResult.ProtocolDowngradeBlocked -> return CatalogSyncResult.Failed(sessionErr.message)
@@ -681,12 +704,28 @@ class LanV2OwnerSyncTransport(
 
     val ownsSession = synchronized(scopedLock) { scopedSession !== session }
     return try {
-      when (val res = client.fetchCatalog(session)) {
+      var res = client.fetchCatalog(session)
+      // Retry once with a fresh handshake when a cached session returns HTTP 401.
+      if (res is OwnerV2CallResult.AuthOrApprovalError &&
+        res.httpCode == 401 &&
+        res.status == null
+      ) {
+        if (!ownsSession) closeScopedSession() else session.close()
+        val (refreshed, _) = acquireSessionWithDiscovery(cfg)
+        if (refreshed != null) {
+          session = refreshed
+          res = client.fetchCatalog(session)
+        }
+      }
+      when (res) {
         is OwnerV2CallResult.Success -> mapCatalogResponse(res.value, businessId)
         is OwnerV2CallResult.AuthOrApprovalError -> {
           if (!ownsSession) closeScopedSession()
           handleSessionAuthFailure(cfg, res)
-          CatalogSyncResult.AuthFailed(res.message)
+          CatalogSyncResult.AuthFailed(
+            reason = res.message,
+            isPermanent = res.status == OwnerV2DeviceStatus.REVOKED,
+          )
         }
         is OwnerV2CallResult.IdentityMismatch -> {
           if (!ownsSession) closeScopedSession()
@@ -699,6 +738,98 @@ class LanV2OwnerSyncTransport(
         is OwnerV2CallResult.NetworkError -> {
           if (!ownsSession) closeScopedSession()
           CatalogSyncResult.Failed(res.message)
+        }
+      }
+    } finally {
+      if (ownsSession) session.close()
+    }
+  }
+
+  override suspend fun downloadProductImage(
+    businessId: String,
+    descriptor: ProductImageDescriptor,
+  ): ProductImageDownloadResult {
+    val imageId = descriptor.imageId?.trim().takeIf { !it.isNullOrEmpty() }
+      ?: return ProductImageDownloadResult.Rejected("Missing image ID.")
+    val cfg = when (val loadState = identityStore.loadConfigResult()) {
+      is IdentityLoadState.Ready -> loadState.config
+      is IdentityLoadState.TemporarilyUnavailable ->
+        return ProductImageDownloadResult.TransientFailure(loadState.reason)
+      is IdentityLoadState.PermanentlyInvalidated ->
+        return ProductImageDownloadResult.AuthFailed(loadState.reason, isPermanent = true)
+      IdentityLoadState.Empty ->
+        return ProductImageDownloadResult.UnsupportedByOwner("Owner LAN v2 pairing is not configured.")
+    }
+    if (!cfg.hasPinnedOwner || !LanV2SecureChannel.areBusinessIdsEqual(cfg.businessId, businessId)) {
+      return ProductImageDownloadResult.Rejected("Paired Owner business mismatch for image transfer.")
+    }
+    val (sessionOrNull, sessionErr) = acquireSessionWithDiscovery(cfg)
+    var session = sessionOrNull ?: when (sessionErr) {
+      is OwnerV2CallResult.AuthOrApprovalError ->
+        return ProductImageDownloadResult.AuthFailed(
+          sessionErr.message,
+          isPermanent = sessionErr.status == OwnerV2DeviceStatus.REVOKED,
+        )
+      is OwnerV2CallResult.NetworkError ->
+        return ProductImageDownloadResult.TransientFailure(sessionErr.message)
+      else ->
+        return ProductImageDownloadResult.Rejected("Unable to establish session for image download.")
+    }
+    val ownsSession = synchronized(scopedLock) { scopedSession !== session }
+    val endpoint = descriptor.endpoint?.trim()?.takeIf { it.isNotEmpty() }
+      ?: OwnerV2LanClient.ENDPOINT_PRODUCT_IMAGE
+    return try {
+      var res = client.downloadProductImage(
+        session = session,
+        productId = descriptor.productId,
+        imageId = imageId,
+        endpointPath = endpoint,
+      )
+      if (res is OwnerV2CallResult.AuthOrApprovalError && res.httpCode == 401 && res.status == null) {
+        if (!ownsSession) closeScopedSession() else session.close()
+        val (refreshed, _) = acquireSessionWithDiscovery(cfg)
+        if (refreshed != null) {
+          session = refreshed
+          res = client.downloadProductImage(
+            session = session,
+            productId = descriptor.productId,
+            imageId = imageId,
+            endpointPath = endpoint,
+          )
+        }
+      }
+      when (res) {
+        is OwnerV2CallResult.Success -> ProductImageDownloadResult.Success(
+          bytes = res.value.bytes,
+          mimeType = res.value.mimeType ?: descriptor.mimeType,
+          sha256 = res.value.sha256 ?: descriptor.sha256,
+          version = res.value.version ?: descriptor.version,
+        )
+        is OwnerV2CallResult.AuthOrApprovalError -> {
+          if (!ownsSession) closeScopedSession()
+          ProductImageDownloadResult.AuthFailed(
+            res.message,
+            isPermanent = res.status == OwnerV2DeviceStatus.REVOKED,
+          )
+        }
+        is OwnerV2CallResult.IdentityMismatch -> {
+          if (!ownsSession) closeScopedSession()
+          ProductImageDownloadResult.Rejected(res.message)
+        }
+        is OwnerV2CallResult.ProtocolDowngradeBlocked -> {
+          if (!ownsSession) closeScopedSession()
+          ProductImageDownloadResult.Rejected(res.message)
+        }
+        is OwnerV2CallResult.NetworkError -> {
+          if (!ownsSession) closeScopedSession()
+          val msg = res.message
+          when {
+            msg.contains("HTTP 404") && msg.contains("image", ignoreCase = true) && !msg.contains("endpoint", ignoreCase = true) ->
+              ProductImageDownloadResult.NotFound(msg)
+            msg.contains("HTTP 404") || msg.contains("HTTP 405") || msg.contains("HTTP 501") ->
+              ProductImageDownloadResult.UnsupportedByOwner(msg)
+            else -> ProductImageDownloadResult.TransientFailure(msg)
+          }
         }
       }
     } finally {
@@ -768,6 +899,7 @@ class LanV2OwnerSyncTransport(
 
     val seenProductIds = HashSet<String>(dto.products.size)
     val products = ArrayList<CatalogProduct>(dto.products.size)
+    val imageDescriptors = ArrayList<ProductImageDescriptor>()
     for (p in dto.products) {
       val cleanId = p.id.trim()
       if (cleanId.isEmpty() || !seenProductIds.add(cleanId)) {
@@ -807,6 +939,22 @@ class LanV2OwnerSyncTransport(
           isTaxable = isProductTaxable,
         ),
       )
+
+      if (p.imageRemoved || !p.imageId.isNullOrBlank()) {
+        imageDescriptors.add(
+          ProductImageDescriptor(
+            productId = cleanId,
+            businessId = dto.businessId,
+            imageId = p.imageId,
+            mimeType = p.imageMimeType,
+            sizeBytes = p.imageSizeBytes,
+            sha256 = p.imageSha256,
+            version = p.imageVersion,
+            endpoint = p.imageEndpoint,
+            removed = p.imageRemoved,
+          ),
+        )
+      }
     }
 
     return CatalogSyncResult.Updated(
@@ -816,6 +964,7 @@ class LanV2OwnerSyncTransport(
         products = products,
         serverTimestampEpochMs = serverTimestamp,
         financialConfig = financialConfig,
+        productImageDescriptors = imageDescriptors,
       ),
     )
   }
