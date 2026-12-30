@@ -38,7 +38,14 @@ class LanV2OwnerPairingGateway(
   override val unavailableContractReason: String? = null
 
   override suspend fun pair(request: OwnerPairingRequest): OwnerPairingResult {
-    val existing = identityStore.loadConfig()
+    val existing = when (val loadState = identityStore.loadConfigResult()) {
+      is IdentityLoadState.Ready -> loadState.config
+      IdentityLoadState.Empty -> OwnerV2ConnectionConfig()
+      is IdentityLoadState.TemporarilyUnavailable ->
+        return OwnerPairingResult.Unavailable(loadState.reason)
+      is IdentityLoadState.PermanentlyInvalidated ->
+        return OwnerPairingResult.Rejected(loadState.reason)
+    }
     val parsed = when (val p = OwnerV2QrPairing.parsePairingPayload(request.pairingPayload)) {
       is OwnerV2PairingParseResult.Invalid -> return OwnerPairingResult.Rejected(p.reason)
       is OwnerV2PairingParseResult.ConflictExistingOwner -> p
@@ -72,6 +79,7 @@ class LanV2OwnerPairingGateway(
     val deviceId = identityStore.getOrCreateDeviceId()
     // Save pinned target configuration prior to registration (token wiped after server reply).
     val nextSeq = existing.nextTxSequenceNumber.coerceAtLeast(1L)
+    val preservedPending = existing.pendingSaleSequences
     identityStore.saveConfig(
       OwnerV2ConnectionConfig(
         deviceId = deviceId,
@@ -85,6 +93,7 @@ class LanV2OwnerPairingGateway(
         lastStatusMessage = "",
         lastPairedAtEpochMs = existing.lastPairedAtEpochMs,
         nextTxSequenceNumber = nextSeq,
+        pendingSaleSequences = preservedPending,
       ),
     )
 
@@ -117,6 +126,7 @@ class LanV2OwnerPairingGateway(
             lastStatusMessage = outcome.message,
             lastPairedAtEpochMs = if (outcome.deviceStatus == OwnerV2DeviceStatus.APPROVED) now else existing.lastPairedAtEpochMs,
             nextTxSequenceNumber = nextSeq,
+            pendingSaleSequences = preservedPending,
           ),
         )
         when (outcome.deviceStatus) {
@@ -430,7 +440,21 @@ class LanV2OwnerSyncTransport(
     payloads: List<SaleSyncPayload>,
   ): Map<String, SaleSyncAck> {
     if (payloads.isEmpty()) return emptyMap()
-    val cfg = identityStore.loadConfig()
+    val cfg = when (val loadState = identityStore.loadConfigResult()) {
+      is IdentityLoadState.Ready -> loadState.config
+      IdentityLoadState.Empty -> {
+        val ack = SaleSyncAck.TransientFailure("Owner LAN v2 pairing is not configured.")
+        return payloads.associate { it.saleId to ack }
+      }
+      is IdentityLoadState.TemporarilyUnavailable -> {
+        val ack = SaleSyncAck.TransientFailure(loadState.reason)
+        return payloads.associate { it.saleId to ack }
+      }
+      is IdentityLoadState.PermanentlyInvalidated -> {
+        val ack = SaleSyncAck.AuthFailed(loadState.reason)
+        return payloads.associate { it.saleId to ack }
+      }
+    }
     if (!cfg.hasPinnedOwner) {
       val ack = SaleSyncAck.TransientFailure("Owner LAN v2 pairing is not configured.")
       return payloads.associate { it.saleId to ack }
@@ -451,13 +475,23 @@ class LanV2OwnerSyncTransport(
     }
 
     val results = LinkedHashMap<String, SaleSyncAck>(payloads.size)
-    val wireTransactions = ArrayList<CashierTransactionPushWireDto>(payloads.size)
-    val deviceId = identityStore.getOrCreateDeviceId()
+    val preparedDrafts = ArrayList<CashierTransactionPushWireDto>(payloads.size)
+    val deviceId = try {
+      identityStore.getOrCreateDeviceId()
+    } catch (e: OwnerV2IdentityUnavailableException) {
+      val ack = if (e.state is IdentityLoadState.PermanentlyInvalidated) {
+        SaleSyncAck.AuthFailed(e.message ?: "Pairing identity is unavailable.")
+      } else {
+        SaleSyncAck.TransientFailure(e.message ?: "Pairing identity is temporarily unavailable.")
+      }
+      return payloads.associate { it.saleId to ack }
+    }
 
+    // Step 1: Validate and build unsigned DTO drafts WITHOUT consuming sequence numbers.
     for (payload in payloads) {
-      val converted = convertPayloadToWireDto(payload, deviceId)
+      val converted = convertPayloadToDraftWireDto(payload, deviceId)
       if (converted is WireConversionResult.Ok) {
-        wireTransactions.add(converted.dto)
+        preparedDrafts.add(converted.dto)
       } else if (converted is WireConversionResult.Rejected) {
         results[payload.saleId] = SaleSyncAck.Rejected(
           reason = converted.reason,
@@ -466,43 +500,67 @@ class LanV2OwnerSyncTransport(
       }
     }
 
-    if (wireTransactions.isEmpty()) return results
+    if (preparedDrafts.isEmpty()) return results
 
+    // Step 2: Acquire encrypted session BEFORE reserving sequence numbers so offline retries
+    // or failed handshakes never consume sequences.
     val (sessionOrNull, sessionErr) = acquireSessionWithDiscovery(cfg)
     val session = sessionOrNull ?: when (sessionErr) {
       is OwnerV2CallResult.AuthOrApprovalError -> {
         handleSessionAuthFailure(cfg, sessionErr)
         val ack = SaleSyncAck.AuthFailed(sessionErr.message)
-        for (tx in wireTransactions) results[tx.id] = ack
+        for (draft in preparedDrafts) results[draft.id] = ack
         return results
       }
       is OwnerV2CallResult.IdentityMismatch -> {
         val ack = SaleSyncAck.BusinessMismatch(sessionErr.message)
-        for (tx in wireTransactions) results[tx.id] = ack
+        for (draft in preparedDrafts) results[draft.id] = ack
         return results
       }
       is OwnerV2CallResult.ProtocolDowngradeBlocked -> {
         val ack = SaleSyncAck.Rejected(sessionErr.message, code = "PROTOCOL_DOWNGRADE_BLOCKED")
-        for (tx in wireTransactions) results[tx.id] = ack
+        for (draft in preparedDrafts) results[draft.id] = ack
         return results
       }
       is OwnerV2CallResult.NetworkError -> {
         val ack = SaleSyncAck.TransientFailure(sessionErr.message)
-        for (tx in wireTransactions) results[tx.id] = ack
+        for (draft in preparedDrafts) results[draft.id] = ack
         return results
       }
       else -> {
         val ack = SaleSyncAck.TransientFailure("Unable to establish LAN v2 session.")
-        for (tx in wireTransactions) results[tx.id] = ack
+        for (draft in preparedDrafts) results[draft.id] = ack
         return results
       }
+    }
+
+    val ownsSession = synchronized(scopedLock) { scopedSession !== session }
+
+    // Step 3: Atomically reserve monotonic sequences right before transmission, reusing any
+    // previously reserved sequence for the same saleId across retries/process death.
+    val reservedSequences = try {
+      identityStore.reserveSequenceForSales(preparedDrafts.map { it.id })
+    } catch (e: OwnerV2IdentityUnavailableException) {
+      if (ownsSession) session.close()
+      val ack = if (e.state is IdentityLoadState.PermanentlyInvalidated) {
+        SaleSyncAck.AuthFailed(e.message ?: "Unable to reserve transaction sequence.")
+      } else {
+        SaleSyncAck.TransientFailure(e.message ?: "Unable to reserve transaction sequence.")
+      }
+      for (draft in preparedDrafts) results[draft.id] = ack
+      return results
+    }
+
+    val wireTransactions = preparedDrafts.map { draft ->
+      val seq = reservedSequences[draft.id] ?: error("Missing reserved sequence for sale ${draft.id}")
+      val sequenced = draft.copy(sequenceNumber = seq)
+      sequenced.copy(checksum = LanV2SecureChannel.computeTransactionChecksum(sequenced))
     }
 
     val batchCashierName = payloads.firstOrNull { it.cashierDisplayName.isNotBlank() }
       ?.cashierDisplayName?.trim()
       ?: "Cashier"
 
-    val ownsSession = synchronized(scopedLock) { scopedSession !== session }
     return try {
       val pushRes = client.pushTransactions(
         session = session,
@@ -516,10 +574,12 @@ class LanV2OwnerSyncTransport(
           val ackSet = resp.acknowledgedIds.toSet()
           val rejSet = resp.rejectedIds.toSet()
           val reasonByTx = resp.rejectedReasons.associateBy { it.transactionId }
+          val terminalIds = ArrayList<String>(wireTransactions.size)
 
           for (tx in wireTransactions) {
             when {
               tx.id in ackSet -> {
+                terminalIds.add(tx.id)
                 // Owner v2 PushTransactionsResponse does not include a per-transaction ownerReference.
                 results[tx.id] = SaleSyncAck.Accepted(
                   ownerReference = null,
@@ -527,6 +587,7 @@ class LanV2OwnerSyncTransport(
                 )
               }
               tx.id in rejSet || reasonByTx.containsKey(tx.id) -> {
+                terminalIds.add(tx.id)
                 val info = reasonByTx[tx.id]
                 val msg = info?.reasonMessage?.takeIf { it.isNotBlank() }
                   ?: resp.message.ifBlank { "Rejected by Owner server." }
@@ -541,6 +602,10 @@ class LanV2OwnerSyncTransport(
                 )
               }
             }
+          }
+          // Release only terminal saleIds; unacknowledged sales keep their reserved sequence.
+          if (terminalIds.isNotEmpty()) {
+            runCatching { identityStore.releaseSequenceForSales(terminalIds) }
           }
           results
         }
@@ -584,7 +649,15 @@ class LanV2OwnerSyncTransport(
     connectionToken: String?,
     sinceEpochMs: Long?,
   ): CatalogSyncResult {
-    val cfg = identityStore.loadConfig()
+    val cfg = when (val loadState = identityStore.loadConfigResult()) {
+      is IdentityLoadState.Ready -> loadState.config
+      IdentityLoadState.Empty ->
+        return CatalogSyncResult.Unavailable("Owner LAN v2 pairing is not configured.")
+      is IdentityLoadState.TemporarilyUnavailable ->
+        return CatalogSyncResult.Unavailable(loadState.reason)
+      is IdentityLoadState.PermanentlyInvalidated ->
+        return CatalogSyncResult.AuthFailed(loadState.reason)
+    }
     if (!cfg.hasPinnedOwner) {
       return CatalogSyncResult.Unavailable("Owner LAN v2 pairing is not configured.")
     }
@@ -747,7 +820,7 @@ class LanV2OwnerSyncTransport(
     )
   }
 
-  private fun convertPayloadToWireDto(
+  private fun convertPayloadToDraftWireDto(
     payload: SaleSyncPayload,
     deviceId: String,
   ): WireConversionResult {
@@ -807,32 +880,32 @@ class LanV2OwnerSyncTransport(
 
     // OwnerSyncServer strictly requires tx.cashierId == req.deviceId (otherwise SPOOFED_IDENTITY).
     // Local Room `sales.cashierId` remains completely untouched.
-    val unsigned = CashierTransactionPushWireDto(
-      id = payload.saleId,
-      orderNumber = payload.localReference,
-      sequenceNumber = identityStore.nextTransactionSequenceNumber(),
-      timestamp = payload.createdAtEpochMs,
-      cashierId = deviceId,
-      cashierName = payload.cashierDisplayName.trim().ifBlank { payload.cashierId },
-      deviceId = deviceId,
-      customerName = null,
-      subtotal = subtotal,
-      tax = tax,
-      total = total,
-      totalCost = 0.0,
-      paymentMethod = ownerWireMethod,
-      amountTendered = tendered,
-      changeDue = changeDue,
-      telebirrRef = null,
-      cashAmount = cashAmount,
-      telebirrAmount = 0.0,
-      cbeAmount = 0.0,
-      creditAmount = creditAmount,
-      items = wireItems,
-      expectedTaxRate = expectedTaxRate,
-    )
+    // sequenceNumber = 0L placeholder; populated atomically right before send.
     return WireConversionResult.Ok(
-      unsigned.copy(checksum = LanV2SecureChannel.computeTransactionChecksum(unsigned)),
+      CashierTransactionPushWireDto(
+        id = payload.saleId,
+        orderNumber = payload.localReference,
+        sequenceNumber = 0L,
+        timestamp = payload.createdAtEpochMs,
+        cashierId = deviceId,
+        cashierName = payload.cashierDisplayName.trim().ifBlank { payload.cashierId },
+        deviceId = deviceId,
+        customerName = null,
+        subtotal = subtotal,
+        tax = tax,
+        total = total,
+        totalCost = 0.0,
+        paymentMethod = ownerWireMethod,
+        amountTendered = tendered,
+        changeDue = changeDue,
+        telebirrRef = null,
+        cashAmount = cashAmount,
+        telebirrAmount = 0.0,
+        cbeAmount = 0.0,
+        creditAmount = creditAmount,
+        items = wireItems,
+        expectedTaxRate = expectedTaxRate,
+      ),
     )
   }
 

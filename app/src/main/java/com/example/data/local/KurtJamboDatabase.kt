@@ -21,7 +21,7 @@ import androidx.sqlite.db.SupportSQLiteDatabase
     LocalStaffProfileEntity::class,
     LocalShiftEntity::class,
   ],
-  version = 6,
+  version = 7,
   exportSchema = true,
 )
 abstract class KurtJamboDatabase : RoomDatabase() {
@@ -317,26 +317,164 @@ abstract class KurtJamboDatabase : RoomDatabase() {
       }
     }
 
+    /**
+     * Explicit non-destructive migration from v6 to v7 for long-term scalability.
+     * Adds composite indexes for cashier reporting, multi-currency filtering, and outbox lookups
+     * without modifying, dropping, or deleting any existing business records.
+     */
+    val MIGRATION_6_7: Migration = object : Migration(6, 7) {
+      override fun migrate(db: SupportSQLiteDatabase) {
+        db.execSQL(
+          "CREATE INDEX IF NOT EXISTS `index_sales_businessId_cashierId_createdAtEpochMs` " +
+            "ON `sales` (`businessId`, `cashierId`, `createdAtEpochMs`)",
+        )
+        db.execSQL(
+          "CREATE INDEX IF NOT EXISTS `index_sales_businessId_currencyCode_createdAtEpochMs` " +
+            "ON `sales` (`businessId`, `currencyCode`, `createdAtEpochMs`)",
+        )
+        db.execSQL(
+          "CREATE INDEX IF NOT EXISTS `index_sync_outbox_businessId_entityId` " +
+            "ON `sync_outbox` (`businessId`, `entityId`)",
+        )
+      }
+    }
+
+    const val SCHEMA_VERSION = 7
+
+    /**
+     * Builds the production [RoomDatabase.Callback] that enforces `PRAGMA synchronous = FULL`
+     * and `PRAGMA foreign_keys = ON` outside any transaction on every database open, and
+     * verifies post-migration integrity when [pendingMigrationSnapshot] is present.
+     */
+    fun createDurabilityCallback(
+      dbFile: java.io.File? = null,
+      migrationGuard: DatabaseMigrationGuard? = null,
+      pendingMigrationSnapshot: (() -> MigrationSnapshotInfo?)? = null,
+      onMigrationVerified: (() -> Unit)? = null,
+      onIntegrityResult: ((IntegrityCheckResult) -> Unit)? = null,
+      onPragmaSnapshot: ((SqlitePragmaSnapshot) -> Unit)? = null,
+    ): RoomDatabase.Callback = object : RoomDatabase.Callback() {
+      override fun onOpen(db: SupportSQLiteDatabase) {
+        super.onOpen(db)
+        DatabaseDurabilityHelper.applyDurabilityPragmas(db)
+        onPragmaSnapshot?.invoke(DatabaseDurabilityHelper.readPragmaSnapshot(db))
+        val snapshot = pendingMigrationSnapshot?.invoke()
+        if (snapshot != null && dbFile != null && migrationGuard != null) {
+          val check = DatabaseDurabilityHelper.runQuickCheck(db)
+          onIntegrityResult?.invoke(check)
+          if (check is IntegrityCheckResult.Healthy) {
+            migrationGuard.markMigrationVerified(dbFile, snapshot)
+            onMigrationVerified?.invoke()
+          } else if (check is IntegrityCheckResult.Corrupted) {
+            throw IllegalStateException(
+              "Post-migration database integrity check failed: ${check.detail}",
+            )
+          }
+        }
+      }
+    }
+
     @Volatile
     private var instance: KurtJamboDatabase? = null
 
+    @Volatile
+    var lastMigrationPrepResult: MigrationPrepResult? = null
+      private set
+
+    @Volatile
+    var lastPragmaSnapshot: SqlitePragmaSnapshot? = null
+      private set
+
+    @Volatile
+    var lastIntegrityCheckResult: IntegrityCheckResult? = null
+      private set
+
     fun getInstance(context: Context): KurtJamboDatabase {
       return instance ?: synchronized(this) {
-        instance ?: Room.databaseBuilder(
-          context.applicationContext,
+        instance ?: buildProtectedInstance(context.applicationContext)
+          .also { instance = it }
+      }
+    }
+
+    fun closeAndResetInstanceForRestore() {
+      synchronized(this) {
+        instance?.let { db ->
+          runCatching { db.close() }
+        }
+        instance = null
+      }
+    }
+
+    private fun buildProtectedInstance(appContext: Context): KurtJamboDatabase =
+      DatabaseRecoveryGate.runExclusiveMigrationBlocking {
+        val dbFile = appContext.getDatabasePath(DATABASE_NAME)
+        com.example.data.backup.PortableBackupManager.recoverInterruptedRestoreIfNeeded(dbFile)
+        if (com.example.data.backup.PortableBackupManager.hasPendingRecoveryMarker(dbFile)) {
+          throw IllegalStateException(
+            "An interrupted database restore could not be verified automatically. " +
+              "Recovery files have been preserved safely; do not delete app data.",
+          )
+        }
+        val guard = DatabaseMigrationGuard()
+        val prep = guard.prepareBeforeMigration(dbFile, targetVersion = SCHEMA_VERSION)
+        lastMigrationPrepResult = prep
+        val pendingSnapshot = (prep as? MigrationPrepResult.SnapshotReady)?.info
+
+        if (prep is MigrationPrepResult.InsufficientStorage) {
+          throw InsufficientStorageException(prep.check)
+        }
+        if (prep is MigrationPrepResult.SnapshotFailed) {
+          throw IllegalStateException(prep.reason)
+        }
+
+        var snapshotRef: MigrationSnapshotInfo? = pendingSnapshot
+        val db = Room.databaseBuilder(
+          appContext,
           KurtJamboDatabase::class.java,
           DATABASE_NAME,
         )
+          .setJournalMode(JournalMode.WRITE_AHEAD_LOGGING)
           .addMigrations(
             MIGRATION_1_2,
             MIGRATION_2_3,
             MIGRATION_3_4,
             MIGRATION_4_5,
             MIGRATION_5_6,
+            MIGRATION_6_7,
+          )
+          .addCallback(
+            createDurabilityCallback(
+              dbFile = dbFile,
+              migrationGuard = guard,
+              pendingMigrationSnapshot = { snapshotRef },
+              onMigrationVerified = { snapshotRef = null },
+              onIntegrityResult = { lastIntegrityCheckResult = it },
+              onPragmaSnapshot = { lastPragmaSnapshot = it },
+            ),
           )
           .build()
-          .also { instance = it }
+
+        // If an upgrade snapshot was prepared, eagerly open & verify migration now so any failure
+        // triggers an immediate, safe rollback before returning a database handle to the UI.
+        if (pendingSnapshot != null) {
+          try {
+            val liveDb = db.openHelper.writableDatabase
+            lastPragmaSnapshot = DatabaseDurabilityHelper.readPragmaSnapshot(liveDb)
+          } catch (t: Throwable) {
+            runCatching { db.close() }
+            val rollback = guard.rollbackToSnapshot(dbFile, pendingSnapshot)
+            val message = when (rollback) {
+              is MigrationRollbackResult.RolledBack ->
+                "Database upgrade failed and the previous database was safely restored. " +
+                  "No business data was deleted."
+              is MigrationRollbackResult.Failed ->
+                "Database upgrade failed and automatic rollback could not finish: ${rollback.reason}. " +
+                  "Safety snapshot kept at ${pendingSnapshot.snapshotFilePath}."
+            }
+            throw IllegalStateException(message, t)
+          }
+        }
+        db
       }
-    }
   }
 }

@@ -69,6 +69,61 @@ interface CatalogDao {
     limit = limit,
   )
 
+  /**
+   * Keyset-paginated product lookup (`ORDER BY name COLLATE NOCASE ASC, id ASC`).
+   * Safe for catalogs with 10,000+ SKUs without OFFSET scanning.
+   */
+  @Query(
+    """
+    SELECT * FROM products
+    WHERE businessId = :businessId
+      AND isActive = 1
+      AND (:categoryId IS NULL OR categoryId = :categoryId)
+      AND (:availableOnly = 0 OR (isAvailable = 1 AND (trackStock = 0 OR stockQuantity IS NULL OR stockQuantity > 0)))
+      AND (
+        :escapedQuery = ''
+        OR LOWER(name) LIKE '%' || LOWER(:escapedQuery) || '%' ESCAPE '\'
+        OR LOWER(COALESCE(code, '')) LIKE '%' || LOWER(:escapedQuery) || '%' ESCAPE '\'
+        OR LOWER(COALESCE(barcode, '')) LIKE '%' || LOWER(:escapedQuery) || '%' ESCAPE '\'
+        OR LOWER(categoryName) LIKE '%' || LOWER(:escapedQuery) || '%' ESCAPE '\'
+      )
+      AND (
+        :afterName IS NULL
+        OR LOWER(name) > LOWER(:afterName)
+        OR (LOWER(name) = LOWER(:afterName) AND id > :afterId)
+      )
+    ORDER BY name COLLATE NOCASE ASC, id ASC
+    LIMIT :limit
+    """,
+  )
+  suspend fun getProductsKeysetPageByEscapedQuery(
+    businessId: String,
+    categoryId: String?,
+    escapedQuery: String,
+    availableOnly: Boolean,
+    afterName: String? = null,
+    afterId: String = "",
+    limit: Int = 100,
+  ): List<LocalProductEntity>
+
+  suspend fun getProductsKeysetPage(
+    businessId: String,
+    categoryId: String? = null,
+    query: String = "",
+    availableOnly: Boolean = false,
+    afterName: String? = null,
+    afterId: String = "",
+    limit: Int = 100,
+  ): List<LocalProductEntity> = getProductsKeysetPageByEscapedQuery(
+    businessId = businessId,
+    categoryId = categoryId,
+    escapedQuery = SqlSearchEscaper.sanitizeAndEscapeLike(query),
+    availableOnly = availableOnly,
+    afterName = afterName,
+    afterId = afterId,
+    limit = limit,
+  )
+
   @Query(
     """
     SELECT COUNT(*) FROM products
@@ -101,16 +156,48 @@ interface CatalogDao {
 
   @Query(
     """
-    UPDATE products
-    SET isActive = 0, isAvailable = 0, updatedAtEpochMs = :updatedAtEpochMs
-    WHERE businessId = :businessId AND isActive = 1 AND id NOT IN (:activeIds)
+    SELECT id FROM products
+    WHERE businessId = :businessId AND isActive = 1
     """,
   )
+  suspend fun getActiveProductIds(businessId: String): List<String>
+
+  @Query(
+    """
+    UPDATE products
+    SET isActive = 0, isAvailable = 0, updatedAtEpochMs = :updatedAtEpochMs
+    WHERE businessId = :businessId AND isActive = 1 AND id IN (:ids)
+    """,
+  )
+  suspend fun deactivateProductsByIds(
+    businessId: String,
+    ids: List<String>,
+    updatedAtEpochMs: Long,
+  )
+
+  /**
+   * Deactivates active products for [businessId] whose IDs are absent from [activeIds].
+   * Uses an in-transaction set difference + bounded 500-ID `IN (:ids)` batches so it never
+   * exceeds SQLite's 999 bind-parameter limit on Android 7–9 (API 24–29).
+   */
+  @Transaction
   suspend fun deactivateProductsNotIn(
     businessId: String,
     activeIds: List<String>,
     updatedAtEpochMs: Long,
-  )
+  ) {
+    if (activeIds.isEmpty()) {
+      deactivateAllProductsForBusiness(businessId, updatedAtEpochMs)
+      return
+    }
+    val activeSet = HashSet<String>(activeIds.size * 2)
+    activeSet.addAll(activeIds)
+    val toDeactivate = getActiveProductIds(businessId).filter { it !in activeSet }
+    if (toDeactivate.isEmpty()) return
+    for (chunk in toDeactivate.chunked(SQL_IN_BATCH_SIZE)) {
+      deactivateProductsByIds(businessId, chunk, updatedAtEpochMs)
+    }
+  }
 
   @Query(
     """
@@ -126,16 +213,48 @@ interface CatalogDao {
 
   @Query(
     """
-    UPDATE product_categories
-    SET isActive = 0, updatedAtEpochMs = :updatedAtEpochMs
-    WHERE businessId = :businessId AND isActive = 1 AND id NOT IN (:activeIds)
+    SELECT id FROM product_categories
+    WHERE businessId = :businessId AND isActive = 1
     """,
   )
+  suspend fun getActiveCategoryIds(businessId: String): List<String>
+
+  @Query(
+    """
+    UPDATE product_categories
+    SET isActive = 0, updatedAtEpochMs = :updatedAtEpochMs
+    WHERE businessId = :businessId AND isActive = 1 AND id IN (:ids)
+    """,
+  )
+  suspend fun deactivateCategoriesByIds(
+    businessId: String,
+    ids: List<String>,
+    updatedAtEpochMs: Long,
+  )
+
+  /**
+   * Deactivates active categories for [businessId] whose IDs are absent from [activeIds].
+   * Uses an in-transaction set difference + bounded 500-ID `IN (:ids)` batches so it never
+   * exceeds SQLite's 999 bind-parameter limit on Android 7–9 (API 24–29).
+   */
+  @Transaction
   suspend fun deactivateCategoriesNotIn(
     businessId: String,
     activeIds: List<String>,
     updatedAtEpochMs: Long,
-  )
+  ) {
+    if (activeIds.isEmpty()) {
+      deactivateAllCategoriesForBusiness(businessId, updatedAtEpochMs)
+      return
+    }
+    val activeSet = HashSet<String>(activeIds.size * 2)
+    activeSet.addAll(activeIds)
+    val toDeactivate = getActiveCategoryIds(businessId).filter { it !in activeSet }
+    if (toDeactivate.isEmpty()) return
+    for (chunk in toDeactivate.chunked(SQL_IN_BATCH_SIZE)) {
+      deactivateCategoriesByIds(businessId, chunk, updatedAtEpochMs)
+    }
+  }
 
   @Query(
     """
@@ -154,6 +273,7 @@ interface CatalogDao {
    * rolls back partial writes cleanly. When [reconcileBusinessId] is non-null, products and
    * categories absent from the authoritative full snapshot are marked inactive/unavailable
    * without deleting rows so historical sale references remain intact.
+   * Safe for 0 to 5,000+ items on SQLite < 3.32.0 (Android API 24–29).
    */
   @Transaction
   suspend fun saveCatalogAtomically(
@@ -163,19 +283,27 @@ interface CatalogDao {
     updatedAtEpochMs: Long = 0L,
   ) {
     if (categories.isNotEmpty()) {
-      upsertCategories(categories)
+      for (chunk in categories.chunked(UPSERT_BATCH_SIZE)) {
+        upsertCategories(chunk)
+      }
     }
     if (products.isNotEmpty()) {
-      upsertProducts(products)
+      for (chunk in products.chunked(UPSERT_BATCH_SIZE)) {
+        upsertProducts(chunk)
+      }
     }
     if (!reconcileBusinessId.isNullOrBlank()) {
-      val categoryIds = categories.map { it.id }
+      val categoryIds = categories
+        .filter { it.businessId == reconcileBusinessId }
+        .map { it.id }
       if (categoryIds.isEmpty()) {
         deactivateAllCategoriesForBusiness(reconcileBusinessId, updatedAtEpochMs)
       } else {
         deactivateCategoriesNotIn(reconcileBusinessId, categoryIds, updatedAtEpochMs)
       }
-      val productIds = products.map { it.id }
+      val productIds = products
+        .filter { it.businessId == reconcileBusinessId }
+        .map { it.id }
       if (productIds.isEmpty()) {
         deactivateAllProductsForBusiness(reconcileBusinessId, updatedAtEpochMs)
       } else {
@@ -189,4 +317,10 @@ interface CatalogDao {
 
   @Query("DELETE FROM product_categories WHERE businessId = :businessId")
   suspend fun clearCategoriesForBusiness(businessId: String)
+
+  companion object {
+    /** Strictly below SQLite's 999 bind-parameter limit on API 24–29 (leaving headroom for businessId + updatedAt). */
+    const val SQL_IN_BATCH_SIZE: Int = 500
+    const val UPSERT_BATCH_SIZE: Int = 500
+  }
 }

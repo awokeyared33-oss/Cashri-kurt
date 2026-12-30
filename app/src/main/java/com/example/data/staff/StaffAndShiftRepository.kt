@@ -1,5 +1,6 @@
 package com.example.data.staff
 
+import com.example.data.local.DatabaseRecoveryGate
 import com.example.data.local.LocalShiftEntity
 import com.example.data.local.LocalStaffProfileEntity
 import com.example.data.local.ShiftSummaryQueryRow
@@ -54,6 +55,7 @@ class RoomStaffAndShiftRepository(
   private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
   private val clockMs: () -> Long = { System.currentTimeMillis() },
   private val referenceGenerator: (Long) -> String = { LocalShiftReference.generate(it) },
+  private val recoveryGate: DatabaseRecoveryGate = DatabaseRecoveryGate,
 ) : StaffAndShiftRepository {
 
   private val shiftMutex = Mutex()
@@ -65,17 +67,20 @@ class RoomStaffAndShiftRepository(
     if (businessId.isBlank() || staffId.isBlank()) return@withContext
 
     val now = clockMs()
-    dao.upsertStaffProfile(
-      LocalStaffProfileEntity(
-        businessId = businessId,
-        staffId = staffId,
-        displayName = session.displayName.trim().ifBlank { staffId },
-        roleLabel = session.role.trim().ifBlank { "Cashier" },
-        isActive = true,
-        lastSeenAtEpochMs = now,
-        updatedAtEpochMs = now,
-      ),
-    )
+    recoveryGate.runWithWriteAccess {
+      dao.upsertStaffProfile(
+        LocalStaffProfileEntity(
+          businessId = businessId,
+          staffId = staffId,
+          displayName = session.displayName.trim().ifBlank { staffId },
+          roleLabel = session.role.trim().ifBlank { "Cashier" },
+          isActive = true,
+          lastSeenAtEpochMs = now,
+          updatedAtEpochMs = now,
+        ),
+      )
+    }
+    Unit
   }
 
   override fun observeStaffForBusiness(businessId: String, limit: Int): Flow<List<StaffProfile>> {
@@ -182,7 +187,12 @@ class RoomStaffAndShiftRepository(
         )
 
         val inserted = try {
-          dao.startShiftAtomically(entity)
+          recoveryGate.runWithWriteAccess {
+            dao.startShiftAtomically(entity)
+          } ?: return@withContext ShiftActionResult.Failure(
+            ShiftActionError.PERSISTENCE_FAILED,
+            "Database is temporarily busy with maintenance or recovery. Please retry.",
+          )
         } catch (e: Exception) {
           return@withContext ShiftActionResult.Failure(
             ShiftActionError.PERSISTENCE_FAILED,
@@ -247,11 +257,16 @@ class RoomStaffAndShiftRepository(
 
         val endTs = maxOf(now, existing.startedAtEpochMs)
         val updatedRows = try {
-          dao.closeShiftRow(
-            businessId = scope.businessId,
-            shiftId = existing.shiftId,
-            endedAtEpochMs = endTs,
-            updatedAtEpochMs = endTs,
+          recoveryGate.runWithWriteAccess {
+            dao.closeShiftRow(
+              businessId = scope.businessId,
+              shiftId = existing.shiftId,
+              endedAtEpochMs = endTs,
+              updatedAtEpochMs = endTs,
+            )
+          } ?: return@withContext ShiftActionResult.Failure(
+            ShiftActionError.PERSISTENCE_FAILED,
+            "Database is temporarily busy with maintenance or recovery. Please retry.",
           )
         } catch (e: Exception) {
           return@withContext ShiftActionResult.Failure(

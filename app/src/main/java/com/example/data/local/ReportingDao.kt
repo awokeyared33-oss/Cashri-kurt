@@ -248,53 +248,7 @@ interface ReportingDao {
     offset: Int,
   ): List<ReportProductRow>
 
-  @Query(
-    """
-    SELECT
-      s.cashierId AS cashierId,
-      COALESCE(
-        (
-          SELECT s2.cashierDisplayName
-          FROM sales s2
-          WHERE s2.businessId = :businessId
-            AND s2.cashierId = s.cashierId
-            AND s2.currencyCode = :currencyCode
-            AND s2.saleStatus IN ('COMPLETED_LOCAL', 'PENDING_OWNER_SYNC', 'ACCEPTED_BY_OWNER', 'REJECTED_BY_OWNER')
-            AND s2.sessionSource = 'OWNER_AUTHENTICATED'
-            AND s2.syncStatus != 'BLOCKED_DEBUG_PREVIEW'
-            AND (:startEpochMs IS NULL OR s2.createdAtEpochMs >= :startEpochMs)
-            AND (:endEpochMsExclusive IS NULL OR s2.createdAtEpochMs < :endEpochMsExclusive)
-          ORDER BY s2.createdAtEpochMs DESC, s2.saleId DESC
-          LIMIT 1
-        ),
-        s.cashierId
-      ) AS cashierDisplayNameSnapshot,
-      COUNT(*) AS transactionCount,
-      COALESCE(SUM(s.grandTotalMinor), 0) AS grossSalesMinor,
-      COALESCE(SUM(MIN(COALESCE(p.cashAmountMinor, 0), MAX(COALESCE(s.grandTotalMinor, 0), 0))), 0) AS cashSalesMinor,
-      COALESCE(SUM(CASE WHEN s.syncStatus IN ('PENDING', 'IN_PROGRESS', 'FAILED') THEN 1 ELSE 0 END), 0) AS pendingSyncCount,
-      COALESCE(SUM(CASE WHEN s.saleStatus = 'ACCEPTED_BY_OWNER' AND s.syncStatus = 'SYNCED' THEN 1 ELSE 0 END), 0) AS syncedCount
-    FROM sales s
-    LEFT JOIN (
-      SELECT
-        saleId,
-        COALESCE(SUM(CASE WHEN method = 'CASH' AND paymentStatus = 'COMPLETED_LOCAL' THEN MAX(amountDueMinor, 0) ELSE 0 END), 0) AS cashAmountMinor
-      FROM payments
-      WHERE businessId = :businessId
-      GROUP BY saleId
-    ) p ON p.saleId = s.saleId
-    WHERE s.businessId = :businessId
-      AND s.currencyCode = :currencyCode
-      AND s.saleStatus IN ('COMPLETED_LOCAL', 'PENDING_OWNER_SYNC', 'ACCEPTED_BY_OWNER', 'REJECTED_BY_OWNER')
-      AND s.sessionSource = 'OWNER_AUTHENTICATED'
-      AND s.syncStatus != 'BLOCKED_DEBUG_PREVIEW'
-      AND (:startEpochMs IS NULL OR s.createdAtEpochMs >= :startEpochMs)
-      AND (:endEpochMsExclusive IS NULL OR s.createdAtEpochMs < :endEpochMsExclusive)
-    GROUP BY s.cashierId
-    ORDER BY grossSalesMinor DESC, transactionCount DESC, s.cashierId ASC
-    LIMIT :limit OFFSET :offset
-    """,
-  )
+  @Query(CASHIER_PERFORMANCE_QUERY)
   suspend fun getCashierPerformancePage(
     businessId: String,
     currencyCode: String,
@@ -319,7 +273,16 @@ interface ReportingDao {
       COALESCE(SUM(MIN(COALESCE(p.cashAmountMinor, 0), MAX(COALESCE(s.grandTotalMinor, 0), 0))), 0) AS cashSalesMinor,
       COALESCE(SUM(CASE WHEN s.syncStatus IN ('PENDING', 'IN_PROGRESS', 'FAILED') THEN 1 ELSE 0 END), 0) AS pendingSyncCount,
       COALESCE(SUM(CASE WHEN s.saleStatus = 'ACCEPTED_BY_OWNER' AND s.syncStatus = 'SYNCED' THEN 1 ELSE 0 END), 0) AS syncedCount
-    FROM cashier_shifts sh
+    FROM (
+      SELECT *
+      FROM cashier_shifts
+      WHERE businessId = :businessId
+        AND sessionSource = 'OWNER_AUTHENTICATED'
+        AND (:startEpochMs IS NULL OR startedAtEpochMs >= :startEpochMs)
+        AND (:endEpochMsExclusive IS NULL OR startedAtEpochMs < :endEpochMsExclusive)
+      ORDER BY startedAtEpochMs DESC, shiftId DESC
+      LIMIT :limit OFFSET :offset
+    ) sh
     LEFT JOIN sales s
       ON s.businessId = sh.businessId
       AND s.cashierId = sh.cashierId
@@ -337,13 +300,8 @@ interface ReportingDao {
       WHERE businessId = :businessId
       GROUP BY saleId
     ) p ON p.saleId = s.saleId
-    WHERE sh.businessId = :businessId
-      AND sh.sessionSource = 'OWNER_AUTHENTICATED'
-      AND (:startEpochMs IS NULL OR sh.startedAtEpochMs >= :startEpochMs)
-      AND (:endEpochMsExclusive IS NULL OR sh.startedAtEpochMs < :endEpochMsExclusive)
     GROUP BY sh.shiftId
     ORDER BY sh.startedAtEpochMs DESC, sh.shiftId DESC
-    LIMIT :limit OFFSET :offset
     """,
   )
   suspend fun getShiftPerformancePage(
@@ -354,6 +312,143 @@ interface ReportingDao {
     limit: Int,
     offset: Int,
   ): List<ReportShiftRow>
+
+  @Query(SHIFT_PERFORMANCE_KEYSET_QUERY)
+  suspend fun getShiftPerformanceKeysetPage(
+    businessId: String,
+    currencyCode: String,
+    startEpochMs: Long?,
+    endEpochMsExclusive: Long?,
+    beforeStartedAtEpochMs: Long? = null,
+    beforeShiftId: String = "",
+    limit: Int,
+  ): List<ReportShiftRow>
+
+  companion object {
+    /**
+     * API 24+ (SQLite 3.9+) non-correlated cashier performance aggregation.
+     * Eliminates correlated tie-breaker subqueries by aggregating `(maxCreatedAt, maxSaleId)`
+     * and joining back to `sales` by PRIMARY KEY `saleId`.
+     * Bounded `OFFSET` is retained only for pagination over the small set of distinct cashiers.
+     */
+    const val CASHIER_PERFORMANCE_QUERY = """
+    SELECT
+      s.cashierId AS cashierId,
+      COALESCE(latestName.cashierDisplayName, s.cashierId) AS cashierDisplayNameSnapshot,
+      COUNT(*) AS transactionCount,
+      COALESCE(SUM(s.grandTotalMinor), 0) AS grossSalesMinor,
+      COALESCE(SUM(MIN(COALESCE(p.cashAmountMinor, 0), MAX(COALESCE(s.grandTotalMinor, 0), 0))), 0) AS cashSalesMinor,
+      COALESCE(SUM(CASE WHEN s.syncStatus IN ('PENDING', 'IN_PROGRESS', 'FAILED') THEN 1 ELSE 0 END), 0) AS pendingSyncCount,
+      COALESCE(SUM(CASE WHEN s.saleStatus = 'ACCEPTED_BY_OWNER' AND s.syncStatus = 'SYNCED' THEN 1 ELSE 0 END), 0) AS syncedCount
+    FROM sales s
+    LEFT JOIN (
+      SELECT
+        latestTie.cashierId AS cashierId,
+        s_name.cashierDisplayName AS cashierDisplayName
+      FROM (
+        SELECT
+          s_t.cashierId AS cashierId,
+          MAX(s_t.saleId) AS maxSaleId
+        FROM sales s_t
+        INNER JOIN (
+          SELECT
+            cashierId,
+            MAX(createdAtEpochMs) AS maxCreatedAt
+          FROM sales
+          WHERE businessId = :businessId
+            AND currencyCode = :currencyCode
+            AND saleStatus IN ('COMPLETED_LOCAL', 'PENDING_OWNER_SYNC', 'ACCEPTED_BY_OWNER', 'REJECTED_BY_OWNER')
+            AND sessionSource = 'OWNER_AUTHENTICATED'
+            AND syncStatus != 'BLOCKED_DEBUG_PREVIEW'
+            AND (:startEpochMs IS NULL OR createdAtEpochMs >= :startEpochMs)
+            AND (:endEpochMsExclusive IS NULL OR createdAtEpochMs < :endEpochMsExclusive)
+          GROUP BY cashierId
+        ) latestTs ON latestTs.cashierId = s_t.cashierId
+          AND s_t.createdAtEpochMs = latestTs.maxCreatedAt
+        WHERE s_t.businessId = :businessId
+          AND s_t.currencyCode = :currencyCode
+          AND s_t.saleStatus IN ('COMPLETED_LOCAL', 'PENDING_OWNER_SYNC', 'ACCEPTED_BY_OWNER', 'REJECTED_BY_OWNER')
+          AND s_t.sessionSource = 'OWNER_AUTHENTICATED'
+          AND s_t.syncStatus != 'BLOCKED_DEBUG_PREVIEW'
+          AND (:startEpochMs IS NULL OR s_t.createdAtEpochMs >= :startEpochMs)
+          AND (:endEpochMsExclusive IS NULL OR s_t.createdAtEpochMs < :endEpochMsExclusive)
+        GROUP BY s_t.cashierId
+      ) latestTie
+      INNER JOIN sales s_name ON s_name.saleId = latestTie.maxSaleId
+    ) latestName ON latestName.cashierId = s.cashierId
+    LEFT JOIN (
+      SELECT
+        saleId,
+        COALESCE(SUM(CASE WHEN method = 'CASH' AND paymentStatus = 'COMPLETED_LOCAL' THEN MAX(amountDueMinor, 0) ELSE 0 END), 0) AS cashAmountMinor
+      FROM payments
+      WHERE businessId = :businessId
+      GROUP BY saleId
+    ) p ON p.saleId = s.saleId
+    WHERE s.businessId = :businessId
+      AND s.currencyCode = :currencyCode
+      AND s.saleStatus IN ('COMPLETED_LOCAL', 'PENDING_OWNER_SYNC', 'ACCEPTED_BY_OWNER', 'REJECTED_BY_OWNER')
+      AND s.sessionSource = 'OWNER_AUTHENTICATED'
+      AND s.syncStatus != 'BLOCKED_DEBUG_PREVIEW'
+      AND (:startEpochMs IS NULL OR s.createdAtEpochMs >= :startEpochMs)
+      AND (:endEpochMsExclusive IS NULL OR s.createdAtEpochMs < :endEpochMsExclusive)
+    GROUP BY s.cashierId
+    ORDER BY grossSalesMinor DESC, transactionCount DESC, s.cashierId ASC
+    LIMIT :limit OFFSET :offset
+    """
+
+    /**
+     * Keyset-paginated shift performance report avoiding deep `OFFSET` scans over years of shifts.
+     */
+    const val SHIFT_PERFORMANCE_KEYSET_QUERY = """
+    SELECT
+      sh.shiftId AS shiftId,
+      sh.localReference AS localReference,
+      sh.cashierId AS cashierId,
+      sh.cashierDisplayNameSnapshot AS cashierDisplayNameSnapshot,
+      sh.status AS status,
+      sh.startedAtEpochMs AS startedAtEpochMs,
+      sh.endedAtEpochMs AS endedAtEpochMs,
+      COUNT(s.saleId) AS transactionCount,
+      COALESCE(SUM(s.grandTotalMinor), 0) AS grossSalesMinor,
+      COALESCE(SUM(MIN(COALESCE(p.cashAmountMinor, 0), MAX(COALESCE(s.grandTotalMinor, 0), 0))), 0) AS cashSalesMinor,
+      COALESCE(SUM(CASE WHEN s.syncStatus IN ('PENDING', 'IN_PROGRESS', 'FAILED') THEN 1 ELSE 0 END), 0) AS pendingSyncCount,
+      COALESCE(SUM(CASE WHEN s.saleStatus = 'ACCEPTED_BY_OWNER' AND s.syncStatus = 'SYNCED' THEN 1 ELSE 0 END), 0) AS syncedCount
+    FROM (
+      SELECT *
+      FROM cashier_shifts
+      WHERE businessId = :businessId
+        AND sessionSource = 'OWNER_AUTHENTICATED'
+        AND (:startEpochMs IS NULL OR startedAtEpochMs >= :startEpochMs)
+        AND (:endEpochMsExclusive IS NULL OR startedAtEpochMs < :endEpochMsExclusive)
+        AND (
+          :beforeStartedAtEpochMs IS NULL
+          OR startedAtEpochMs < :beforeStartedAtEpochMs
+          OR (startedAtEpochMs = :beforeStartedAtEpochMs AND shiftId < :beforeShiftId)
+        )
+      ORDER BY startedAtEpochMs DESC, shiftId DESC
+      LIMIT :limit
+    ) sh
+    LEFT JOIN sales s
+      ON s.businessId = sh.businessId
+      AND s.cashierId = sh.cashierId
+      AND s.sessionSource = 'OWNER_AUTHENTICATED'
+      AND s.currencyCode = :currencyCode
+      AND s.saleStatus IN ('COMPLETED_LOCAL', 'PENDING_OWNER_SYNC', 'ACCEPTED_BY_OWNER', 'REJECTED_BY_OWNER')
+      AND s.syncStatus != 'BLOCKED_DEBUG_PREVIEW'
+      AND s.createdAtEpochMs >= sh.startedAtEpochMs
+      AND (sh.endedAtEpochMs IS NULL OR s.createdAtEpochMs <= sh.endedAtEpochMs)
+    LEFT JOIN (
+      SELECT
+        saleId,
+        COALESCE(SUM(CASE WHEN method = 'CASH' AND paymentStatus = 'COMPLETED_LOCAL' THEN MAX(amountDueMinor, 0) ELSE 0 END), 0) AS cashAmountMinor
+      FROM payments
+      WHERE businessId = :businessId
+      GROUP BY saleId
+    ) p ON p.saleId = s.saleId
+    GROUP BY sh.shiftId
+    ORDER BY sh.startedAtEpochMs DESC, sh.shiftId DESC
+    """
+  }
 
   @Query(
     """

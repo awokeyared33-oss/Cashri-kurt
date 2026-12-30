@@ -217,12 +217,13 @@ class KJBatch10FinalApplicationRegressionTest {
           KurtJamboDatabase.MIGRATION_3_4,
           KurtJamboDatabase.MIGRATION_4_5,
           KurtJamboDatabase.MIGRATION_5_6,
+          KurtJamboDatabase.MIGRATION_6_7,
         )
         .allowMainThreadQueries()
         .build()
 
       try {
-        assertEquals(6, migratedDb.openHelper.readableDatabase.version)
+        assertEquals(KurtJamboDatabase.SCHEMA_VERSION, migratedDb.openHelper.readableDatabase.version)
         val cats = migratedDb.catalogDao().observeCategories(bizA).first()
         val products = migratedDb.catalogDao().observeProducts(bizA, null, "", false).first()
         assertEquals(1, cats.size)

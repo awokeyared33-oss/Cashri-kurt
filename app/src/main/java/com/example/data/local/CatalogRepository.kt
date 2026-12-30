@@ -69,6 +69,9 @@ object DisconnectedOwnerCatalogGateway : OwnerCatalogGateway {
 class RoomCatalogRepository(
   private val dao: CatalogDao,
   private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
+  private val storageGuard: StorageGuard? = null,
+  private val storageDir: java.io.File? = null,
+  private val recoveryGate: DatabaseRecoveryGate = DatabaseRecoveryGate,
 ) : CatalogRepository {
 
   override fun observeCategories(businessId: String): Flow<List<CatalogCategory>> {
@@ -107,10 +110,20 @@ class RoomCatalogRepository(
     updatedAtEpochMs: Long,
   ) = withContext(ioDispatcher) {
     if (categories.isEmpty() && products.isEmpty()) return@withContext
-    dao.saveCatalogAtomically(
-      categories = categories.map { it.toEntity(updatedAtEpochMs) },
-      products = products.map { it.toEntity(updatedAtEpochMs) },
-    )
+    val completed = recoveryGate.runWithWriteAccess {
+      ensureStorageForSnapshot(categories.size, products.size)
+      try {
+        dao.saveCatalogAtomically(
+          categories = categories.map { it.toEntity(updatedAtEpochMs) },
+          products = products.map { it.toEntity(updatedAtEpochMs) },
+        )
+      } catch (e: Exception) {
+        throw wrapStorageException(e, "Unable to save catalog update. Previous catalog kept.")
+      }
+    }
+    if (completed == null) {
+      throw IllegalStateException("Catalog update deferred while database maintenance or recovery is active.")
+    }
   }
 
   override suspend fun saveFullCatalogSnapshot(
@@ -120,18 +133,49 @@ class RoomCatalogRepository(
     updatedAtEpochMs: Long,
   ) = withContext(ioDispatcher) {
     if (businessId.isBlank()) return@withContext
-    dao.saveCatalogAtomically(
-      categories = categories.map { it.toEntity(updatedAtEpochMs) },
-      products = products.map { it.toEntity(updatedAtEpochMs) },
-      reconcileBusinessId = businessId,
-      updatedAtEpochMs = updatedAtEpochMs,
-    )
+    val completed = recoveryGate.runWithWriteAccess {
+      ensureStorageForSnapshot(categories.size, products.size)
+      try {
+        dao.saveCatalogAtomically(
+          categories = categories.map { it.toEntity(updatedAtEpochMs) },
+          products = products.map { it.toEntity(updatedAtEpochMs) },
+          reconcileBusinessId = businessId,
+          updatedAtEpochMs = updatedAtEpochMs,
+        )
+      } catch (e: Exception) {
+        throw wrapStorageException(e, "Unable to save catalog snapshot. Previous catalog kept.")
+      }
+    }
+    if (completed == null) {
+      throw IllegalStateException("Catalog snapshot deferred while database maintenance or recovery is active.")
+    }
   }
+
+  private fun ensureStorageForSnapshot(categoryCount: Int, productCount: Int) {
+    val guard = storageGuard ?: return
+    val dir = storageDir ?: return
+    val check = guard.checkForCatalogSnapshot(dir, categoryCount, productCount)
+    if (check is StorageCheckResult.Insufficient) {
+      throw InsufficientStorageException(check)
+    }
+  }
+
+  private fun wrapStorageException(e: Exception, fallback: String): Exception =
+    if (StorageGuard.isStorageFullError(e)) {
+      java.io.IOException(StorageGuard.toOfflineErrorMessage(e, fallback), e)
+    } else {
+      e
+    }
 
   override suspend fun clearCatalogForBusiness(businessId: String) = withContext(ioDispatcher) {
     if (businessId.isBlank()) return@withContext
-    dao.clearProductsForBusiness(businessId)
-    dao.clearCategoriesForBusiness(businessId)
+    val completed = recoveryGate.runWithWriteAccess {
+      dao.clearProductsForBusiness(businessId)
+      dao.clearCategoriesForBusiness(businessId)
+    }
+    if (completed == null) {
+      throw IllegalStateException("Catalog clear deferred while database maintenance or recovery is active.")
+    }
   }
 }
 
@@ -145,20 +189,45 @@ class RoomSalesSummaryRepository(
   override fun observeTodaySummary(businessId: String): Flow<SalesSummarySnapshot> {
     if (businessId.isBlank()) return flowOf(SalesSummarySnapshot())
     val (startOfDay, endOfDay) = todayBoundsEpochMs(clockMs())
-    val sourceFlow = if (saleDao != null) {
-      saleDao.observeAuthoritativeDailySalesSummary(
+    if (saleDao != null) {
+      return saleDao.observeDailySalesByCurrency(
         businessId = businessId,
         startOfDayEpochMs = startOfDay,
         endOfDayEpochMs = endOfDay,
       )
-    } else {
-      dao.observeDailySalesSummary(
-        businessId = businessId,
-        startOfDayEpochMs = startOfDay,
-        endOfDayEpochMs = endOfDay,
-      )
+        .map { rows ->
+          when {
+            rows.isEmpty() -> SalesSummarySnapshot()
+            rows.size == 1 -> {
+              val only = rows.first()
+              SalesSummarySnapshot(
+                totalAmountMinor = only.totalAmountMinor,
+                transactionCount = only.transactionCount,
+                currencyCode = only.currencyCode,
+                currencyFractionDigits = only.currencyFractionDigits,
+                hasMixedCurrencies = false,
+              )
+            }
+            else -> {
+              // Do not sum different currencies together without an authoritative FX rate.
+              val primary = rows.first()
+              SalesSummarySnapshot(
+                totalAmountMinor = primary.totalAmountMinor,
+                transactionCount = rows.sumOf { it.transactionCount },
+                currencyCode = primary.currencyCode,
+                currencyFractionDigits = primary.currencyFractionDigits,
+                hasMixedCurrencies = true,
+              )
+            }
+          }
+        }
+        .flowOn(ioDispatcher)
     }
-    return sourceFlow
+    return dao.observeDailySalesSummary(
+      businessId = businessId,
+      startOfDayEpochMs = startOfDay,
+      endOfDayEpochMs = endOfDay,
+    )
       .map { aggregate ->
         SalesSummarySnapshot(
           totalAmountMinor = aggregate.totalAmountMinor,

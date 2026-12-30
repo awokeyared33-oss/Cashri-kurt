@@ -322,7 +322,8 @@ class RoomOwnerSyncCoordinator(
       return SyncRunResult.AlreadyRunning
     }
     return try {
-      withContext(ioDispatcher) {
+      com.example.data.local.DatabaseRecoveryGate.runWithSyncAccess {
+        withContext(ioDispatcher) {
         val now = clockMs()
         if (activeSession == null || activeSession.sessionId.isBlank()) {
           return@withContext SyncRunResult.AuthRequired(
@@ -666,7 +667,17 @@ class RoomOwnerSyncCoordinator(
                 )
                 return@withSyncSession SyncRunResult.BusinessVerificationFailed(msg)
               }
+              val previousFinancialConfig = if (financialConfig != null) {
+                runCatching { financialConfigStorage?.load(verifiedBusinessId) }.getOrNull()
+              } else {
+                null
+              }
+              var savedNewFinancialConfig = false
               try {
+                if (financialConfig != null && financialConfigStorage != null) {
+                  financialConfigStorage.save(financialConfig)
+                  savedNewFinancialConfig = true
+                }
                 catalogRepository.saveFullCatalogSnapshot(
                   businessId = verifiedBusinessId,
                   categories = payload.categories,
@@ -674,9 +685,9 @@ class RoomOwnerSyncCoordinator(
                   updatedAtEpochMs = payload.serverTimestampEpochMs,
                 )
                 if (financialConfig != null) {
-                  financialConfigStorage?.save(financialConfig)
                   onFinancialConfigUpdated?.invoke(financialConfig)
                 }
+                com.example.data.cache.CacheHygieneManager.shared.onProductOrCategoryChanged()
                 catalogUpdatedCount = payload.products.size
                 catalogSyncEpochMs = clockMs()
                 diagnostics.record(
@@ -685,6 +696,15 @@ class RoomOwnerSyncCoordinator(
                   "Committed catalog snapshot: products=${payload.products.size}, categories=${payload.categories.size}, finComplete=${financialConfig?.isCompleteForCheckout}",
                 )
               } catch (dbErr: Exception) {
+                if (savedNewFinancialConfig && financialConfigStorage != null) {
+                  runCatching {
+                    if (previousFinancialConfig != null) {
+                      financialConfigStorage.save(previousFinancialConfig)
+                    } else {
+                      financialConfigStorage.clear(verifiedBusinessId)
+                    }
+                  }
+                }
                 failedCount++
                 val msg = sanitizeErrorSummary(
                   "Local catalog save failed (${dbErr.javaClass.simpleName}). Previous catalog kept.",
@@ -773,7 +793,7 @@ class RoomOwnerSyncCoordinator(
             lastCatalogSyncEpochMs = catalogSyncEpochMs,
             lastSyncAttemptEpochMs = finishedAt,
             lastSyncErrorSummary = if (hasFailures) lastError else null,
-            lastRejectedCount = currentSnapshot.syncMetadata.lastRejectedCount + rejectedCount,
+            lastRejectedCount = rejectedCount,
           )
           saveSnapshot(currentSnapshot.copy(syncMetadata = updatedMeta))
 
@@ -803,7 +823,10 @@ class RoomOwnerSyncCoordinator(
             )
           }
         }
-      }
+        }
+      } ?: SyncRunResult.Unavailable(
+        "Database maintenance or recovery is in progress. Sync will retry shortly.",
+      )
     } finally {
       syncMutex.unlock()
     }

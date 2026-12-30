@@ -53,6 +53,27 @@ data class OutboxCountsRow(
 )
 
 /**
+ * Per-currency daily sales aggregate so mixed currencies are never summed into one total.
+ */
+data class CurrencyDailySalesRow(
+  val currencyCode: String,
+  val currencyFractionDigits: Int,
+  val totalAmountMinor: Long,
+  val transactionCount: Int,
+)
+
+/**
+ * Per-currency transaction summary bucket for honest multi-currency reporting.
+ */
+data class CurrencyTransactionSummaryRow(
+  val currencyCode: String,
+  val currencyFractionDigits: Int,
+  val transactionCount: Int,
+  val totalSalesMinor: Long,
+  val cashSalesMinor: Long,
+)
+
+/**
  * Atomic, business-isolated Room DAO for Batch 5 sale finalization, payments, receipts,
  * sync outbox, and Batch 6 transaction history / reporting queries.
  * All queries are parameterized and strictly scoped by `businessId`.
@@ -758,4 +779,229 @@ interface SaleDao {
     }
     return requeued
   }
+
+  /**
+   * Keyset-paginated Transaction History query (`ORDER BY createdAtEpochMs DESC, saleId DESC`).
+   * Scales consistently in O(log N + limit) without OFFSET full-skip overhead on deep pages.
+   */
+  @Query(
+    """
+    SELECT
+      s.saleId AS saleId,
+      s.localReference AS localReference,
+      p.localPaymentReference AS paymentReference,
+      s.businessId AS businessId,
+      s.cashierId AS cashierId,
+      s.cashierDisplayName AS cashierDisplayName,
+      s.createdAtEpochMs AS createdAtEpochMs,
+      s.currencyCode AS currencyCode,
+      s.currencyFractionDigits AS currencyFractionDigits,
+      s.grandTotalMinor AS grandTotalMinor,
+      p.paymentMethod AS paymentMethod,
+      COALESCE(si.itemCount, 0) AS itemCount,
+      s.saleStatus AS saleStatus,
+      s.syncStatus AS syncStatus,
+      s.isProvisionalReference AS isProvisionalReference
+    FROM sales s
+    LEFT JOIN (
+      SELECT
+        saleId,
+        MIN(method) AS paymentMethod,
+        MIN(localPaymentReference) AS localPaymentReference
+      FROM payments
+      WHERE businessId = :businessId
+      GROUP BY saleId
+    ) p ON p.saleId = s.saleId
+    LEFT JOIN (
+      SELECT
+        saleId,
+        COALESCE(SUM(quantity), 0) AS itemCount
+      FROM sale_items
+      WHERE businessId = :businessId
+      GROUP BY saleId
+    ) si ON si.saleId = s.saleId
+    WHERE s.businessId = :businessId
+      AND s.saleStatus IN ('COMPLETED_LOCAL', 'PENDING_OWNER_SYNC', 'ACCEPTED_BY_OWNER', 'REJECTED_BY_OWNER')
+      AND (:includeDebugPreview = 1 OR s.syncStatus != 'BLOCKED_DEBUG_PREVIEW')
+      AND (:startEpochMs IS NULL OR s.createdAtEpochMs >= :startEpochMs)
+      AND (:endEpochMsExclusive IS NULL OR s.createdAtEpochMs < :endEpochMsExclusive)
+      AND (
+        :beforeCreatedAtEpochMs IS NULL
+        OR s.createdAtEpochMs < :beforeCreatedAtEpochMs
+        OR (s.createdAtEpochMs = :beforeCreatedAtEpochMs AND s.saleId < :beforeSaleId)
+      )
+      AND (
+        :paymentMethod IS NULL
+        OR EXISTS (
+          SELECT 1 FROM payments pf
+          WHERE pf.businessId = :businessId
+            AND pf.saleId = s.saleId
+            AND pf.method = :paymentMethod
+        )
+      )
+      AND (
+        :escapedQuery = ''
+        OR LOWER(s.localReference) LIKE '%' || LOWER(:escapedQuery) || '%' ESCAPE '\'
+        OR LOWER(COALESCE(p.localPaymentReference, '')) LIKE '%' || LOWER(:escapedQuery) || '%' ESCAPE '\'
+        OR LOWER(s.cashierDisplayName) LIKE '%' || LOWER(:escapedQuery) || '%' ESCAPE '\'
+        OR LOWER(s.cashierId) LIKE '%' || LOWER(:escapedQuery) || '%' ESCAPE '\'
+      )
+    ORDER BY s.createdAtEpochMs DESC, s.saleId DESC
+    LIMIT :limit
+    """,
+  )
+  suspend fun getTransactionHistoryKeysetPage(
+    businessId: String,
+    escapedQuery: String,
+    startEpochMs: Long?,
+    endEpochMsExclusive: Long?,
+    paymentMethod: String?,
+    includeDebugPreview: Boolean,
+    beforeCreatedAtEpochMs: Long? = null,
+    beforeSaleId: String = "",
+    limit: Int,
+  ): List<TransactionHistoryRow>
+
+  /**
+   * Keyset-paginated outbox listing for bounded diagnostics & Sync history views.
+   */
+  @Query(
+    """
+    SELECT * FROM sync_outbox
+    WHERE businessId = :businessId
+      AND (:statusFilter IS NULL OR status = :statusFilter)
+      AND (
+        :beforeCreatedAtEpochMs IS NULL
+        OR createdAtEpochMs < :beforeCreatedAtEpochMs
+        OR (createdAtEpochMs = :beforeCreatedAtEpochMs AND outboxId < :beforeOutboxId)
+      )
+    ORDER BY createdAtEpochMs DESC, outboxId DESC
+    LIMIT :limit
+    """,
+  )
+  suspend fun getOutboxHistoryKeysetPage(
+    businessId: String,
+    statusFilter: String? = null,
+    beforeCreatedAtEpochMs: Long? = null,
+    beforeOutboxId: String = "",
+    limit: Int = 50,
+  ): List<LocalSyncOutboxEntity>
+
+  /**
+   * Per-currency daily sales totals so mixed-currency stores never sum different currencies together.
+   */
+  @Query(
+    """
+    SELECT
+      currencyCode AS currencyCode,
+      MAX(currencyFractionDigits) AS currencyFractionDigits,
+      COALESCE(SUM(grandTotalMinor), 0) AS totalAmountMinor,
+      COUNT(*) AS transactionCount
+    FROM sales
+    WHERE businessId = :businessId
+      AND saleStatus IN ('COMPLETED_LOCAL', 'PENDING_OWNER_SYNC', 'ACCEPTED_BY_OWNER', 'REJECTED_BY_OWNER')
+      AND syncStatus != 'BLOCKED_DEBUG_PREVIEW'
+      AND createdAtEpochMs >= :startOfDayEpochMs
+      AND createdAtEpochMs < :endOfDayEpochMs
+    GROUP BY currencyCode
+    ORDER BY COUNT(*) DESC, currencyCode ASC
+    """,
+  )
+  fun observeDailySalesByCurrency(
+    businessId: String,
+    startOfDayEpochMs: Long,
+    endOfDayEpochMs: Long,
+  ): Flow<List<CurrencyDailySalesRow>>
+
+  /**
+   * Per-currency transaction history summary buckets over distinct finalized sales.
+   */
+  @Query(
+    """
+    SELECT
+      s.currencyCode AS currencyCode,
+      MAX(s.currencyFractionDigits) AS currencyFractionDigits,
+      COUNT(*) AS transactionCount,
+      COALESCE(SUM(s.grandTotalMinor), 0) AS totalSalesMinor,
+      COALESCE(SUM(MIN(COALESCE(p.cashAmountMinor, 0), MAX(COALESCE(s.grandTotalMinor, 0), 0))), 0) AS cashSalesMinor
+    FROM sales s
+    LEFT JOIN (
+      SELECT
+        saleId,
+        COALESCE(SUM(CASE WHEN method = 'CASH' AND paymentStatus = 'COMPLETED_LOCAL' THEN MAX(amountDueMinor, 0) ELSE 0 END), 0) AS cashAmountMinor,
+        MIN(localPaymentReference) AS localPaymentReference
+      FROM payments
+      WHERE businessId = :businessId
+      GROUP BY saleId
+    ) p ON p.saleId = s.saleId
+    WHERE s.businessId = :businessId
+      AND s.saleStatus IN ('COMPLETED_LOCAL', 'PENDING_OWNER_SYNC', 'ACCEPTED_BY_OWNER', 'REJECTED_BY_OWNER')
+      AND (:includeDebugPreview = 1 OR s.syncStatus != 'BLOCKED_DEBUG_PREVIEW')
+      AND (:startEpochMs IS NULL OR s.createdAtEpochMs >= :startEpochMs)
+      AND (:endEpochMsExclusive IS NULL OR s.createdAtEpochMs < :endEpochMsExclusive)
+      AND (
+        :paymentMethod IS NULL
+        OR EXISTS (
+          SELECT 1 FROM payments pf
+          WHERE pf.businessId = :businessId
+            AND pf.saleId = s.saleId
+            AND pf.method = :paymentMethod
+        )
+      )
+      AND (
+        :escapedQuery = ''
+        OR LOWER(s.localReference) LIKE '%' || LOWER(:escapedQuery) || '%' ESCAPE '\'
+        OR LOWER(COALESCE(p.localPaymentReference, '')) LIKE '%' || LOWER(:escapedQuery) || '%' ESCAPE '\'
+        OR LOWER(s.cashierDisplayName) LIKE '%' || LOWER(:escapedQuery) || '%' ESCAPE '\'
+        OR LOWER(s.cashierId) LIKE '%' || LOWER(:escapedQuery) || '%' ESCAPE '\'
+      )
+    GROUP BY s.currencyCode
+    ORDER BY COUNT(*) DESC, s.currencyCode ASC
+    """,
+  )
+  fun observeTransactionCurrencyBuckets(
+    businessId: String,
+    escapedQuery: String,
+    startEpochMs: Long?,
+    endEpochMsExclusive: Long?,
+    paymentMethod: String?,
+    includeDebugPreview: Boolean,
+  ): Flow<List<CurrencyTransactionSummaryRow>>
+
+  /**
+   * Prunes ONLY obsolete, Owner-acknowledged `sync_outbox` metadata entries older than
+   * [cutoffEpochMs] while keeping at least [minRetainCount] newest synced metadata rows.
+   * NEVER deletes finalized `sales`, `sale_items`, `payments`, or any unsynced/failed/rejected/debug row.
+   */
+  @Query(
+    """
+    DELETE FROM sync_outbox
+    WHERE (:businessId IS NULL OR businessId = :businessId)
+      AND entityType = 'SALE'
+      AND status = 'SYNCED'
+      AND ownerAckTimestampMs IS NOT NULL
+      AND updatedAtEpochMs < :cutoffEpochMs
+      AND EXISTS (
+        SELECT 1 FROM sales s
+        WHERE s.businessId = sync_outbox.businessId
+          AND s.saleId = sync_outbox.entityId
+          AND s.syncStatus = 'SYNCED'
+          AND s.saleStatus = 'ACCEPTED_BY_OWNER'
+      )
+      AND outboxId NOT IN (
+        SELECT keep.outboxId FROM sync_outbox keep
+        WHERE keep.businessId = sync_outbox.businessId
+          AND keep.entityType = 'SALE'
+          AND keep.status = 'SYNCED'
+          AND keep.ownerAckTimestampMs IS NOT NULL
+        ORDER BY keep.updatedAtEpochMs DESC, keep.outboxId DESC
+        LIMIT :minRetainCount
+      )
+    """,
+  )
+  suspend fun pruneSyncedOutboxBefore(
+    cutoffEpochMs: Long,
+    minRetainCount: Int = 500,
+    businessId: String? = null,
+  ): Int
 }

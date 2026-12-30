@@ -144,6 +144,7 @@ sealed class CartMutationResult {
   data class NegativePrice(val message: String) : CartMutationResult()
   data class InvalidConfiguration(val message: String) : CartMutationResult()
   data object Overflow : CartMutationResult()
+  data class CartFull(val maxLines: Int = 200) : CartMutationResult()
   data object BusinessMismatch : CartMutationResult()
   data object LineNotFound : CartMutationResult()
   data class PersistenceError(val message: String) : CartMutationResult()

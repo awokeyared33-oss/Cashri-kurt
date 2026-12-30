@@ -7,11 +7,19 @@ import androidx.activity.SystemBarStyle
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import com.example.data.auth.SessionManager
+import com.example.data.backup.BackupRotationManager
+import com.example.data.backup.EncryptedBackupCrypto
+import com.example.data.backup.PortableBackupManager
+import com.example.data.cache.CacheHygieneManager
 import com.example.data.cart.RoomCartRepository
+import com.example.data.diagnostics.SystemHealthDiagnosticsProvider
 import com.example.data.history.RoomTransactionHistoryRepository
+import com.example.data.local.DatabaseMaintenanceManager
+import com.example.data.local.DatabaseRecoveryGate
 import com.example.data.local.KurtJamboDatabase
 import com.example.data.local.RoomCatalogRepository
 import com.example.data.local.RoomSalesSummaryRepository
+import com.example.data.local.StorageGuard
 import com.example.data.payment.RoomSaleRepository
 import com.example.data.reporting.RoomReportingRepository
 import com.example.data.security.KeystoreFinancialConfigStorage
@@ -19,6 +27,8 @@ import com.example.data.security.KeystoreOwnerPairingStorage
 import com.example.data.security.KeystoreSessionStorage
 import com.example.data.staff.RoomStaffAndShiftRepository
 import androidx.lifecycle.lifecycleScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
 import com.example.data.sync.RoomOwnerSyncCoordinator
 import com.example.data.sync.v2.AndroidOwnerV2NetworkHelper
 import com.example.data.sync.v2.KeystoreOwnerV2IdentityStore
@@ -56,7 +66,14 @@ class MainActivity : ComponentActivity() {
     )
 
     val database = KurtJamboDatabase.getInstance(applicationContext)
-    val catalogRepository = RoomCatalogRepository(database.catalogDao())
+    val dbDir = applicationContext.getDatabasePath(KurtJamboDatabase.DATABASE_NAME).parentFile
+      ?: applicationContext.filesDir
+    val storageGuard = StorageGuard.default
+    val catalogRepository = RoomCatalogRepository(
+      dao = database.catalogDao(),
+      storageGuard = storageGuard,
+      storageDir = dbDir,
+    )
     val salesSummaryRepository = RoomSalesSummaryRepository(
       dao = database.catalogDao(),
       saleDao = database.saleDao(),
@@ -70,6 +87,8 @@ class MainActivity : ComponentActivity() {
       saleDao = database.saleDao(),
       cartRepository = cartRepository,
       isDebugBuild = BuildConfig.DEBUG,
+      storageGuard = storageGuard,
+      storageDir = dbDir,
     )
     val transactionHistoryRepository = RoomTransactionHistoryRepository(database.saleDao())
     val reportingRepository = RoomReportingRepository(database.reportingDao())
@@ -155,6 +174,63 @@ class MainActivity : ComponentActivity() {
       },
     )
 
+    val dbFile = applicationContext.getDatabasePath(KurtJamboDatabase.DATABASE_NAME)
+    val backupStagingDir = java.io.File(applicationContext.filesDir, "backup_staging")
+    val backupRotationManager = BackupRotationManager(
+      prefs = applicationContext.getSharedPreferences(BackupRotationManager.PREFS_NAME, MODE_PRIVATE),
+    )
+    val maintenanceManager = DatabaseMaintenanceManager(
+      dbFile = dbFile,
+      writableDatabaseProvider = { KurtJamboDatabase.getInstance(applicationContext).openHelper.writableDatabase },
+      pruneSyncedOutbox = { cutoffMs, minRetain ->
+        KurtJamboDatabase.getInstance(applicationContext).saleDao().pruneSyncedOutboxBefore(
+          cutoffEpochMs = cutoffMs,
+          minRetainCount = minRetain,
+        )
+      },
+      tempDirsProvider = { listOf(backupStagingDir, applicationContext.cacheDir) },
+      storageGuard = storageGuard,
+      prefs = applicationContext.getSharedPreferences(DatabaseMaintenanceManager.PREFS_NAME, MODE_PRIVATE),
+    )
+    val backupManager = PortableBackupManager(
+      dbFile = dbFile,
+      stagingDir = backupStagingDir,
+      storageGuard = storageGuard,
+      rotationManager = backupRotationManager,
+      financialConfigStorage = financialConfigStorage,
+    )
+    val diagnosticsProvider = SystemHealthDiagnosticsProvider(
+      dbFile = dbFile,
+      databaseProvider = { KurtJamboDatabase.getInstance(applicationContext) },
+      maintenanceManager = maintenanceManager,
+      backupRotationManager = backupRotationManager,
+      cacheHygieneManager = CacheHygieneManager.shared,
+      storageGuard = storageGuard,
+      syncDiagnostics = syncDiagnostics,
+    )
+
+    CacheHygieneManager.shared.configureCacheDirsProvider {
+      listOf(applicationContext.cacheDir, backupStagingDir)
+    }
+
+    // Passive, non-blocking startup cleanup & maintenance check (never runs VACUUM on startup).
+    lifecycleScope.launch(Dispatchers.IO) {
+      runCatching {
+        EncryptedBackupCrypto.cleanupInterruptedStagingFiles(
+          stagingDir = backupStagingDir,
+          isProtected = { DatabaseRecoveryGate.isProtectedFile(it) },
+        )
+      }
+      if (maintenanceManager.shouldRunMaintenance()) {
+        runCatching {
+          maintenanceManager.runMaintenancePass(
+            allowVacuum = false,
+            useTruncateCheckpoint = false,
+          )
+        }
+      }
+    }
+
     setContent {
       KurtJamboCashierTheme {
         KJAppRoot(
@@ -170,6 +246,11 @@ class MainActivity : ComponentActivity() {
           preAuthPairingController = preAuthPairingController,
           networkHelper = networkHelper,
           staffAndShiftRepository = staffAndShiftRepository,
+          diagnosticsProvider = diagnosticsProvider,
+          maintenanceManager = maintenanceManager,
+          backupManager = backupManager,
+          backupRotationManager = backupRotationManager,
+          onDatabaseRestored = { recreate() },
           onSaleCompleted = {
             autoSyncManager?.triggerSingleSync(forceImmediate = true)
           },
@@ -196,5 +277,15 @@ class MainActivity : ComponentActivity() {
       sessionManager.verifyActiveSession()
     }
     autoSyncManager?.onAppForegrounded()
+  }
+
+  override fun onTrimMemory(level: Int) {
+    super.onTrimMemory(level)
+    CacheHygieneManager.shared.onTrimMemory(level)
+  }
+
+  override fun onLowMemory() {
+    super.onLowMemory()
+    CacheHygieneManager.shared.onLowMemory()
   }
 }

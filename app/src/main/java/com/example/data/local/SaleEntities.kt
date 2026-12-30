@@ -16,6 +16,8 @@ import androidx.room.PrimaryKey
     Index(value = ["localReference"], unique = true),
     Index(value = ["businessId", "createdAtEpochMs"]),
     Index(value = ["businessId", "syncStatus"]),
+    Index(value = ["businessId", "cashierId", "createdAtEpochMs"]),
+    Index(value = ["businessId", "currencyCode", "createdAtEpochMs"]),
   ],
 )
 data class LocalSaleEntity(
@@ -127,6 +129,7 @@ data class LocalPaymentEntity(
   indices = [
     Index(value = ["idempotencyKey"], unique = true),
     Index(value = ["businessId", "status", "createdAtEpochMs"]),
+    Index(value = ["businessId", "entityId"]),
   ],
 )
 data class LocalSyncOutboxEntity(

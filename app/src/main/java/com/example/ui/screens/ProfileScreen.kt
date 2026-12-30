@@ -21,6 +21,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.BarChart
+import androidx.compose.material.icons.rounded.HealthAndSafety
 import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.Person
 import androidx.compose.material.icons.rounded.PlayArrow
@@ -89,6 +90,7 @@ fun ProfileScreen(
   onConfirmLogout: () -> Unit,
   modifier: Modifier = Modifier,
   onOpenReports: (() -> Unit)? = null,
+  onOpenSystemHealth: (() -> Unit)? = null,
 ) {
   val session = uiState.activeSession
 
@@ -564,6 +566,17 @@ fun ProfileScreen(
               tone = KJStatusTone.NEUTRAL,
             )
           }
+        }
+
+        if (onOpenSystemHealth != null) {
+          KJSecondaryButton(
+            text = "System Health & Backup",
+            onClick = onOpenSystemHealth,
+            leadingIcon = Icons.Rounded.HealthAndSafety,
+            modifier = Modifier
+              .fillMaxWidth()
+              .testTag("profile_system_health_button"),
+          )
         }
 
         if (session != null) {

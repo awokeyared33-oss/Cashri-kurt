@@ -11,6 +11,10 @@
         <exclude domain="sharedpref" path="kj_owner_pairing_prefs.xml" />
         <exclude domain="sharedpref" path="kj_owner_v2_identity_prefs.xml" />
         <exclude domain="sharedpref" path="kj_financial_config_prefs.xml" />
+        <exclude domain="sharedpref" path="kj_backup_history_prefs.xml" />
+        <exclude domain="sharedpref" path="kj_maintenance_prefs.xml" />
+        <exclude domain="file" path="backup_staging" />
+        <exclude domain="file" path="local_backups" />
     </cloud-backup>
     <device-transfer>
         <!-- Exclude operational Room database and SQLite auxiliary files (WAL/SHM/journal) -->
@@ -23,5 +27,9 @@
         <exclude domain="sharedpref" path="kj_owner_pairing_prefs.xml" />
         <exclude domain="sharedpref" path="kj_owner_v2_identity_prefs.xml" />
         <exclude domain="sharedpref" path="kj_financial_config_prefs.xml" />
+        <exclude domain="sharedpref" path="kj_backup_history_prefs.xml" />
+        <exclude domain="sharedpref" path="kj_maintenance_prefs.xml" />
+        <exclude domain="file" path="backup_staging" />
+        <exclude domain="file" path="local_backups" />
     </device-transfer>
 </data-extraction-rules>

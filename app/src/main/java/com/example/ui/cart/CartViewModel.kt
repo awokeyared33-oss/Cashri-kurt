@@ -186,6 +186,9 @@ class CartViewModel(
       CartMutationResult.Overflow -> _feedbackEvents.emit(
         CartFeedbackEvent.ErrorMessage("Order total exceeds supported safe numeric limit."),
       )
+      is CartMutationResult.CartFull -> _feedbackEvents.emit(
+        CartFeedbackEvent.ErrorMessage("Cart limit reached (${result.maxLines} distinct lines). Complete or remove items first."),
+      )
       CartMutationResult.BusinessMismatch -> _feedbackEvents.emit(
         CartFeedbackEvent.ErrorMessage("Business context mismatch prevented this change."),
       )

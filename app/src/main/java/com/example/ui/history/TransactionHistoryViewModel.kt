@@ -10,6 +10,7 @@ import com.example.domain.history.DateRangeFilter
 import com.example.domain.history.DateRangePreset
 import com.example.domain.history.PaymentMethodFilter
 import com.example.domain.history.TransactionDateFormatter
+import com.example.domain.history.TransactionHistoryCursor
 import com.example.domain.history.TransactionHistoryItem
 import com.example.domain.history.TransactionHistorySummary
 import com.example.domain.payment.PaymentMethod
@@ -105,12 +106,20 @@ class TransactionHistoryViewModel(
     val query: String = "",
     val dateRangeFilter: DateRangeFilter = DateRangeFilter.Today,
     val paymentMethodFilter: PaymentMethodFilter = PaymentMethodFilter.All,
-    val loadedLimit: Int = TransactionHistoryRepository.DEFAULT_PAGE_SIZE,
     val retryNonce: Int = 0,
   )
 
+  private data class ExtraPagedState(
+    val items: List<TransactionHistoryItem> = emptyList(),
+    val nextCursor: TransactionHistoryCursor? = null,
+    val hasMore: Boolean = false,
+    val isLoadingMore: Boolean = false,
+  )
+
   private val rawSearchQuery = MutableStateFlow("")
-  private val queryParams = MutableStateFlow(QueryParams(loadedLimit = pageSize))
+  private val queryParams = MutableStateFlow(QueryParams())
+  private val extraPages = MutableStateFlow(ExtraPagedState())
+  private var latestFirstPageCursor: TransactionHistoryCursor? = null
 
   private val _uiState = MutableStateFlow(
     TransactionHistoryUiState(
@@ -132,11 +141,9 @@ class TransactionHistoryViewModel(
         .debounce { query -> if (query.isBlank() || searchDebounceMs <= 0L) 0L else searchDebounceMs }
         .distinctUntilChanged()
         .collect { debouncedQuery ->
+          extraPages.value = ExtraPagedState()
           queryParams.update {
-            it.copy(
-              query = debouncedQuery,
-              loadedLimit = pageSize,
-            )
+            it.copy(query = debouncedQuery)
           }
         }
     }
@@ -181,7 +188,7 @@ class TransactionHistoryViewModel(
             dateRange = resolvedRange,
             paymentMethod = params.paymentMethodFilter.method,
             includeDebugPreview = includeDebugPreview,
-            limit = params.loadedLimit,
+            limit = pageSize,
           )
           val summaryFlow = repository.observeSummary(
             businessId = activeBusinessId,
@@ -191,10 +198,25 @@ class TransactionHistoryViewModel(
             includeDebugPreview = includeDebugPreview,
           )
 
-          combine(pageFlow, summaryFlow) { page, summary ->
+          combine(pageFlow, summaryFlow, extraPages) { page, summary, extra ->
+            latestFirstPageCursor = page.nextCursor
+            val combinedItems = if (extra.items.isEmpty()) {
+              page.items
+            } else {
+              val seen = HashSet<String>(page.items.size + extra.items.size)
+              val merged = ArrayList<TransactionHistoryItem>(page.items.size + extra.items.size)
+              for (item in page.items) {
+                if (seen.add(item.saleId)) merged.add(item)
+              }
+              for (item in extra.items) {
+                if (seen.add(item.saleId)) merged.add(item)
+              }
+              merged
+            }
+            val effectiveHasMore = if (extra.items.isEmpty()) page.hasMore else extra.hasMore
             HistoryBundle(
-              items = page.items,
-              hasMore = page.hasMore,
+              items = combinedItems,
+              hasMore = effectiveHasMore,
               summary = summary,
               params = params,
               errorMessage = null,
@@ -274,11 +296,9 @@ class TransactionHistoryViewModel(
         customDateError = null,
       )
     }
+    extraPages.value = ExtraPagedState()
     queryParams.update {
-      it.copy(
-        dateRangeFilter = DateRangeFilter(preset = preset),
-        loadedLimit = pageSize,
-      )
+      it.copy(dateRangeFilter = DateRangeFilter(preset = preset))
     }
   }
 
@@ -304,11 +324,9 @@ class TransactionHistoryViewModel(
         customDateError = null,
       )
     }
+    extraPages.value = ExtraPagedState()
     queryParams.update {
-      it.copy(
-        dateRangeFilter = customFilter,
-        loadedLimit = pageSize,
-      )
+      it.copy(dateRangeFilter = customFilter)
     }
     return true
   }
@@ -326,11 +344,9 @@ class TransactionHistoryViewModel(
     // Refuse unavailable payment methods even if called programmatically.
     if (filter.method != null && !filter.method.isAvailableInBatch5) return
     _uiState.update { it.copy(paymentMethodFilter = filter) }
+    extraPages.value = ExtraPagedState()
     queryParams.update {
-      it.copy(
-        paymentMethodFilter = filter,
-        loadedLimit = pageSize,
-      )
+      it.copy(paymentMethodFilter = filter)
     }
   }
 
@@ -348,12 +364,12 @@ class TransactionHistoryViewModel(
       )
     }
     rawSearchQuery.value = ""
+    extraPages.value = ExtraPagedState()
     queryParams.update {
       it.copy(
         query = "",
         dateRangeFilter = DateRangeFilter.AllHistory,
         paymentMethodFilter = PaymentMethodFilter.All,
-        loadedLimit = pageSize,
       )
     }
   }
@@ -361,14 +377,49 @@ class TransactionHistoryViewModel(
   fun onLoadMore() {
     val currentState = _uiState.value.contentState
     if (currentState !is HistoryContentState.Ready || !currentState.hasMore) return
-    queryParams.update { current ->
-      val nextLimit = (current.loadedLimit + pageSize)
-        .coerceAtMost(TransactionHistoryRepository.MAX_PAGE_LIMIT)
-      current.copy(loadedLimit = nextLimit)
+    val currentExtra = extraPages.value
+    if (currentExtra.isLoadingMore) return
+    val cursor = if (currentExtra.items.isEmpty()) {
+      latestFirstPageCursor
+    } else {
+      currentExtra.nextCursor
+    } ?: return
+    val snapshotParams = queryParams.value
+    val resolvedRange = runCatching {
+      snapshotParams.dateRangeFilter.resolve(nowEpochMs = clockMs(), timeZone = timeZone)
+    }.getOrNull() ?: return
+
+    extraPages.update { it.copy(isLoadingMore = true) }
+    viewModelScope.launch {
+      try {
+        val nextPage = repository.getHistoryKeysetPage(
+          businessId = activeBusinessId,
+          query = snapshotParams.query,
+          dateRange = resolvedRange,
+          paymentMethod = snapshotParams.paymentMethodFilter.method,
+          includeDebugPreview = includeDebugPreview,
+          cursor = cursor,
+          limit = pageSize,
+        )
+        // Guard against stale response if filters changed mid-flight.
+        if (queryParams.value != snapshotParams) return@launch
+        extraPages.update { prev ->
+          val merged = (prev.items + nextPage.items).distinctBy { it.saleId }
+          ExtraPagedState(
+            items = merged,
+            nextCursor = nextPage.nextCursor,
+            hasMore = nextPage.hasMore && merged.size < TransactionHistoryRepository.MAX_PAGE_LIMIT,
+            isLoadingMore = false,
+          )
+        }
+      } catch (_: Throwable) {
+        extraPages.update { it.copy(isLoadingMore = false) }
+      }
     }
   }
 
   fun onRetry() {
+    extraPages.value = ExtraPagedState()
     _uiState.update { it.copy(contentState = HistoryContentState.Loading) }
     queryParams.update { it.copy(retryNonce = it.retryNonce + 1) }
   }

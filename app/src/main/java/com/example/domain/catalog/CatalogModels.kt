@@ -176,9 +176,17 @@ data class SalesSummarySnapshot(
   val totalAmountMinor: Long = 0L,
   val transactionCount: Int = 0,
   val currencyCode: String = MoneyFormatter.DEFAULT_CURRENCY_CODE,
+  val currencyFractionDigits: Int = 2,
+  val hasMixedCurrencies: Boolean = false,
 ) {
   val formattedTotal: String
-    get() = MoneyFormatter.formatMinorUnits(totalAmountMinor)
+    get() = MoneyFormatter.formatMinorUnits(
+      amountMinor = totalAmountMinor,
+      currencyConfig = com.example.domain.finance.CurrencyConfig(
+        code = currencyCode,
+        fractionDigits = currencyFractionDigits,
+      ),
+    )
 }
 
 /**

@@ -202,10 +202,16 @@ fun TransactionHistoryScreen(
       }
 
       item(key = "history_summary") {
-        val countSubtitle = when (uiState.summary.transactionCount) {
+        val baseCountSubtitle = when (uiState.summary.transactionCount) {
           0 -> stringResource(R.string.history_summary_count_zero)
           1 -> stringResource(R.string.history_summary_count_one)
           else -> stringResource(R.string.history_summary_count_many, uiState.summary.transactionCount)
+        }
+        val countSubtitle = if (uiState.summary.hasMixedCurrencies) {
+          val codes = uiState.summary.currencyBuckets.joinToString(", ") { it.currencyConfig.code }
+          "$baseCountSubtitle • Mixed currencies ($codes) — showing $currency only"
+        } else {
+          baseCountSubtitle
         }
         Column(
           modifier = Modifier

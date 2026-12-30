@@ -923,41 +923,48 @@ class OwnerV2LanClient(
 
         val rawIn = BufferedInputStream(socket.getInputStream())
         val statusLine = readLineCrLf(rawIn) ?: return null
-        val statusCode = statusLine.split(" ").getOrNull(1)?.toIntOrNull() ?: 502
+        val statusCode = parseHttpStatusCode(statusLine) ?: return null
         var contentLength = -1
+        var hasContentLength = false
+        var invalidContentLength = false
+        var isChunked = false
+        var headerCount = 0
         while (true) {
           val line = readLineCrLf(rawIn) ?: break
           if (line.isEmpty()) break
+          headerCount++
+          if (headerCount > MAX_HEADER_COUNT) {
+            throw IllegalStateException("HTTP response exceeded header count limit")
+          }
           val colon = line.indexOf(':')
           if (colon > 0) {
             val k = line.substring(0, colon).trim().lowercase(Locale.ROOT)
             val v = line.substring(colon + 1).trim()
             if (k == "content-length") {
-              contentLength = v.toIntOrNull() ?: -1
+              val parsed = v.toIntOrNull()
+              if (parsed == null || parsed < 0 || (hasContentLength && contentLength != parsed)) {
+                invalidContentLength = true
+              } else {
+                hasContentLength = true
+                contentLength = parsed
+              }
+            } else if (k == "transfer-encoding") {
+              if (v.lowercase(Locale.ROOT).contains("chunked")) {
+                isChunked = true
+              }
             }
           }
         }
-        if (contentLength > LanV2SecureChannel.MAX_HTTP_BODY_BYTES) {
+        if (invalidContentLength) {
+          throw IllegalStateException("Owner HTTP response has invalid Content-Length")
+        }
+        if (hasContentLength && contentLength > LanV2SecureChannel.MAX_HTTP_BODY_BYTES) {
           throw IllegalStateException("Owner HTTP response exceeds 2 MiB limit")
         }
-        val responseBody = if (contentLength >= 0) {
-          val buf = ByteArray(contentLength)
-          var totalRead = 0
-          while (totalRead < contentLength) {
-            val r = rawIn.read(buf, totalRead, contentLength - totalRead)
-            if (r == -1) break
-            totalRead += r
-          }
-          String(buf, 0, totalRead, Charsets.UTF_8)
-        } else {
-          val outBuf = ByteArrayOutputStream()
-          val chunk = ByteArray(4096)
-          while (outBuf.size() < LanV2SecureChannel.MAX_HTTP_BODY_BYTES) {
-            val r = rawIn.read(chunk)
-            if (r == -1) break
-            outBuf.write(chunk, 0, minOf(r, LanV2SecureChannel.MAX_HTTP_BODY_BYTES - outBuf.size()))
-          }
-          outBuf.toString(Charsets.UTF_8.name())
+        val responseBody = when {
+          isChunked -> readChunkedBody(rawIn, LanV2SecureChannel.MAX_HTTP_BODY_BYTES)
+          hasContentLength -> readFixedLengthBody(rawIn, contentLength)
+          else -> readBoundedUntilEof(rawIn, LanV2SecureChannel.MAX_HTTP_BODY_BYTES)
         }
         diagnostics.record(
           SyncDiagnosticStage.TCP_HTTP_CONNECT,
@@ -974,6 +981,94 @@ class OwnerV2LanClient(
       )
       null
     }
+  }
+
+  internal fun parseHttpStatusCode(statusLine: String): Int? {
+    val trimmed = statusLine.trim()
+    if (!trimmed.startsWith("HTTP/1.")) return null
+    val parts = trimmed.split(Regex("\\s+"), limit = 3)
+    if (parts.size < 2) return null
+    val code = parts[1].toIntOrNull() ?: return null
+    return if (code in 100..599) code else null
+  }
+
+  internal fun readFixedLengthBody(input: InputStream, contentLength: Int): String {
+    if (contentLength <= 0) return ""
+    val outBuf = ByteArrayOutputStream(minOf(contentLength, STREAM_BUFFER_BYTES))
+    val chunk = ByteArray(STREAM_BUFFER_BYTES)
+    var remaining = contentLength
+    while (remaining > 0) {
+      val toRead = minOf(remaining, chunk.size)
+      val r = input.read(chunk, 0, toRead)
+      if (r == -1) {
+        throw java.io.EOFException("Truncated HTTP response body: missing $remaining bytes")
+      }
+      outBuf.write(chunk, 0, r)
+      remaining -= r
+    }
+    return outBuf.toString(Charsets.UTF_8.name())
+  }
+
+  internal fun readBoundedUntilEof(input: InputStream, maxBytes: Int): String {
+    val outBuf = ByteArrayOutputStream()
+    val chunk = ByteArray(STREAM_BUFFER_BYTES)
+    while (true) {
+      val r = input.read(chunk)
+      if (r == -1) break
+      if (outBuf.size() + r > maxBytes) {
+        throw IllegalStateException("Owner HTTP response exceeds 2 MiB limit")
+      }
+      outBuf.write(chunk, 0, r)
+    }
+    return outBuf.toString(Charsets.UTF_8.name())
+  }
+
+  internal fun readChunkedBody(input: InputStream, maxBytes: Int): String {
+    val outBuf = ByteArrayOutputStream()
+    val chunk = ByteArray(STREAM_BUFFER_BYTES)
+    var chunkCount = 0
+    while (true) {
+      chunkCount++
+      if (chunkCount > MAX_CHUNK_COUNT) {
+        throw IllegalStateException("Owner HTTP chunked response exceeded chunk limit")
+      }
+      val sizeLine = readLineCrLf(input)
+        ?: throw java.io.EOFException("Unexpected EOF reading HTTP chunk size")
+      val sizeToken = sizeLine.substringBefore(';').trim()
+      val chunkSize = sizeToken.toIntOrNull(16)
+        ?: throw IllegalStateException("Malformed HTTP chunk size")
+      if (chunkSize < 0) {
+        throw IllegalStateException("Negative HTTP chunk size")
+      }
+      if (chunkSize == 0) {
+        // Consume optional trailers up to bounded limit.
+        var trailers = 0
+        while (trailers <= MAX_HEADER_COUNT) {
+          val trailer = readLineCrLf(input) ?: break
+          if (trailer.isEmpty()) break
+          trailers++
+        }
+        break
+      }
+      if (outBuf.size() + chunkSize > maxBytes) {
+        throw IllegalStateException("Owner HTTP chunked response exceeds 2 MiB limit")
+      }
+      var remaining = chunkSize
+      while (remaining > 0) {
+        val r = input.read(chunk, 0, minOf(remaining, chunk.size))
+        if (r == -1) {
+          throw java.io.EOFException("Unexpected EOF reading HTTP chunk payload")
+        }
+        outBuf.write(chunk, 0, r)
+        remaining -= r
+      }
+      val crlf = readLineCrLf(input)
+        ?: throw java.io.EOFException("Missing CRLF after HTTP chunk payload")
+      if (crlf.isNotEmpty()) {
+        throw IllegalStateException("Malformed CRLF delimiter after HTTP chunk payload")
+      }
+    }
+    return outBuf.toString(Charsets.UTF_8.name())
   }
 
   private fun readLineCrLf(input: InputStream): String? {
@@ -1020,5 +1115,8 @@ class OwnerV2LanClient(
     const val DEFAULT_CONNECT_TIMEOUT_MS = 6_000
     const val DEFAULT_READ_TIMEOUT_MS = 15_000
     private const val MAX_HEADER_LINE_BYTES = 16 * 1024
+    private const val STREAM_BUFFER_BYTES = 8 * 1024
+    private const val MAX_HEADER_COUNT = 128
+    private const val MAX_CHUNK_COUNT = 4096
   }
 }

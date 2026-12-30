@@ -1,6 +1,7 @@
 package com.example.data.cart
 
 import com.example.data.local.CartDao
+import com.example.data.local.DatabaseRecoveryGate
 import com.example.data.local.LocalCartHeaderEntity
 import com.example.data.local.LocalCartItemEntity
 import com.example.data.security.FinancialConfigStorage
@@ -48,6 +49,7 @@ class RoomCartRepository(
   private val taxConfiguration: TaxConfiguration = TaxConfiguration.Unconfigured,
   private val clockMs: () -> Long = { System.currentTimeMillis() },
   private val financialConfigStorage: FinancialConfigStorage? = null,
+  private val recoveryGate: DatabaseRecoveryGate = DatabaseRecoveryGate,
 ) : CartRepository {
 
   private val scope = CoroutineScope(SupervisorJob() + ioDispatcher)
@@ -183,8 +185,17 @@ class RoomCartRepository(
       val currentBiz = activeBusinessId
       if (currentBiz.isBlank()) return
       try {
-        val entities = withContext(ioDispatcher) {
-          cartDao.getItemsForBusiness(currentBiz)
+        val entities = recoveryGate.runWithWriteAccess {
+          withContext(ioDispatcher) {
+            cartDao.getItemsForBusiness(currentBiz)
+          }
+        } ?: run {
+          publishSnapshot(
+            _snapshot.value.copy(
+              persistenceError = "Database is temporarily busy with maintenance or recovery.",
+            ),
+          )
+          return
         }
         publishSnapshot(
           CartSnapshot(
@@ -212,8 +223,20 @@ class RoomCartRepository(
 
   private suspend fun restoreFromDatabaseLocked(businessId: String) {
     try {
-      val entities = withContext(ioDispatcher) {
-        cartDao.getItemsForBusiness(businessId)
+      val entities = recoveryGate.runWithWriteAccess {
+        withContext(ioDispatcher) {
+          cartDao.getItemsForBusiness(businessId)
+        }
+      } ?: run {
+        publishSnapshot(
+          _snapshot.value.copy(
+            businessId = businessId,
+            cartId = cartIdFor(businessId),
+            isRestoring = false,
+            persistenceError = "Database is temporarily busy with maintenance or recovery.",
+          ),
+        )
+        return
       }
       val restoredItems = entities.map { it.toDomain() }
       val mergedItems = synchronized(stateLock) {
@@ -262,6 +285,9 @@ class RoomCartRepository(
     if (product.unitPriceMinor < 0L) {
       return CartAddResult.Unavailable(product.name)
     }
+    if (recoveryGate.isExclusiveRecoveryActive()) {
+      return CartAddResult.Unavailable("${product.name} (database recovery in progress)")
+    }
 
     val optimistic = synchronized(stateLock) {
       if (this.activeBusinessId.isNotBlank() && this.activeBusinessId != activeBusinessId) {
@@ -289,6 +315,11 @@ class RoomCartRepository(
       val lineId = CartLineItem.computeLineId(activeBusinessId, product.id, configKey)
       val currentList = _snapshot.value.items.toMutableList()
       val existingIndex = currentList.indexOfFirst { it.lineId == lineId }
+      if (existingIndex < 0 && currentList.size >= CartDao.MAX_CART_LINES) {
+        return CartAddResult.Unavailable(
+          "${product.name} (cart limit of ${CartDao.MAX_CART_LINES} distinct lines reached)",
+        )
+      }
       val nextQty = if (existingIndex >= 0) currentList[existingIndex].quantity + 1 else 1
       if (nextQty <= 0 || nextQty > FinancialEngine.MAX_LINE_QUANTITY) {
         return CartAddResult.Unavailable(product.name)
@@ -413,6 +444,9 @@ class RoomCartRepository(
     val now = clockMs()
     val currentList = _snapshot.value.items.toMutableList()
     val existingIndex = currentList.indexOfFirst { it.lineId == lineId }
+    if (existingIndex < 0 && currentList.size >= CartDao.MAX_CART_LINES) {
+      return@withLock CartMutationResult.CartFull(CartDao.MAX_CART_LINES)
+    }
 
     val existingQty = if (existingIndex >= 0) currentList[existingIndex].quantity else 0
     val nextQty = existingQty.toLong() + quantity.toLong()
@@ -545,8 +579,15 @@ class RoomCartRepository(
     if (index < 0) return@withLock CartMutationResult.LineNotFound
 
     try {
-      withContext(ioDispatcher) {
-        cartDao.deleteItem(activeBusinessId, lineId)
+      val deleted = recoveryGate.runWithWriteAccess {
+        withContext(ioDispatcher) {
+          cartDao.deleteItem(activeBusinessId, lineId)
+        }
+      }
+      if (deleted == null) {
+        val msg = "Database is temporarily busy with maintenance or recovery."
+        publishSnapshot(_snapshot.value.copy(persistenceError = msg))
+        return@withLock CartMutationResult.PersistenceError(msg)
       }
     } catch (e: Exception) {
       val msg = e.message ?: "Unable to remove item from saved cart."
@@ -567,8 +608,15 @@ class RoomCartRepository(
       return@withLock CartMutationResult.Success()
     }
     try {
-      withContext(ioDispatcher) {
-        cartDao.clearBusinessCart(targetBiz)
+      val cleared = recoveryGate.runWithWriteAccess {
+        withContext(ioDispatcher) {
+          cartDao.clearBusinessCart(targetBiz)
+        }
+      }
+      if (cleared == null) {
+        val msg = "Database is temporarily busy with maintenance or recovery."
+        publishSnapshot(_snapshot.value.copy(persistenceError = msg))
+        return@withLock CartMutationResult.PersistenceError(msg)
       }
     } catch (e: Exception) {
       val msg = e.message ?: "Unable to clear saved cart."
@@ -605,7 +653,28 @@ class RoomCartRepository(
     if (bizToClear.isNotBlank()) {
       scope.launch {
         mutex.withLock {
-          runCatching { cartDao.clearBusinessCart(bizToClear) }
+          try {
+            val cleared = recoveryGate.runWithWriteAccess {
+              withContext(ioDispatcher) {
+                cartDao.clearBusinessCart(bizToClear)
+              }
+            }
+            if (cleared == null && activeBusinessId == bizToClear) {
+              publishSnapshot(
+                _snapshot.value.copy(
+                  persistenceError = "Unable to clear saved cart while database maintenance or recovery is active.",
+                ),
+              )
+            }
+          } catch (e: Exception) {
+            if (activeBusinessId == bizToClear) {
+              publishSnapshot(
+                _snapshot.value.copy(
+                  persistenceError = e.message ?: "Unable to clear saved cart from database.",
+                ),
+              )
+            }
+          }
         }
       }
     }
@@ -680,10 +749,18 @@ class RoomCartRepository(
 
       if (!changed) return
       try {
-        withContext(ioDispatcher) {
-          cartDao.upsertItems(updatedItems.map { it.toEntity() })
+        val synced = recoveryGate.runWithWriteAccess {
+          withContext(ioDispatcher) {
+            cartDao.upsertItems(updatedItems.map { it.toEntity() })
+          }
         }
-        publishSnapshot(_snapshot.value.copy(items = updatedItems, persistenceError = null))
+        if (synced == null) {
+          publishSnapshot(
+            _snapshot.value.copy(persistenceError = "Unable to sync cart metadata while recovery is active."),
+          )
+        } else {
+          publishSnapshot(_snapshot.value.copy(items = updatedItems, persistenceError = null))
+        }
       } catch (e: Exception) {
         publishSnapshot(
           _snapshot.value.copy(persistenceError = e.message ?: "Unable to sync cart metadata."),
@@ -739,19 +816,26 @@ class RoomCartRepository(
     )
 
     try {
-      withContext(ioDispatcher) {
-        cartDao.replaceLineConfiguration(
-          businessId = activeBusinessId,
-          oldLineId = lineId,
-          header = LocalCartHeaderEntity(
-            cartId = cartIdFor(activeBusinessId),
+      val replaced = recoveryGate.runWithWriteAccess {
+        withContext(ioDispatcher) {
+          cartDao.replaceLineConfiguration(
             businessId = activeBusinessId,
-            currencyCode = activeCurrencyConfig.code,
-            createdAtEpochMs = existing.createdAtEpochMs,
-            updatedAtEpochMs = now,
-          ),
-          newItem = updatedItem.toEntity(),
-        )
+            oldLineId = lineId,
+            header = LocalCartHeaderEntity(
+              cartId = cartIdFor(activeBusinessId),
+              businessId = activeBusinessId,
+              currencyCode = activeCurrencyConfig.code,
+              createdAtEpochMs = existing.createdAtEpochMs,
+              updatedAtEpochMs = now,
+            ),
+            newItem = updatedItem.toEntity(),
+          )
+        }
+      }
+      if (replaced == null) {
+        val msg = "Database is temporarily busy with maintenance or recovery."
+        publishSnapshot(_snapshot.value.copy(persistenceError = msg))
+        return@withLock CartMutationResult.PersistenceError(msg)
       }
     } catch (e: Exception) {
       val msg = e.message ?: "Unable to update product configuration."
@@ -773,19 +857,30 @@ class RoomCartRepository(
   private suspend fun persistLineSafely(line: CartLineItem): Boolean {
     return try {
       val now = clockMs()
-      withContext(ioDispatcher) {
-        cartDao.upsertHeaderAndItem(
-          header = LocalCartHeaderEntity(
-            cartId = line.cartId,
-            businessId = line.businessId,
-            currencyCode = line.currencyCode,
-            createdAtEpochMs = line.createdAtEpochMs,
-            updatedAtEpochMs = now,
-          ),
-          item = line.toEntity(),
-        )
+      val saved = recoveryGate.runWithWriteAccess {
+        withContext(ioDispatcher) {
+          cartDao.upsertHeaderAndItem(
+            header = LocalCartHeaderEntity(
+              cartId = line.cartId,
+              businessId = line.businessId,
+              currencyCode = line.currencyCode,
+              createdAtEpochMs = line.createdAtEpochMs,
+              updatedAtEpochMs = now,
+            ),
+            item = line.toEntity(),
+          )
+        }
       }
-      true
+      if (saved == null) {
+        publishSnapshot(
+          _snapshot.value.copy(
+            persistenceError = "Database is temporarily busy with maintenance or recovery. Cart change kept in memory only.",
+          ),
+        )
+        false
+      } else {
+        true
+      }
     } catch (e: Exception) {
       publishSnapshot(
         _snapshot.value.copy(persistenceError = e.message ?: "Unable to persist cart changes."),

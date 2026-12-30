@@ -30,9 +30,13 @@ import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
 import com.example.BuildConfig
 import com.example.data.auth.SessionManager
+import com.example.data.backup.BackupRotationManager
+import com.example.data.backup.PortableBackupManager
 import com.example.data.cart.InMemoryCartRepository
+import com.example.data.diagnostics.SystemHealthDiagnosticsProvider
 import com.example.data.history.TransactionHistoryRepository
 import com.example.data.local.CatalogRepository
+import com.example.data.local.DatabaseMaintenanceManager
 import com.example.data.local.SalesSummaryRepository
 import com.example.data.payment.SaleFinalizerRepository
 import com.example.data.reporting.ReportingRepository
@@ -290,6 +294,11 @@ fun KJAppRoot(
   networkHelper: OwnerV2NetworkHelper? = null,
   staffAndShiftRepository: StaffAndShiftRepository? = null,
   receiptPrinter: ReceiptPrinter = UnconfiguredReceiptPrinter,
+  diagnosticsProvider: SystemHealthDiagnosticsProvider? = null,
+  maintenanceManager: DatabaseMaintenanceManager? = null,
+  backupManager: PortableBackupManager? = null,
+  backupRotationManager: BackupRotationManager? = null,
+  onDatabaseRestored: () -> Unit = {},
   onSaleCompleted: (() -> Unit)? = null,
 ) {
   val sessionState by sessionManager.sessionState.collectAsStateWithLifecycle()
@@ -374,6 +383,11 @@ fun KJAppRoot(
         ownerV2IdentityStore = ownerV2IdentityStore,
         staffAndShiftRepository = staffAndShiftRepository,
         receiptPrinter = receiptPrinter,
+        diagnosticsProvider = diagnosticsProvider,
+        maintenanceManager = maintenanceManager,
+        backupManager = backupManager,
+        backupRotationManager = backupRotationManager,
+        onDatabaseRestored = onDatabaseRestored,
         onSaleCompleted = onSaleCompleted,
         modifier = modifier,
       )
@@ -404,6 +418,11 @@ fun KJAppShell(
   ownerV2IdentityStore: OwnerV2IdentityStore? = null,
   staffAndShiftRepository: StaffAndShiftRepository? = null,
   receiptPrinter: ReceiptPrinter = UnconfiguredReceiptPrinter,
+  diagnosticsProvider: SystemHealthDiagnosticsProvider? = null,
+  maintenanceManager: DatabaseMaintenanceManager? = null,
+  backupManager: PortableBackupManager? = null,
+  backupRotationManager: BackupRotationManager? = null,
+  onDatabaseRestored: () -> Unit = {},
   onSaleCompleted: (() -> Unit)? = null,
 ) {
   val context = LocalContext.current
@@ -443,6 +462,7 @@ fun KJAppShell(
   var isCheckoutVisible by remember(activeSession?.sessionId) { mutableStateOf(false) }
   var activeTransactionSaleId by remember(activeSession?.sessionId) { mutableStateOf<String?>(null) }
   var isReportsVisible by remember(activeSession?.sessionId) { mutableStateOf(false) }
+  var isSystemHealthVisible by remember(activeSession?.sessionId) { mutableStateOf(false) }
 
   val backStackEntry by navController.currentBackStackEntryAsState()
   val currentDestination = KJDestination.fromRoute(backStackEntry?.destination?.route)
@@ -631,6 +651,7 @@ fun KJAppShell(
               onLogoutConfirmed?.invoke()
             },
             onOpenReports = { isReportsVisible = true },
+            onOpenSystemHealth = { isSystemHealthVisible = true },
           )
         }
       }
@@ -800,7 +821,26 @@ fun KJAppShell(
         )
       }
 
-      if (activeProductDetails == null && !isCheckoutVisible && activeTransactionSaleId == null && !isReportsVisible) {
+      if (isSystemHealthVisible) {
+        val syncSnapshot by effectiveSyncCoordinator.observeSnapshot()
+          .collectAsStateWithLifecycle(initialValue = com.example.domain.sync.OwnerPairingSnapshot())
+        com.example.ui.screens.SystemHealthAndBackupScreen(
+          businessId = activeSession?.businessId?.takeIf { it.isNotBlank() },
+          ownerPaired = syncSnapshot.pairingRecord != null,
+          lastSyncAttemptEpochMs = syncSnapshot.syncMetadata.lastSyncAttemptEpochMs,
+          diagnosticsProvider = diagnosticsProvider,
+          maintenanceManager = maintenanceManager,
+          backupManager = backupManager,
+          backupRotationManager = backupRotationManager,
+          onBack = { isSystemHealthVisible = false },
+          onDatabaseRestored = onDatabaseRestored,
+          modifier = Modifier
+            .fillMaxSize()
+            .windowInsetsPadding(WindowInsets.safeDrawing),
+        )
+      }
+
+      if (activeProductDetails == null && !isCheckoutVisible && activeTransactionSaleId == null && !isReportsVisible && !isSystemHealthVisible) {
         KJCustomBottomNavigation(
           destinations = KJDestination.entries,
           selectedDestination = currentDestination,

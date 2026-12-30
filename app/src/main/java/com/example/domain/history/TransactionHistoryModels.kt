@@ -267,6 +267,27 @@ data class TransactionHistoryItem(
 }
 
 /**
+ * Single-currency summary bucket so mixed currencies are never silently combined.
+ */
+data class CurrencySummaryBucket(
+  val currencyConfig: CurrencyConfig,
+  val transactionCount: Int,
+  val totalSalesMinor: Long,
+  val cashSalesMinor: Long,
+) {
+  val formattedTotalSales: String
+    get() = MoneyFormatter.formatMinorUnits(totalSalesMinor, currencyConfig = currencyConfig)
+}
+
+/**
+ * Stable keyset pagination cursor for finalized transaction history (`createdAtEpochMs DESC, saleId DESC`).
+ */
+data class TransactionHistoryCursor(
+  val createdAtEpochMs: Long,
+  val saleId: String,
+)
+
+/**
  * Efficient aggregate summary for the currently filtered finalized sales period.
  * Computed directly in SQLite over distinct finalized sale headers with zero double-counting.
  */
@@ -278,6 +299,8 @@ data class TransactionHistorySummary(
   val syncedCount: Int = 0,
   val debugPreviewCount: Int = 0,
   val currencyConfig: CurrencyConfig = CurrencyConfig.ETB,
+  val hasMixedCurrencies: Boolean = false,
+  val currencyBuckets: List<CurrencySummaryBucket> = emptyList(),
 ) {
   val formattedTotalSales: String
     get() = MoneyFormatter.formatMinorUnits(totalSalesMinor, currencyConfig = currencyConfig)
@@ -293,6 +316,7 @@ data class TransactionHistoryPage(
   val items: List<TransactionHistoryItem>,
   val hasMore: Boolean,
   val nextOffset: Int,
+  val nextCursor: TransactionHistoryCursor? = null,
 )
 
 /**

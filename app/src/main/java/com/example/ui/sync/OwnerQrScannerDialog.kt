@@ -289,34 +289,18 @@ private fun Camera2QrPreview(
   val reader = remember { createQrReader() }
   val isDecoding = remember { AtomicBoolean(false) }
 
-  val holder = remember {
-    object {
-      var thread: HandlerThread? = null
-      var handler: Handler? = null
-      var camera: CameraDevice? = null
-      var session: CameraCaptureSession? = null
-      var imageReader: ImageReader? = null
-
-      fun closeAll() {
-        runCatching { session?.close() }
-        session = null
-        runCatching { camera?.close() }
-        camera = null
-        runCatching { imageReader?.close() }
-        imageReader = null
-        runCatching { thread?.quitSafely() }
-        thread = null
-        handler = null
-      }
-    }
-  }
+  val resources = remember { QrScannerResources() }
+  val luminanceBuffer = remember { QrLuminanceBuffer() }
 
   DisposableEffect(Unit) {
     val ht = HandlerThread("kj_qr_scanner").also { it.start() }
-    holder.thread = ht
-    holder.handler = Handler(ht.looper)
+    val bgHandler = Handler(ht.looper)
+    resources.setThread(
+      handler = bgHandler,
+      quitAction = { ht.quitSafely() },
+    )
     onDispose {
-      holder.closeAll()
+      resources.closeAll()
     }
   }
 
@@ -326,7 +310,7 @@ private fun Camera2QrPreview(
       TextureView(ctx).apply {
         surfaceTextureListener = object : TextureView.SurfaceTextureListener {
           override fun onSurfaceTextureAvailable(surface: SurfaceTexture, width: Int, height: Int) {
-            val bgHandler = holder.handler ?: return
+            val bgHandler = resources.handler ?: return
             try {
               val manager = context.getSystemService(Context.CAMERA_SERVICE) as CameraManager
               val cameraId = manager.cameraIdList.firstOrNull { id ->
@@ -340,14 +324,27 @@ private fun Camera2QrPreview(
               }
 
               val imgReader = ImageReader.newInstance(640, 480, ImageFormat.YUV_420_888, 2)
-              holder.imageReader = imgReader
+              resources.setImageReader { imgReader.close() }
               imgReader.setOnImageAvailableListener({ ir ->
-                val img = ir.acquireLatestImage() ?: return@setOnImageAvailableListener
+                if (resources.isDisposed) return@setOnImageAvailableListener
+                val img = try {
+                  ir.acquireLatestImage()
+                } catch (_: Exception) {
+                  null
+                } ?: return@setOnImageAvailableListener
                 try {
+                  if (resources.isDisposed || !resources.hasActiveCamera) return@setOnImageAvailableListener
                   if (isDecoding.compareAndSet(false, true)) {
                     val plane = img.planes.firstOrNull()
-                    if (plane != null) {
-                      val bytes = extractLuminancePlane(plane.buffer, img.width, img.height, plane.rowStride, plane.pixelStride)
+                    if (plane != null && img.width > 0 && img.height > 0) {
+                      val bytes = extractLuminancePlaneInto(
+                        buffer = plane.buffer,
+                        width = img.width,
+                        height = img.height,
+                        rowStride = plane.rowStride,
+                        pixelStride = plane.pixelStride,
+                        scratch = luminanceBuffer,
+                      )
                       val source = PlanarYUVLuminanceSource(
                         bytes,
                         img.width,
@@ -367,7 +364,7 @@ private fun Camera2QrPreview(
                         reader.reset()
                       }
                       val text = result?.text?.trim()
-                      if (!text.isNullOrEmpty()) {
+                      if (!text.isNullOrEmpty() && !resources.isDisposed) {
                         Handler(ctx.mainLooper).post { onDecoded(text) }
                       }
                     }
@@ -382,9 +379,22 @@ private fun Camera2QrPreview(
                 cameraId,
                 object : CameraDevice.StateCallback() {
                   override fun onOpened(camera: CameraDevice) {
-                    holder.camera = camera
+                    if (resources.isDisposed) {
+                      runCatching { camera.close() }
+                      return
+                    }
+                    resources.setCamera { camera.close() }
                     surface.setDefaultBufferSize(640, 480)
-                    val previewSurface = Surface(surface)
+                    val previewSurface = try {
+                      Surface(surface)
+                    } catch (_: Exception) {
+                      resources.closeAll()
+                      Handler(ctx.mainLooper).post {
+                        onCameraError("Unable to initialize camera preview surface.")
+                      }
+                      return
+                    }
+                    resources.setPreviewSurface { previewSurface.release() }
                     val targets = listOf(previewSurface, imgReader.surface)
                     runCatching {
                       @Suppress("DEPRECATION")
@@ -392,19 +402,31 @@ private fun Camera2QrPreview(
                         targets,
                         object : CameraCaptureSession.StateCallback() {
                           override fun onConfigured(session: CameraCaptureSession) {
-                            holder.session = session
-                            val req = camera.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW).apply {
-                              addTarget(previewSurface)
-                              addTarget(imgReader.surface)
-                              set(
-                                CaptureRequest.CONTROL_AF_MODE,
-                                CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE,
-                              )
+                            if (resources.isDisposed) {
+                              runCatching { session.close() }
+                              return
                             }
-                            runCatching { session.setRepeatingRequest(req.build(), null, bgHandler) }
+                            resources.setSession { session.close() }
+                            runCatching {
+                              val req = camera.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW).apply {
+                                addTarget(previewSurface)
+                                addTarget(imgReader.surface)
+                                set(
+                                  CaptureRequest.CONTROL_AF_MODE,
+                                  CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE,
+                                )
+                              }
+                              session.setRepeatingRequest(req.build(), null, bgHandler)
+                            }.onFailure {
+                              resources.closeAll()
+                              Handler(ctx.mainLooper).post {
+                                onCameraError("Unable to start camera preview for QR scanning.")
+                              }
+                            }
                           }
 
                           override fun onConfigureFailed(session: CameraCaptureSession) {
+                            resources.closeAll()
                             Handler(ctx.mainLooper).post {
                               onCameraError("Unable to start camera preview for QR scanning.")
                             }
@@ -413,6 +435,7 @@ private fun Camera2QrPreview(
                         bgHandler,
                       )
                     }.onFailure {
+                      resources.closeAll()
                       Handler(ctx.mainLooper).post {
                         onCameraError("Camera preview failed. Try selecting a QR screenshot.")
                       }
@@ -420,11 +443,13 @@ private fun Camera2QrPreview(
                   }
 
                   override fun onDisconnected(camera: CameraDevice) {
-                    camera.close()
+                    runCatching { camera.close() }
+                    resources.closeAll()
                   }
 
                   override fun onError(camera: CameraDevice, error: Int) {
-                    camera.close()
+                    runCatching { camera.close() }
+                    resources.closeAll()
                     Handler(ctx.mainLooper).post {
                       onCameraError("Camera error ($error). Try selecting a QR screenshot.")
                     }
@@ -433,15 +458,17 @@ private fun Camera2QrPreview(
                 bgHandler,
               )
             } catch (_: SecurityException) {
+              resources.closeAll()
               onCameraError("Camera permission is required to scan QR codes.")
             } catch (_: Exception) {
+              resources.closeAll()
               onCameraError("Unable to open camera. Select a QR image or enter details manually.")
             }
           }
 
           override fun onSurfaceTextureSizeChanged(surface: SurfaceTexture, width: Int, height: Int) = Unit
           override fun onSurfaceTextureDestroyed(surface: SurfaceTexture): Boolean {
-            holder.closeAll()
+            resources.closeAll()
             return true
           }
           override fun onSurfaceTextureUpdated(surface: SurfaceTexture) = Unit
@@ -449,6 +476,153 @@ private fun Camera2QrPreview(
       }
     },
   )
+}
+
+/**
+ * Deterministic, idempotent lifecycle tracker for Camera2 QR scanner resources.
+ * Ensures preview [Surface], capture session, camera device, [ImageReader], and background
+ * [HandlerThread] are always closed on disposal, cancellation, disconnect, or error.
+ */
+internal class QrScannerResources {
+  @Volatile
+  var handler: Handler? = null
+    private set
+
+  @Volatile
+  var isDisposed: Boolean = false
+    private set
+
+  @Volatile
+  var hasActiveCamera: Boolean = false
+    private set
+
+  private var closeSession: (() -> Unit)? = null
+  private var closeCamera: (() -> Unit)? = null
+  private var releasePreviewSurface: (() -> Unit)? = null
+  private var closeImageReader: (() -> Unit)? = null
+  private var quitThread: (() -> Unit)? = null
+
+  @Synchronized
+  fun setThread(handler: Handler?, quitAction: () -> Unit) {
+    if (isDisposed) {
+      runCatching { quitAction() }
+      return
+    }
+    this.handler = handler
+    this.quitThread = quitAction
+  }
+
+  @Synchronized
+  fun setImageReader(closeAction: () -> Unit) {
+    val previous = closeImageReader
+    if (isDisposed) {
+      runCatching { closeAction() }
+      return
+    }
+    closeImageReader = closeAction
+    if (previous != null) runCatching { previous() }
+  }
+
+  @Synchronized
+  fun setCamera(closeAction: () -> Unit) {
+    val previous = closeCamera
+    if (isDisposed) {
+      runCatching { closeAction() }
+      return
+    }
+    closeCamera = closeAction
+    hasActiveCamera = true
+    if (previous != null) runCatching { previous() }
+  }
+
+  @Synchronized
+  fun setPreviewSurface(releaseAction: () -> Unit) {
+    val previous = releasePreviewSurface
+    if (isDisposed) {
+      runCatching { releaseAction() }
+      return
+    }
+    releasePreviewSurface = releaseAction
+    if (previous != null) runCatching { previous() }
+  }
+
+  @Synchronized
+  fun setSession(closeAction: () -> Unit) {
+    val previous = closeSession
+    if (isDisposed) {
+      runCatching { closeAction() }
+      return
+    }
+    closeSession = closeAction
+    if (previous != null) runCatching { previous() }
+  }
+
+  @Synchronized
+  fun closeAll() {
+    isDisposed = true
+    hasActiveCamera = false
+    val session = closeSession.also { closeSession = null }
+    val camera = closeCamera.also { closeCamera = null }
+    val surface = releasePreviewSurface.also { releasePreviewSurface = null }
+    val reader = closeImageReader.also { closeImageReader = null }
+    val thread = quitThread.also {
+      quitThread = null
+      handler = null
+    }
+    session?.let { runCatching { it() } }
+    camera?.let { runCatching { it() } }
+    surface?.let { runCatching { it() } }
+    reader?.let { runCatching { it() } }
+    thread?.let { runCatching { it() } }
+  }
+}
+
+/**
+ * Reusable scratch buffers for YUV_420_888 luminance plane extraction to avoid ~300 KB
+ * per-frame allocations on low-RAM Android POS devices.
+ */
+internal class QrLuminanceBuffer {
+  var luminance: ByteArray = ByteArray(0)
+    private set
+  var rowScratch: ByteArray = ByteArray(0)
+    private set
+
+  fun ensureLuminance(size: Int): ByteArray {
+    if (luminance.size != size) {
+      luminance = ByteArray(size)
+    }
+    return luminance
+  }
+
+  fun ensureRowScratch(minSize: Int): ByteArray {
+    if (rowScratch.size < minSize) {
+      rowScratch = ByteArray(minSize)
+    }
+    return rowScratch
+  }
+}
+
+internal const val MAX_QR_SOURCE_DIMENSION = 16_384
+internal const val MAX_QR_DECODE_DIMENSION = 1_280
+
+/**
+ * Validates image bounds and computes a power-of-two `inSampleSize`.
+ * Returns `null` for malformed (`<= 0`) or excessively large (`> [maxSourceDimension]`) dimensions.
+ */
+internal fun computeQrSampleSize(
+  width: Int,
+  height: Int,
+  maxDimension: Int = MAX_QR_DECODE_DIMENSION,
+  maxSourceDimension: Int = MAX_QR_SOURCE_DIMENSION,
+): Int? {
+  if (width <= 0 || height <= 0) return null
+  if (width > maxSourceDimension || height > maxSourceDimension) return null
+  var sampleSize = 1
+  while (width / sampleSize > maxDimension || height / sampleSize > maxDimension) {
+    sampleSize *= 2
+    if (sampleSize <= 0) return null
+  }
+  return sampleSize
 }
 
 private fun createQrReader(): MultiFormatReader = MultiFormatReader().apply {
@@ -460,49 +634,58 @@ private fun createQrReader(): MultiFormatReader = MultiFormatReader().apply {
   )
 }
 
-private fun decodeQrFromUri(context: Context, uri: Uri): String? = runCatching {
-  val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-  context.contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, bounds) }
-  var sampleSize = 1
-  while (bounds.outWidth / sampleSize > 1280 || bounds.outHeight / sampleSize > 1280) {
-    sampleSize *= 2
-  }
-  val opts = BitmapFactory.Options().apply { inSampleSize = sampleSize }
-  val bitmap: Bitmap = context.contentResolver.openInputStream(uri)?.use {
-    BitmapFactory.decodeStream(it, null, opts)
-  } ?: return@runCatching null
-  try {
-    val width = bitmap.width
-    val height = bitmap.height
+private fun decodeQrFromUri(context: Context, uri: Uri): String? {
+  var bitmap: Bitmap? = null
+  return try {
+    val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+    context.contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, bounds) }
+    val sampleSize = computeQrSampleSize(bounds.outWidth, bounds.outHeight) ?: return null
+    val opts = BitmapFactory.Options().apply { inSampleSize = sampleSize }
+    val decoded = context.contentResolver.openInputStream(uri)?.use {
+      BitmapFactory.decodeStream(it, null, opts)
+    } ?: return null
+    bitmap = decoded
+    val width = decoded.width
+    val height = decoded.height
+    if (width <= 0 || height <= 0 || width.toLong() * height.toLong() > 4_000_000L) {
+      return null
+    }
     val pixels = IntArray(width * height)
-    bitmap.getPixels(pixels, 0, width, 0, 0, width, height)
+    decoded.getPixels(pixels, 0, width, 0, 0, width, height)
     val source = RGBLuminanceSource(width, height, pixels)
     val binary = BinaryBitmap(HybridBinarizer(source))
     createQrReader().decode(binary).text?.trim()
+  } catch (_: OutOfMemoryError) {
+    null
+  } catch (_: Exception) {
+    null
   } finally {
-    bitmap.recycle()
+    bitmap?.let { if (!it.isRecycled) it.recycle() }
   }
-}.getOrNull()
+}
 
-internal fun extractLuminancePlane(
+internal fun extractLuminancePlaneInto(
   buffer: java.nio.ByteBuffer,
   width: Int,
   height: Int,
   rowStride: Int,
   pixelStride: Int,
+  scratch: QrLuminanceBuffer,
 ): ByteArray {
+  val totalPixels = width * height
+  val out = scratch.ensureLuminance(totalPixels)
   val dup = buffer.duplicate()
   dup.rewind()
-  if (rowStride == width && pixelStride == 1 && dup.remaining() >= width * height) {
-    return ByteArray(width * height).also { dup.get(it) }
+  if (rowStride == width && pixelStride == 1 && dup.remaining() >= totalPixels) {
+    dup.get(out, 0, totalPixels)
+    return out
   }
-  val out = ByteArray(width * height)
-  val rowBuf = ByteArray(rowStride.coerceAtLeast(width))
+  val rowBuf = scratch.ensureRowScratch(rowStride.coerceAtLeast(width))
   for (row in 0 until height) {
     val rowOffset = row * rowStride
     if (rowOffset >= dup.limit()) break
     dup.position(rowOffset)
-    val toRead = minOf(rowBuf.size, dup.remaining())
+    val toRead = minOf(rowStride.coerceAtLeast(width), dup.remaining())
     dup.get(rowBuf, 0, toRead)
     val destOffset = row * width
     if (pixelStride == 1) {
@@ -518,4 +701,19 @@ internal fun extractLuminancePlane(
   }
   return out
 }
+
+internal fun extractLuminancePlane(
+  buffer: java.nio.ByteBuffer,
+  width: Int,
+  height: Int,
+  rowStride: Int,
+  pixelStride: Int,
+): ByteArray = extractLuminancePlaneInto(
+  buffer = buffer,
+  width = width,
+  height = height,
+  rowStride = rowStride,
+  pixelStride = pixelStride,
+  scratch = QrLuminanceBuffer(),
+)
 

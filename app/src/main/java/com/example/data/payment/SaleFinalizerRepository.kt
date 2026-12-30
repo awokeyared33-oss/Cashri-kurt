@@ -6,6 +6,8 @@ import com.example.data.local.LocalSaleItemEntity
 import com.example.data.local.LocalSaleSummaryEntity
 import com.example.data.local.LocalSyncOutboxEntity
 import com.example.data.local.SaleDao
+import com.example.data.local.StorageCheckResult
+import com.example.data.local.StorageGuard
 import com.example.domain.auth.SessionSource
 import com.example.domain.cart.CartRepository
 import com.example.domain.cart.SelectedOptionsCodec
@@ -68,6 +70,8 @@ class RoomSaleRepository(
   private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
   private val clockMs: () -> Long = { System.currentTimeMillis() },
   private val referenceGenerator: (Long) -> String = { LocalTransactionReference.generate(it) },
+  private val storageGuard: StorageGuard? = null,
+  private val storageDir: java.io.File? = null,
 ) : SaleFinalizerRepository {
 
   private val finalizationMutex = Mutex()
@@ -376,23 +380,51 @@ class RoomSaleRepository(
         updatedAtEpochMs = now,
       )
 
-      // 8. Commit EVERYTHING atomically (including clearing active cart tables)
-      val inserted = try {
-        withContext(ioDispatcher) {
-          saleDao.finalizeSaleAtomically(
-            sale = saleEntity,
-            items = itemEntities,
-            payment = paymentEntity,
-            saleSummary = summaryEntity,
-            outboxEntry = outboxEntity,
-            clearCart = true,
+      // 7b. Pre-flight storage check before committing sale atomically (never deletes existing sales)
+      val activeStorageGuard = storageGuard
+      val activeStorageDir = storageDir
+      if (activeStorageGuard != null && activeStorageDir != null) {
+        val spaceCheck = activeStorageGuard.checkForSaleWrite(activeStorageDir)
+        if (spaceCheck is StorageCheckResult.Insufficient) {
+          return@withLock SaleFinalizationResult.Failure(
+            SaleFinalizationFailureReason.PERSISTENCE_FAILED,
+            spaceCheck.userMessage,
           )
         }
+      }
+
+      // 8. Commit EVERYTHING atomically (including clearing active cart tables)
+      val inserted = try {
+        val gateResult = com.example.data.local.DatabaseRecoveryGate.runWithCheckoutAccess {
+          withContext(ioDispatcher) {
+            saleDao.finalizeSaleAtomically(
+              sale = saleEntity,
+              items = itemEntities,
+              payment = paymentEntity,
+              saleSummary = summaryEntity,
+              outboxEntry = outboxEntity,
+              clearCart = true,
+            )
+          }
+        }
+        if (gateResult == null) {
+          return@withLock SaleFinalizationResult.Failure(
+            SaleFinalizationFailureReason.PERSISTENCE_FAILED,
+            "Database maintenance or recovery is in progress. Your cart was kept safely; please retry.",
+          )
+        }
+        gateResult
       } catch (e: Exception) {
         return@withLock SaleFinalizationResult.Failure(
           SaleFinalizationFailureReason.PERSISTENCE_FAILED,
-          e.message ?: "Unable to save finalized sale. Your cart was kept safely.",
+          StorageGuard.toOfflineErrorMessage(
+            e,
+            "Unable to save finalized sale. Your cart was kept safely.",
+          ),
         )
+      }
+      if (inserted) {
+        com.example.data.cache.CacheHygieneManager.shared.onSaleFinalizedOrSynced()
       }
 
       if (!inserted) {

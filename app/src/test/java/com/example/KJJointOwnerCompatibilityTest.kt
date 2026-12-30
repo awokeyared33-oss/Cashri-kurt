@@ -282,8 +282,9 @@ class KJJointOwnerCompatibilityTest {
     assertEquals(CashTenderError.OVERFLOW, (overflow as CashTenderValidationResult.Invalid).error)
 
     val insufficient = CashTenderValidator.validate("9.99", 1000L)
-    assertEquals(CashTenderError.INSUFFICIENT, (insufficient as CashTenderValidationResult.Invalid).error)
-    assertEquals(1L, (insufficient as CashTenderValidationResult.Invalid).shortfallMinor)
+    val invalidInsufficient = insufficient as CashTenderValidationResult.Invalid
+    assertEquals(CashTenderError.INSUFFICIENT, invalidInsufficient.error)
+    assertEquals(1L, invalidInsufficient.shortfallMinor)
 
     val valid = CashTenderValidator.validate("20.00", 1250L)
     assertTrue(valid is CashTenderValidationResult.Valid)

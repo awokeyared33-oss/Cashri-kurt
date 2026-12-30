@@ -10,10 +10,12 @@ import com.example.domain.auth.SessionSource
 import com.example.domain.finance.CurrencyConfig
 import com.example.domain.finance.FinancialRoundingMode
 import com.example.domain.finance.TaxMode
+import com.example.domain.history.CurrencySummaryBucket
 import com.example.domain.history.OutboxRecordInfo
 import com.example.domain.history.ResolvedDateRange
 import com.example.domain.history.SqlSearchEscaper
 import com.example.domain.history.TransactionDetailRecord
+import com.example.domain.history.TransactionHistoryCursor
 import com.example.domain.history.TransactionHistoryItem
 import com.example.domain.history.TransactionHistoryPage
 import com.example.domain.history.TransactionHistorySummary
@@ -28,6 +30,7 @@ import com.example.domain.receipt.ReceiptDocument
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.map
@@ -59,6 +62,24 @@ interface TransactionHistoryRepository {
     limit: Int = DEFAULT_PAGE_SIZE,
     offset: Int = 0,
   ): TransactionHistoryPage
+
+  suspend fun getHistoryKeysetPage(
+    businessId: String,
+    query: String = "",
+    dateRange: ResolvedDateRange = ResolvedDateRange(null, null),
+    paymentMethod: PaymentMethod? = null,
+    includeDebugPreview: Boolean = false,
+    cursor: TransactionHistoryCursor? = null,
+    limit: Int = DEFAULT_PAGE_SIZE,
+  ): TransactionHistoryPage = getHistoryPage(
+    businessId = businessId,
+    query = query,
+    dateRange = dateRange,
+    paymentMethod = paymentMethod,
+    includeDebugPreview = includeDebugPreview,
+    limit = limit,
+    offset = 0,
+  )
 
   fun observeSummary(
     businessId: String,
@@ -127,10 +148,17 @@ class RoomTransactionHistoryRepository(
       .map { rows ->
         val hasMore = rows.size > boundedLimit
         val visibleRows = if (hasMore) rows.take(boundedLimit) else rows
+        val items = visibleRows.mapNotNull { it.toDomainOrNull() }
+        val last = items.lastOrNull()
         TransactionHistoryPage(
-          items = visibleRows.mapNotNull { it.toDomainOrNull() },
+          items = items,
           hasMore = hasMore,
           nextOffset = visibleRows.size,
+          nextCursor = if (hasMore && last != null) {
+            TransactionHistoryCursor(last.createdAtEpochMs, last.saleId)
+          } else {
+            null
+          },
         )
       }
       .flowOn(ioDispatcher)
@@ -164,10 +192,59 @@ class RoomTransactionHistoryRepository(
     )
     val hasMore = rows.size > boundedLimit
     val visibleRows = if (hasMore) rows.take(boundedLimit) else rows
+    val items = visibleRows.mapNotNull { it.toDomainOrNull() }
+    val last = items.lastOrNull()
     TransactionHistoryPage(
-      items = visibleRows.mapNotNull { it.toDomainOrNull() },
+      items = items,
       hasMore = hasMore,
       nextOffset = safeOffset + visibleRows.size,
+      nextCursor = if (hasMore && last != null) {
+        TransactionHistoryCursor(last.createdAtEpochMs, last.saleId)
+      } else {
+        null
+      },
+    )
+  }
+
+  override suspend fun getHistoryKeysetPage(
+    businessId: String,
+    query: String,
+    dateRange: ResolvedDateRange,
+    paymentMethod: PaymentMethod?,
+    includeDebugPreview: Boolean,
+    cursor: TransactionHistoryCursor?,
+    limit: Int,
+  ): TransactionHistoryPage = withContext(ioDispatcher) {
+    val cleanBiz = businessId.trim()
+    if (cleanBiz.isEmpty()) {
+      return@withContext TransactionHistoryPage(emptyList(), hasMore = false, nextOffset = 0, nextCursor = null)
+    }
+    val boundedLimit = limit.coerceIn(1, TransactionHistoryRepository.MAX_PAGE_LIMIT)
+    val escapedQuery = SqlSearchEscaper.sanitizeAndEscapeLike(query)
+    val rows = saleDao.getTransactionHistoryKeysetPage(
+      businessId = cleanBiz,
+      escapedQuery = escapedQuery,
+      startEpochMs = dateRange.startEpochMsInclusive,
+      endEpochMsExclusive = dateRange.endEpochMsExclusive,
+      paymentMethod = paymentMethod?.code,
+      includeDebugPreview = includeDebugPreview,
+      beforeCreatedAtEpochMs = cursor?.createdAtEpochMs,
+      beforeSaleId = cursor?.saleId.orEmpty(),
+      limit = boundedLimit + 1,
+    )
+    val hasMore = rows.size > boundedLimit
+    val visibleRows = if (hasMore) rows.take(boundedLimit) else rows
+    val items = visibleRows.mapNotNull { it.toDomainOrNull() }
+    val last = items.lastOrNull()
+    TransactionHistoryPage(
+      items = items,
+      hasMore = hasMore,
+      nextOffset = items.size,
+      nextCursor = if (hasMore && last != null) {
+        TransactionHistoryCursor(last.createdAtEpochMs, last.saleId)
+      } else {
+        null
+      },
     )
   }
 
@@ -182,7 +259,7 @@ class RoomTransactionHistoryRepository(
     if (cleanBiz.isEmpty()) return flowOf(TransactionHistorySummary())
     val escapedQuery = SqlSearchEscaper.sanitizeAndEscapeLike(query)
 
-    return saleDao.observeTransactionSummary(
+    val summaryFlow = saleDao.observeTransactionSummary(
       businessId = cleanBiz,
       escapedQuery = escapedQuery,
       startEpochMs = dateRange.startEpochMsInclusive,
@@ -190,8 +267,36 @@ class RoomTransactionHistoryRepository(
       paymentMethod = paymentMethod?.code,
       includeDebugPreview = includeDebugPreview,
     )
-      .map { it.toDomain() }
-      .flowOn(ioDispatcher)
+    val currencyFlow = saleDao.observeTransactionCurrencyBuckets(
+      businessId = cleanBiz,
+      escapedQuery = escapedQuery,
+      startEpochMs = dateRange.startEpochMsInclusive,
+      endEpochMsExclusive = dateRange.endEpochMsExclusive,
+      paymentMethod = paymentMethod?.code,
+      includeDebugPreview = includeDebugPreview,
+    )
+    return combine(summaryFlow, currencyFlow) { row, bucketRows ->
+      val buckets = bucketRows.map { bucket ->
+        CurrencySummaryBucket(
+          currencyConfig = CurrencyConfig(
+            code = bucket.currencyCode,
+            fractionDigits = bucket.currencyFractionDigits,
+          ),
+          transactionCount = bucket.transactionCount,
+          totalSalesMinor = bucket.totalSalesMinor,
+          cashSalesMinor = bucket.cashSalesMinor,
+        )
+      }
+      val hasMixed = buckets.size > 1
+      val primaryBucket = buckets.firstOrNull()
+      row.toDomain(
+        currencyConfig = primaryBucket?.currencyConfig ?: CurrencyConfig.ETB,
+        hasMixedCurrencies = hasMixed,
+        currencyBuckets = buckets,
+        overrideTotalMinor = if (hasMixed) primaryBucket?.totalSalesMinor else null,
+        overrideCashMinor = if (hasMixed) primaryBucket?.cashSalesMinor else null,
+      )
+    }.flowOn(ioDispatcher)
   }
 
   override suspend fun getTransactionDetail(
@@ -285,14 +390,22 @@ class RoomTransactionHistoryRepository(
     )
   }
 
-  private fun TransactionSummaryRow.toDomain(): TransactionHistorySummary = TransactionHistorySummary(
+  private fun TransactionSummaryRow.toDomain(
+    currencyConfig: CurrencyConfig = CurrencyConfig.ETB,
+    hasMixedCurrencies: Boolean = false,
+    currencyBuckets: List<CurrencySummaryBucket> = emptyList(),
+    overrideTotalMinor: Long? = null,
+    overrideCashMinor: Long? = null,
+  ): TransactionHistorySummary = TransactionHistorySummary(
     transactionCount = transactionCount,
-    totalSalesMinor = totalSalesMinor,
-    cashSalesMinor = cashSalesMinor,
+    totalSalesMinor = overrideTotalMinor ?: totalSalesMinor,
+    cashSalesMinor = overrideCashMinor ?: cashSalesMinor,
     pendingSyncCount = pendingSyncCount,
     syncedCount = syncedCount,
     debugPreviewCount = debugPreviewCount,
-    currencyConfig = CurrencyConfig.ETB,
+    currencyConfig = currencyConfig,
+    hasMixedCurrencies = hasMixedCurrencies,
+    currencyBuckets = currencyBuckets,
   )
 
   private fun toFinalizedSale(
