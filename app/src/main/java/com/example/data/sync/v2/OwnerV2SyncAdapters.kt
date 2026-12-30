@@ -2,6 +2,8 @@ package com.example.data.sync.v2
 
 import com.example.domain.catalog.CatalogCategory
 import com.example.domain.catalog.CatalogProduct
+import com.example.domain.finance.AuthoritativeFinancialConfig
+import com.example.domain.finance.TaxConfiguration
 import com.example.domain.payment.PaymentMethod
 import com.example.domain.sync.BusinessVerificationStatus
 import com.example.domain.sync.CatalogSyncPayload
@@ -643,8 +645,33 @@ class LanV2OwnerSyncTransport(
     if (!dto.taxRate.isFinite() || dto.taxRate < 0.0 || dto.taxRate > 1.0) {
       return CatalogSyncResult.Failed("Invalid tax rate received from Owner catalog.")
     }
-    val fractionDigits = 2
+    val serverTimestamp = if (dto.timestamp > 0L) dto.timestamp else clockMs()
     val currencyCode = dto.currencyCode.trim().ifBlank { "ETB" }
+    val currencySymbol = dto.currencySymbol.trim().ifBlank { currencyCode }
+    val financialConfig = AuthoritativeFinancialConfig.fromCatalogWireOrNull(
+      businessId = dto.businessId,
+      currencyCode = currencyCode,
+      currencySymbol = currencySymbol,
+      currencyFractionDigits = dto.currencyFractionDigits,
+      taxPolicyRaw = dto.taxPolicy,
+      discountPolicyRaw = dto.discountPolicy,
+      roundingModeRaw = dto.roundingMode,
+      taxModeRaw = dto.taxMode,
+      taxRateBasisPoints = dto.taxRateBasisPoints,
+      taxCalculationModeRaw = dto.taxCalculationMode,
+      financialConfigCompleteRaw = dto.financialConfigComplete,
+      legacyTaxRate = dto.taxRate,
+      updatedAtEpochMs = serverTimestamp,
+    )
+    val fractionDigits = financialConfig?.currencyFractionDigits
+      ?: dto.currencyFractionDigits?.takeIf { it in 0..com.example.domain.finance.CurrencyConfig.MAX_FRACTION_DIGITS }
+      ?: 2
+    val effectiveTaxConfig = financialConfig?.toTaxConfiguration()
+    val isProductTaxable = when (effectiveTaxConfig) {
+      TaxConfiguration.ZeroTax -> false
+      is TaxConfiguration.Configured -> effectiveTaxConfig.rateBasisPoints > 0
+      TaxConfiguration.Unconfigured, null -> (dto.taxRateBasisPoints ?: 0) > 0 || dto.taxRate > 0.0
+    }
 
     val seenCategoryIds = HashSet<String>(dto.categories.size)
     val categories = ArrayList<CatalogCategory>(dto.categories.size)
@@ -704,7 +731,7 @@ class LanV2OwnerSyncTransport(
           isActive = true,
           trackStock = trackStock,
           stockQuantity = stockInt,
-          isTaxable = dto.taxRate > 0.0,
+          isTaxable = isProductTaxable,
         ),
       )
     }
@@ -714,7 +741,8 @@ class LanV2OwnerSyncTransport(
         businessId = dto.businessId,
         categories = categories,
         products = products,
-        serverTimestampEpochMs = if (dto.timestamp > 0L) dto.timestamp else clockMs(),
+        serverTimestampEpochMs = serverTimestamp,
+        financialConfig = financialConfig,
       ),
     )
   }
@@ -741,7 +769,7 @@ class LanV2OwnerSyncTransport(
         reason = "Payment method '${localMethod.code}' is not mapped in Owner v2 (supported: cash, credit).",
       )
 
-    val fd = payload.currencyFractionDigits.coerceIn(0, 4)
+    val fd = payload.currencyFractionDigits.coerceIn(0, com.example.domain.finance.CurrencyConfig.MAX_FRACTION_DIGITS)
     val subtotal = LanV2SecureChannel.minorUnitsToWireDouble(payload.subtotalMinor, fd)
     val tax = LanV2SecureChannel.minorUnitsToWireDouble(payload.taxAmountMinor, fd)
     val total = LanV2SecureChannel.minorUnitsToWireDouble(payload.grandTotalMinor, fd)

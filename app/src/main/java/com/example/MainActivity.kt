@@ -14,6 +14,7 @@ import com.example.data.local.RoomCatalogRepository
 import com.example.data.local.RoomSalesSummaryRepository
 import com.example.data.payment.RoomSaleRepository
 import com.example.data.reporting.RoomReportingRepository
+import com.example.data.security.KeystoreFinancialConfigStorage
 import com.example.data.security.KeystoreOwnerPairingStorage
 import com.example.data.security.KeystoreSessionStorage
 import com.example.data.staff.RoomStaffAndShiftRepository
@@ -60,7 +61,11 @@ class MainActivity : ComponentActivity() {
       dao = database.catalogDao(),
       saleDao = database.saleDao(),
     )
-    val cartRepository = RoomCartRepository(database.cartDao())
+    val financialConfigStorage = KeystoreFinancialConfigStorage(applicationContext)
+    val cartRepository = RoomCartRepository(
+      cartDao = database.cartDao(),
+      financialConfigStorage = financialConfigStorage,
+    )
     val saleRepository = RoomSaleRepository(
       saleDao = database.saleDao(),
       cartRepository = cartRepository,
@@ -107,6 +112,16 @@ class MainActivity : ComponentActivity() {
       pairingGateway = ownerV2PairingGateway,
       syncTransport = ownerV2SyncTransport,
       diagnostics = syncDiagnostics,
+      financialConfigStorage = financialConfigStorage,
+      onFinancialConfigUpdated = { config ->
+        cartRepository.applyFinancialConfig(
+          businessId = config.businessId,
+          currencyConfig = config.currencyConfig,
+          taxConfiguration = config.toTaxConfiguration(),
+          roundingMode = config.roundingMode,
+          currencySymbol = config.currencySymbol,
+        )
+      },
     )
     val staffAndShiftRepository = RoomStaffAndShiftRepository(database.staffShiftDao())
 
@@ -155,6 +170,9 @@ class MainActivity : ComponentActivity() {
           preAuthPairingController = preAuthPairingController,
           networkHelper = networkHelper,
           staffAndShiftRepository = staffAndShiftRepository,
+          onSaleCompleted = {
+            autoSyncManager?.triggerSingleSync(forceImmediate = true)
+          },
         )
       }
     }

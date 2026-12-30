@@ -3,9 +3,11 @@ package com.example.data.sync
 import com.example.data.local.CatalogRepository
 import com.example.data.local.SaleDao
 import com.example.data.payment.SaleFinalizerRepository
+import com.example.data.security.FinancialConfigStorage
 import com.example.data.security.OwnerPairingStorage
 import com.example.domain.auth.CashierSession
 import com.example.domain.auth.SessionSource
+import com.example.domain.finance.AuthoritativeFinancialConfig
 import com.example.domain.payment.SaleStatus
 import com.example.domain.payment.SyncOutboxStatus
 import com.example.domain.sync.BusinessIdentityCheck
@@ -83,6 +85,8 @@ class RoomOwnerSyncCoordinator(
   private val clockMs: () -> Long = { System.currentTimeMillis() },
   private val diagnostics: com.example.data.sync.v2.OwnerV2SyncDiagnostics =
     com.example.data.sync.v2.OwnerV2SyncDiagnostics.default,
+  private val financialConfigStorage: FinancialConfigStorage? = null,
+  private val onFinancialConfigUpdated: (suspend (AuthoritativeFinancialConfig) -> Unit)? = null,
 ) : OwnerSyncCoordinator {
 
   private val syncMutex = Mutex()
@@ -636,7 +640,13 @@ class RoomOwnerSyncCoordinator(
                 expectedBusinessId = verifiedBusinessId,
                 recordBusinessId = payload.businessId,
               )
-              if (!envelopeMatches || !allCategoriesMatch || !allProductsMatch) {
+              val financialConfig = payload.financialConfig
+              val financialConfigMatches = financialConfig == null ||
+                BusinessIdentityVerifier.verifyRecordBelongsToBusiness(
+                  expectedBusinessId = verifiedBusinessId,
+                  recordBusinessId = financialConfig.businessId,
+                )
+              if (!envelopeMatches || !allCategoriesMatch || !allProductsMatch || !financialConfigMatches) {
                 val msg = "Catalog update rejected due to business identity mismatch."
                 diagnostics.record(
                   com.example.data.sync.v2.SyncDiagnosticStage.IDENTITY_VERIFICATION,
@@ -663,12 +673,16 @@ class RoomOwnerSyncCoordinator(
                   products = payload.products,
                   updatedAtEpochMs = payload.serverTimestampEpochMs,
                 )
+                if (financialConfig != null) {
+                  financialConfigStorage?.save(financialConfig)
+                  onFinancialConfigUpdated?.invoke(financialConfig)
+                }
                 catalogUpdatedCount = payload.products.size
                 catalogSyncEpochMs = clockMs()
                 diagnostics.record(
                   com.example.data.sync.v2.SyncDiagnosticStage.ROOM_TRANSACTION,
                   true,
-                  "Committed catalog snapshot: products=${payload.products.size}, categories=${payload.categories.size}",
+                  "Committed catalog snapshot: products=${payload.products.size}, categories=${payload.categories.size}, finComplete=${financialConfig?.isCompleteForCheckout}",
                 )
               } catch (dbErr: Exception) {
                 failedCount++

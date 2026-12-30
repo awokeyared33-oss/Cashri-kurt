@@ -10,6 +10,7 @@ import com.example.domain.catalog.CatalogProduct
 import com.example.domain.catalog.SelectedProductOption
 import com.example.domain.finance.CurrencyConfig
 import com.example.domain.finance.FinancialEngine
+import com.example.domain.finance.FinancialRoundingMode
 import com.example.domain.finance.TaxConfiguration
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -25,11 +26,17 @@ class InMemoryCartRepository(
 ) : CartRepository {
   private val lock = Any()
   private var activeBusinessId: String = ""
+  private var activeCurrencyConfig: CurrencyConfig = currencyConfig
+  private var activeTaxConfiguration: TaxConfiguration = taxConfiguration
+  private var activeRoundingMode: FinancialRoundingMode = FinancialRoundingMode.HALF_UP
+  private var activeCurrencySymbol: String = currencyConfig.code
 
   private val _snapshot = MutableStateFlow(
     CartSnapshot(
-      currencyConfig = currencyConfig,
-      taxConfiguration = taxConfiguration,
+      currencyConfig = activeCurrencyConfig,
+      taxConfiguration = activeTaxConfiguration,
+      roundingMode = activeRoundingMode,
+      currencySymbol = activeCurrencySymbol,
     ),
   )
   override val snapshot: StateFlow<CartSnapshot> = _snapshot.asStateFlow()
@@ -39,6 +46,30 @@ class InMemoryCartRepository(
 
   private val _totalItemCount = MutableStateFlow(0)
   override val totalItemCount: StateFlow<Int> = _totalItemCount.asStateFlow()
+
+  override suspend fun applyFinancialConfig(
+    businessId: String,
+    currencyConfig: CurrencyConfig,
+    taxConfiguration: TaxConfiguration,
+    roundingMode: FinancialRoundingMode,
+    currencySymbol: String,
+  ) {
+    synchronized(lock) {
+      if (businessId.trim() != activeBusinessId) return
+      activeCurrencyConfig = currencyConfig
+      activeTaxConfiguration = taxConfiguration
+      activeRoundingMode = roundingMode
+      activeCurrencySymbol = currencySymbol.trim().ifBlank { currencyConfig.code }
+      publish(
+        _snapshot.value.copy(
+          currencyConfig = activeCurrencyConfig,
+          taxConfiguration = activeTaxConfiguration,
+          roundingMode = activeRoundingMode,
+          currencySymbol = activeCurrencySymbol,
+        ),
+      )
+    }
+  }
 
   override suspend fun bindBusiness(businessId: String) {
     synchronized(lock) {
@@ -50,8 +81,10 @@ class InMemoryCartRepository(
             businessId = trimmed,
             cartId = if (trimmed.isNotBlank()) "mem_$trimmed" else "",
             items = emptyList(),
-            currencyConfig = currencyConfig,
-            taxConfiguration = taxConfiguration,
+            currencyConfig = activeCurrencyConfig,
+            taxConfiguration = activeTaxConfiguration,
+            roundingMode = activeRoundingMode,
+            currencySymbol = activeCurrencySymbol,
           ),
         )
       }
@@ -266,6 +299,7 @@ class InMemoryCartRepository(
           currentCatalogPriceMinor = p.unitPriceMinor,
           trackStock = p.trackStock,
           stockQuantity = p.stockQuantity,
+          isTaxable = p.isTaxable,
         )
       }
       publish(_snapshot.value.copy(items = updated))
@@ -279,8 +313,10 @@ class InMemoryCartRepository(
           businessId = activeBusinessId,
           cartId = if (activeBusinessId.isNotBlank()) "mem_$activeBusinessId" else "",
           items = emptyList(),
-          currencyConfig = currencyConfig,
-          taxConfiguration = taxConfiguration,
+          currencyConfig = activeCurrencyConfig,
+          taxConfiguration = activeTaxConfiguration,
+          roundingMode = activeRoundingMode,
+          currencySymbol = activeCurrencySymbol,
         ),
       )
     }

@@ -518,6 +518,7 @@ data class SaleFinalizationRequest(
   val paymentMethod: PaymentMethod,
   val cashReceivedMinor: Long,
   val expectedBreakdown: OrderFinancialBreakdown? = null,
+  val roundingMode: FinancialRoundingMode = FinancialRoundingMode.HALF_UP,
 )
 
 enum class SaleFinalizationFailureReason {

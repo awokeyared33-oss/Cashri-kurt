@@ -7,6 +7,7 @@ import com.example.domain.finance.DiscountSpec
 import com.example.domain.finance.FinancialCalculationResult
 import com.example.domain.finance.FinancialEngine
 import com.example.domain.finance.FinancialLineInput
+import com.example.domain.finance.FinancialRoundingMode
 import com.example.domain.finance.TaxConfiguration
 import java.security.MessageDigest
 
@@ -160,6 +161,8 @@ data class CartSnapshot(
   val activeDiscount: DiscountSpec = DiscountSpec.None,
   val isRestoring: Boolean = false,
   val persistenceError: String? = null,
+  val roundingMode: FinancialRoundingMode = FinancialRoundingMode.HALF_UP,
+  val currencySymbol: String = currencyConfig.code,
 ) {
   val totalItemCount: Int
     get() = items.fold(0L) { acc, item -> acc + item.quantity }.coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
@@ -170,6 +173,7 @@ data class CartSnapshot(
       currencyConfig = currencyConfig,
       discount = activeDiscount,
       taxConfiguration = taxConfiguration,
+      defaultRoundingMode = roundingMode,
     )
 
   val hasUnavailableItems: Boolean

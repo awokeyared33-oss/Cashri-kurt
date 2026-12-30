@@ -283,7 +283,7 @@ fun CheckoutScreen(
               }
               Spacer(modifier = Modifier.width(8.dp))
               Text(
-                text = "${item.formattedLineTotal} ${currency.code}",
+                text = "${MoneyFormatter.formatMinorUnits(item.lineTotalMinor, currencyConfig = currency)} ${currency.code}",
                 style = MaterialTheme.typography.bodySmall.copy(
                   color = KJColors.MainText,
                   fontWeight = FontWeight.SemiBold,

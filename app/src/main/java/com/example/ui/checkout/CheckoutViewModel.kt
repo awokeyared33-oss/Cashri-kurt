@@ -85,6 +85,7 @@ class CheckoutViewModel(
   private val activeSession: CashierSession?,
   private val receiptPrinter: ReceiptPrinter = UnconfiguredReceiptPrinter,
   private val paymentGateway: PaymentMethodGateway = FailClosedExternalPaymentGateway,
+  private val onSaleCompleted: (() -> Unit)? = null,
 ) : ViewModel() {
 
   private val resolvedBusinessId: String = resolveBusinessId(activeSession)
@@ -233,6 +234,7 @@ class CheckoutViewModel(
       paymentMethod = PaymentMethod.CASH,
       cashReceivedMinor = validTender.amountReceivedMinor,
       expectedBreakdown = breakdown,
+      roundingMode = snapshotState.cartSnapshot.roundingMode,
     )
 
     viewModelScope.launch {
@@ -247,6 +249,9 @@ class CheckoutViewModel(
                 receiptDocument = result.receipt,
                 wasDuplicateResult = result.wasDuplicate,
               )
+            }
+            if (!result.wasDuplicate && !snapshotState.isDebugPreviewSale) {
+              onSaleCompleted?.invoke()
             }
           }
 
@@ -360,6 +365,7 @@ class CheckoutViewModel(
     private val activeSession: CashierSession?,
     private val receiptPrinter: ReceiptPrinter = UnconfiguredReceiptPrinter,
     private val paymentGateway: PaymentMethodGateway = FailClosedExternalPaymentGateway,
+    private val onSaleCompleted: (() -> Unit)? = null,
   ) : ViewModelProvider.Factory {
     @Suppress("UNCHECKED_CAST")
     override fun <T : ViewModel> create(modelClass: Class<T>): T {
@@ -369,6 +375,7 @@ class CheckoutViewModel(
         activeSession = activeSession,
         receiptPrinter = receiptPrinter,
         paymentGateway = paymentGateway,
+        onSaleCompleted = onSaleCompleted,
       ) as T
     }
   }

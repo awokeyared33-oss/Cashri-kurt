@@ -2,6 +2,7 @@ package com.example.domain.sync
 
 import com.example.domain.catalog.CatalogCategory
 import com.example.domain.catalog.CatalogProduct
+import com.example.domain.finance.AuthoritativeFinancialConfig
 import com.example.domain.payment.FinalizedSale
 import com.example.domain.payment.SaleStatus
 import com.example.domain.payment.SyncOutboxStatus
@@ -139,6 +140,7 @@ data class CatalogSyncPayload(
   val categories: List<CatalogCategory>,
   val products: List<CatalogProduct>,
   val serverTimestampEpochMs: Long,
+  val financialConfig: AuthoritativeFinancialConfig? = null,
 )
 
 sealed class CatalogSyncResult {

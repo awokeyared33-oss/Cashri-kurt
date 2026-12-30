@@ -486,7 +486,7 @@ object LanV2SecureChannel {
    * Zero floating-point accumulation during Cashier math.
    */
   fun minorUnitsToWireDouble(minor: Long, fractionDigits: Int): Double =
-    BigDecimal.valueOf(minor, fractionDigits.coerceIn(0, 4)).toDouble()
+    BigDecimal.valueOf(minor, fractionDigits.coerceIn(0, 6)).toDouble()
 
   /**
    * Exact BigDecimal conversion from Owner wire Double price to Cashier integer minor units.
@@ -496,7 +496,7 @@ object LanV2SecureChannel {
     if (!amount.isFinite() || amount < 0.0) return null
     return try {
       BigDecimal.valueOf(amount)
-        .movePointRight(fractionDigits.coerceIn(0, 4))
+        .movePointRight(fractionDigits.coerceIn(0, 6))
         .setScale(0, RoundingMode.HALF_UP)
         .longValueExact()
     } catch (_: ArithmeticException) {

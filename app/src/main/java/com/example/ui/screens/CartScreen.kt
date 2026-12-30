@@ -330,6 +330,7 @@ fun CartScreen(
             ) { item ->
               KJCartItemCard(
                 item = item,
+                currencyConfig = snapshot.currencyConfig,
                 onIncrease = { onIncreaseQuantity(item) },
                 onDecrease = { onDecreaseQuantity(item) },
                 onRemove = { onRequestRemove(item) },
@@ -437,6 +438,7 @@ fun CartScreen(
 @Composable
 private fun KJCartItemCard(
   item: CartLineItem,
+  currencyConfig: com.example.domain.finance.CurrencyConfig,
   onIncrease: () -> Unit,
   onDecrease: () -> Unit,
   onRemove: () -> Unit,
@@ -534,7 +536,7 @@ private fun KJCartItemCard(
           Text(
             text = stringResource(
               R.string.cart_item_price_each,
-              item.formattedUnitPrice,
+              MoneyFormatter.formatMinorUnits(item.capturedUnitPriceMinor, currencyConfig = currencyConfig),
               item.currencyCode,
             ),
             style = MaterialTheme.typography.labelSmall.copy(
@@ -575,7 +577,7 @@ private fun KJCartItemCard(
           valueTestTag = "cart_qty_val_${item.lineId}",
         )
         KJPriceText(
-          formattedAmount = item.formattedLineTotal,
+          formattedAmount = MoneyFormatter.formatMinorUnits(item.lineTotalMinor, currencyConfig = currencyConfig),
           currency = item.currencyCode,
           color = if (isAvailable) KJColors.PrimaryBlue else KJColors.SecondaryText,
           large = false,
@@ -600,7 +602,9 @@ private fun KJCartItemCard(
         )
       }
 
-      val catalogPriceText = item.formattedCurrentCatalogPrice
+      val catalogPriceText = item.currentCatalogPriceMinor?.let {
+        MoneyFormatter.formatMinorUnits(it, currencyConfig = currencyConfig)
+      }
       if (item.hasPriceChange && catalogPriceText != null) {
         Row(
           modifier = Modifier
@@ -631,7 +635,7 @@ private fun KJCartItemCard(
             Text(
               text = stringResource(
                 R.string.cart_item_captured_price_note,
-                MoneyFormatter.formatMinorUnits(item.capturedBasePriceMinor),
+                MoneyFormatter.formatMinorUnits(item.capturedBasePriceMinor, currencyConfig = currencyConfig),
                 item.currencyCode,
               ),
               style = MaterialTheme.typography.labelSmall.copy(

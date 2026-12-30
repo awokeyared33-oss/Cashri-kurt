@@ -210,6 +210,14 @@ data class CatalogSyncResponseWireDto(
   val products: List<ProductSyncWireDto>,
   val categories: List<CategorySyncWireDto>,
   val timestamp: Long,
+  val taxPolicy: String? = null,
+  val discountPolicy: String? = null,
+  val roundingMode: String? = null,
+  val currencyFractionDigits: Int? = null,
+  val taxMode: String? = null,
+  val taxRateBasisPoints: Int? = null,
+  val taxCalculationMode: String? = null,
+  val financialConfigComplete: Boolean? = null,
 )
 
 data class SyncCartItemWireDto(
@@ -531,18 +539,74 @@ object OwnerV2JsonCodec {
       )
     }
 
+    val currencyCode = o.optString("currencyCode", "ETB").trim().ifBlank { "ETB" }
+    val currencySymbol = o.optString("currencySymbol", currencyCode).trim().ifBlank { currencyCode }
+    val currencyFractionDigits = if (o.has("currencyFractionDigits") && !o.isNull("currencyFractionDigits")) {
+      val rawFd = o.opt("currencyFractionDigits")
+      val parsedFd = when (rawFd) {
+        is Int -> rawFd.takeIf { it in 0..6 }
+        is Long -> rawFd.toInt().takeIf { rawFd in 0L..6L }
+        is Number -> {
+          val d = rawFd.toDouble()
+          if (d.isFinite() && d == kotlin.math.floor(d) && d in 0.0..6.0) d.toInt() else null
+        }
+        is String -> rawFd.trim().toIntOrNull()?.takeIf { it in 0..6 }
+        else -> null
+      } ?: return@runCatching null
+      parsedFd
+    } else {
+      null
+    }
+    val taxRateBasisPoints = if (o.has("taxRateBasisPoints") && !o.isNull("taxRateBasisPoints")) {
+      val rawBps = o.opt("taxRateBasisPoints")
+      val parsedBps = when (rawBps) {
+        is Int -> rawBps.takeIf { it in 0..10_000 }
+        is Long -> rawBps.toInt().takeIf { rawBps in 0L..10_000L }
+        is Number -> {
+          val d = rawBps.toDouble()
+          if (d.isFinite() && d == kotlin.math.floor(d) && d in 0.0..10_000.0) d.toInt() else null
+        }
+        is String -> rawBps.trim().toIntOrNull()?.takeIf { it in 0..10_000 }
+        else -> null
+      } ?: return@runCatching null
+      parsedBps
+    } else {
+      null
+    }
+    val financialConfigComplete = if (o.has("financialConfigComplete") && !o.isNull("financialConfigComplete")) {
+      when (val rawFlag = o.opt("financialConfigComplete")) {
+        is Boolean -> rawFlag
+        is String -> when (rawFlag.trim().lowercase()) {
+          "true" -> true
+          "false" -> false
+          else -> return@runCatching null
+        }
+        else -> return@runCatching null
+      }
+    } else {
+      null
+    }
+
     CatalogSyncResponseWireDto(
       businessId = businessId,
       businessNameEnglish = o.optString("businessNameEnglish", ""),
       businessNameAmharic = o.optString("businessNameAmharic", ""),
       branch = o.optString("branch", ""),
       taxRate = taxRate,
-      currencyCode = o.optString("currencyCode", "ETB"),
-      currencySymbol = o.optString("currencySymbol", "ETB"),
+      currencyCode = currencyCode,
+      currencySymbol = currencySymbol,
       serverPublicKey = serverPublicKey,
       products = products,
       categories = categories,
       timestamp = o.optLong("timestamp", 0L),
+      taxPolicy = o.optNullableString("taxPolicy"),
+      discountPolicy = o.optNullableString("discountPolicy"),
+      roundingMode = o.optNullableString("roundingMode"),
+      currencyFractionDigits = currencyFractionDigits,
+      taxMode = o.optNullableString("taxMode"),
+      taxRateBasisPoints = taxRateBasisPoints,
+      taxCalculationMode = o.optNullableString("taxCalculationMode"),
+      financialConfigComplete = financialConfigComplete,
     )
   }.getOrNull()
 

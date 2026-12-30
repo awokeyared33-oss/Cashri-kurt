@@ -290,6 +290,7 @@ fun KJAppRoot(
   networkHelper: OwnerV2NetworkHelper? = null,
   staffAndShiftRepository: StaffAndShiftRepository? = null,
   receiptPrinter: ReceiptPrinter = UnconfiguredReceiptPrinter,
+  onSaleCompleted: (() -> Unit)? = null,
 ) {
   val sessionState by sessionManager.sessionState.collectAsStateWithLifecycle()
 
@@ -373,6 +374,7 @@ fun KJAppRoot(
         ownerV2IdentityStore = ownerV2IdentityStore,
         staffAndShiftRepository = staffAndShiftRepository,
         receiptPrinter = receiptPrinter,
+        onSaleCompleted = onSaleCompleted,
         modifier = modifier,
       )
     }
@@ -402,6 +404,7 @@ fun KJAppShell(
   ownerV2IdentityStore: OwnerV2IdentityStore? = null,
   staffAndShiftRepository: StaffAndShiftRepository? = null,
   receiptPrinter: ReceiptPrinter = UnconfiguredReceiptPrinter,
+  onSaleCompleted: (() -> Unit)? = null,
 ) {
   val context = LocalContext.current
   val effectiveCatalogRepo = catalogRepository ?: EmptyCatalogRepository
@@ -431,6 +434,7 @@ fun KJAppShell(
       saleFinalizer = saleFinalizer,
       activeSession = activeSession,
       receiptPrinter = receiptPrinter,
+      onSaleCompleted = onSaleCompleted,
     ),
   )
   val checkoutUiState by checkoutViewModel.uiState.collectAsStateWithLifecycle()

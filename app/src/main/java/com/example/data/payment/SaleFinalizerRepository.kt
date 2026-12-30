@@ -210,6 +210,7 @@ class RoomSaleRepository(
         currencyConfig = request.currencyConfig,
         discount = request.discountSpec,
         taxConfiguration = request.taxConfiguration,
+        defaultRoundingMode = request.roundingMode,
       )
       val breakdown = when (calcResult) {
         is FinancialCalculationResult.Failure -> {

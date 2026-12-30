@@ -3,6 +3,9 @@ package com.example.domain.cart
 import com.example.domain.catalog.CatalogProduct
 import com.example.domain.catalog.MoneyFormatter
 import com.example.domain.catalog.SelectedProductOption
+import com.example.domain.finance.CurrencyConfig
+import com.example.domain.finance.FinancialRoundingMode
+import com.example.domain.finance.TaxConfiguration
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 
@@ -112,4 +115,12 @@ interface CartRepository {
   suspend fun retryRestore() = Unit
 
   suspend fun refreshFromDatabase() = Unit
+
+  suspend fun applyFinancialConfig(
+    businessId: String,
+    currencyConfig: CurrencyConfig,
+    taxConfiguration: TaxConfiguration,
+    roundingMode: FinancialRoundingMode = FinancialRoundingMode.HALF_UP,
+    currencySymbol: String = currencyConfig.code,
+  ) = Unit
 }

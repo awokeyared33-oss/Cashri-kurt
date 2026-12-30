@@ -3,6 +3,7 @@ package com.example.data.cart
 import com.example.data.local.CartDao
 import com.example.data.local.LocalCartHeaderEntity
 import com.example.data.local.LocalCartItemEntity
+import com.example.data.security.FinancialConfigStorage
 import com.example.domain.cart.CartAddResult
 import com.example.domain.cart.CartItemDraft
 import com.example.domain.cart.CartLineItem
@@ -15,6 +16,7 @@ import com.example.domain.catalog.SelectedProductOption
 import com.example.domain.finance.CurrencyConfig
 import com.example.domain.finance.DiscountSpec
 import com.example.domain.finance.FinancialEngine
+import com.example.domain.finance.FinancialRoundingMode
 import com.example.domain.finance.TaxConfiguration
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
@@ -45,6 +47,7 @@ class RoomCartRepository(
   private val currencyConfig: CurrencyConfig = CurrencyConfig.ETB,
   private val taxConfiguration: TaxConfiguration = TaxConfiguration.Unconfigured,
   private val clockMs: () -> Long = { System.currentTimeMillis() },
+  private val financialConfigStorage: FinancialConfigStorage? = null,
 ) : CartRepository {
 
   private val scope = CoroutineScope(SupervisorJob() + ioDispatcher)
@@ -54,10 +57,24 @@ class RoomCartRepository(
   @Volatile
   private var activeBusinessId: String = ""
 
+  @Volatile
+  private var activeCurrencyConfig: CurrencyConfig = currencyConfig
+
+  @Volatile
+  private var activeTaxConfiguration: TaxConfiguration = taxConfiguration
+
+  @Volatile
+  private var activeRoundingMode: FinancialRoundingMode = FinancialRoundingMode.HALF_UP
+
+  @Volatile
+  private var activeCurrencySymbol: String = currencyConfig.code
+
   private val _snapshot = MutableStateFlow(
     CartSnapshot(
-      currencyConfig = currencyConfig,
-      taxConfiguration = taxConfiguration,
+      currencyConfig = activeCurrencyConfig,
+      taxConfiguration = activeTaxConfiguration,
+      roundingMode = activeRoundingMode,
+      currencySymbol = activeCurrencySymbol,
     ),
   )
   override val snapshot: StateFlow<CartSnapshot> = _snapshot.asStateFlow()
@@ -68,18 +85,65 @@ class RoomCartRepository(
   private val _totalItemCount = MutableStateFlow(0)
   override val totalItemCount: StateFlow<Int> = _totalItemCount.asStateFlow()
 
+  override suspend fun applyFinancialConfig(
+    businessId: String,
+    currencyConfig: CurrencyConfig,
+    taxConfiguration: TaxConfiguration,
+    roundingMode: FinancialRoundingMode,
+    currencySymbol: String,
+  ) {
+    val trimmed = businessId.trim()
+    if (trimmed.isBlank()) return
+    mutex.withLock {
+      if (activeBusinessId != trimmed) return
+      activeCurrencyConfig = currencyConfig
+      activeTaxConfiguration = taxConfiguration
+      activeRoundingMode = roundingMode
+      activeCurrencySymbol = currencySymbol.trim().ifBlank { currencyConfig.code }
+      publishSnapshot(
+        _snapshot.value.copy(
+          currencyConfig = activeCurrencyConfig,
+          taxConfiguration = activeTaxConfiguration,
+          roundingMode = activeRoundingMode,
+          currencySymbol = activeCurrencySymbol,
+        ),
+      )
+    }
+  }
+
+  private fun loadPersistedFinancialConfigLocked(businessId: String) {
+    val persisted = financialConfigStorage?.load(businessId)
+    if (persisted != null) {
+      activeCurrencyConfig = persisted.currencyConfig
+      activeTaxConfiguration = persisted.toTaxConfiguration()
+      activeRoundingMode = persisted.roundingMode
+      activeCurrencySymbol = persisted.currencySymbol.trim().ifBlank { persisted.currencyConfig.code }
+    } else {
+      activeCurrencyConfig = currencyConfig
+      activeTaxConfiguration = taxConfiguration
+      activeRoundingMode = FinancialRoundingMode.HALF_UP
+      activeCurrencySymbol = currencyConfig.code
+    }
+  }
+
   override suspend fun bindBusiness(businessId: String) {
     mutex.withLock {
       val trimmed = businessId.trim()
       if (trimmed.isBlank()) {
         activeBusinessId = ""
+        activeCurrencyConfig = currencyConfig
+        activeTaxConfiguration = taxConfiguration
+        activeRoundingMode = FinancialRoundingMode.HALF_UP
+        activeCurrencySymbol = currencyConfig.code
         publishSnapshot(
           CartSnapshot(
             businessId = "",
             cartId = "",
             items = emptyList(),
-            currencyConfig = currencyConfig,
-            taxConfiguration = taxConfiguration,
+            currencyConfig = activeCurrencyConfig,
+            taxConfiguration = activeTaxConfiguration,
+            roundingMode = activeRoundingMode,
+            currencySymbol = activeCurrencySymbol,
           ),
         )
         return
@@ -88,13 +152,16 @@ class RoomCartRepository(
         return
       }
       activeBusinessId = trimmed
+      loadPersistedFinancialConfigLocked(trimmed)
       publishSnapshot(
         CartSnapshot(
           businessId = trimmed,
           cartId = cartIdFor(trimmed),
           items = emptyList(),
-          currencyConfig = currencyConfig,
-          taxConfiguration = taxConfiguration,
+          currencyConfig = activeCurrencyConfig,
+          taxConfiguration = activeTaxConfiguration,
+          roundingMode = activeRoundingMode,
+          currencySymbol = activeCurrencySymbol,
           isRestoring = true,
         ),
       )
@@ -124,8 +191,10 @@ class RoomCartRepository(
             businessId = currentBiz,
             cartId = cartIdFor(currentBiz),
             items = entities.map { it.toDomain() },
-            currencyConfig = currencyConfig,
-            taxConfiguration = taxConfiguration,
+            currencyConfig = activeCurrencyConfig,
+            taxConfiguration = activeTaxConfiguration,
+            roundingMode = activeRoundingMode,
+            currencySymbol = activeCurrencySymbol,
             activeDiscount = DiscountSpec.None,
             isRestoring = false,
             persistenceError = null,
@@ -162,8 +231,10 @@ class RoomCartRepository(
           businessId = businessId,
           cartId = cartIdFor(businessId),
           items = mergedItems,
-          currencyConfig = currencyConfig,
-          taxConfiguration = taxConfiguration,
+          currencyConfig = activeCurrencyConfig,
+          taxConfiguration = activeTaxConfiguration,
+          roundingMode = activeRoundingMode,
+          currencySymbol = activeCurrencySymbol,
           activeDiscount = DiscountSpec.None,
           isRestoring = false,
           persistenceError = null,
@@ -196,17 +267,21 @@ class RoomCartRepository(
       if (this.activeBusinessId.isNotBlank() && this.activeBusinessId != activeBusinessId) {
         // Isolate immediately on business transition
         this.activeBusinessId = activeBusinessId
+        loadPersistedFinancialConfigLocked(activeBusinessId)
         publishSnapshotLocked(
           CartSnapshot(
             businessId = activeBusinessId,
             cartId = cartIdFor(activeBusinessId),
             items = emptyList(),
-            currencyConfig = currencyConfig,
-            taxConfiguration = taxConfiguration,
+            currencyConfig = activeCurrencyConfig,
+            taxConfiguration = activeTaxConfiguration,
+            roundingMode = activeRoundingMode,
+            currencySymbol = activeCurrencySymbol,
           ),
         )
       } else if (this.activeBusinessId.isBlank()) {
         this.activeBusinessId = activeBusinessId
+        loadPersistedFinancialConfigLocked(activeBusinessId)
       }
 
       val now = clockMs()
@@ -312,6 +387,7 @@ class RoomCartRepository(
 
     if (this.activeBusinessId != activeBusinessId) {
       this.activeBusinessId = activeBusinessId
+      loadPersistedFinancialConfigLocked(activeBusinessId)
       restoreFromDatabaseLocked(activeBusinessId)
     }
 
@@ -519,8 +595,10 @@ class RoomCartRepository(
           businessId = bizToClear,
           cartId = if (bizToClear.isNotBlank()) cartIdFor(bizToClear) else "",
           items = emptyList(),
-          currencyConfig = currencyConfig,
-          taxConfiguration = taxConfiguration,
+          currencyConfig = activeCurrencyConfig,
+          taxConfiguration = activeTaxConfiguration,
+          roundingMode = activeRoundingMode,
+          currencySymbol = activeCurrencySymbol,
         ),
       )
     }
@@ -578,10 +656,12 @@ class RoomCartRepository(
           val nextPrice = latest.unitPriceMinor
           val nextTrack = latest.trackStock
           val nextStock = latest.stockQuantity
+          val nextTaxable = latest.isTaxable
           if (item.isAvailableInCatalog != nextAvailable ||
             item.currentCatalogPriceMinor != nextPrice ||
             item.trackStock != nextTrack ||
-            item.stockQuantity != nextStock
+            item.stockQuantity != nextStock ||
+            item.isTaxable != nextTaxable
           ) {
             changed = true
             item.copy(
@@ -589,6 +669,7 @@ class RoomCartRepository(
               currentCatalogPriceMinor = nextPrice,
               trackStock = nextTrack,
               stockQuantity = nextStock,
+              isTaxable = nextTaxable,
               updatedAtEpochMs = now,
             )
           } else {
@@ -665,7 +746,7 @@ class RoomCartRepository(
           header = LocalCartHeaderEntity(
             cartId = cartIdFor(activeBusinessId),
             businessId = activeBusinessId,
-            currencyCode = currencyConfig.code,
+            currencyCode = activeCurrencyConfig.code,
             createdAtEpochMs = existing.createdAtEpochMs,
             updatedAtEpochMs = now,
           ),
