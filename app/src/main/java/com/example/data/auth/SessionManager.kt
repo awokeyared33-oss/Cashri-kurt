@@ -178,6 +178,18 @@ class SessionManager(
     }
   }
 
+  /**
+   * Activates a verified local Cashier or Waiter staff session (or remote Waiter session)
+   * after PBKDF2-HMAC-SHA256 verification. Never accepts blank businessId or unknown role.
+   */
+  fun startAuthenticatedStaffSession(session: CashierSession): Boolean {
+    if (session.source != SessionSource.LOCAL_STAFF_AUTHENTICATED) return false
+    if (!isSessionValid(session)) return false
+    sessionStorage.save(session)
+    _sessionState.value = SessionState.Authenticated(session)
+    return true
+  }
+
   fun logout() {
     sessionStorage.clear()
     _sessionState.value = SessionState.Unauthenticated
@@ -186,8 +198,15 @@ class SessionManager(
   private fun isSessionValid(session: CashierSession): Boolean {
     if (session.sessionId.isBlank() || session.cashierId.isBlank()) return false
     if (session.source == SessionSource.DEBUG_PREVIEW && !isDebugBuild) return false
-    if (session.source == SessionSource.OWNER_AUTHENTICATED && session.businessId.isNullOrBlank()) {
+    if ((session.source == SessionSource.OWNER_AUTHENTICATED ||
+        session.source == SessionSource.LOCAL_STAFF_AUTHENTICATED) &&
+      session.businessId.isNullOrBlank()
+    ) {
       return false
+    }
+    if (session.source == SessionSource.LOCAL_STAFF_AUTHENTICATED) {
+      val roleUpper = session.role.trim().uppercase()
+      if (roleUpper != "CASHIER" && roleUpper != "WAITER") return false
     }
     val expiresAt = session.expiresAtEpochMs
     if (expiresAt != null && clockMs() >= expiresAt) return false

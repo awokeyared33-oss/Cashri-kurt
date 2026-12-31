@@ -143,6 +143,12 @@ class RoomSaleRepository(
           "Development preview sessions cannot finalize sales in production builds.",
         )
       }
+      if (session.isWaiterSession) {
+        return@withLock SaleFinalizationResult.Failure(
+          SaleFinalizationFailureReason.INVALID_SESSION,
+          "Waiter accounts cannot approve or process payments. Submit collected payments to Cashier.",
+        )
+      }
 
       // 2. Strict business isolation
       val businessId = request.activeBusinessId.trim()

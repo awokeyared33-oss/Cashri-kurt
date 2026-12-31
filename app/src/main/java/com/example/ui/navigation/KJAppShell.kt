@@ -107,9 +107,18 @@ import com.example.ui.screens.TransactionHistoryScreen
 import com.example.ui.sync.SyncViewModel
 import androidx.compose.runtime.CompositionLocalProvider
 import com.example.data.catalog.ProductImageStorage
+import com.example.data.qr.QrHostController
+import com.example.data.qr.QrNsdManagerHelper
+import com.example.data.qr.QrOrderingRepository
+import com.example.data.qr.QrTokenStorage
+import com.example.data.qr.WaiterRemoteClient
 import com.example.data.security.FinancialConfigStorage
 import com.example.domain.sync.OwnerLiveConnectionState
 import com.example.ui.components.LocalProductImageStorage
+import com.example.ui.qr.QrOrderingViewModel
+import com.example.ui.screens.QrOrdersAndTablesScreen
+import com.example.ui.screens.StaffLoginDialog
+import com.example.ui.screens.WaiterWorkspaceScreen
 import com.example.ui.theme.KJColors
 import java.util.TimeZone
 import kotlinx.coroutines.flow.Flow
@@ -312,6 +321,11 @@ fun KJAppRoot(
   liveConnectionStateFlow: StateFlow<OwnerLiveConnectionState>? = null,
   onManualSyncResult: ((SyncRunResult) -> Unit)? = null,
   onPairingStateChanged: (() -> Unit)? = null,
+  qrOrderingRepository: QrOrderingRepository? = null,
+  qrHostController: QrHostController? = null,
+  waiterRemoteClient: WaiterRemoteClient? = null,
+  qrTokenStorage: QrTokenStorage? = null,
+  onStartStaffSession: ((CashierSession) -> Unit)? = null,
 ) {
   val sessionState by sessionManager.sessionState.collectAsStateWithLifecycle()
 
@@ -353,6 +367,22 @@ fun KJAppRoot(
         loginViewModel.clearPinAndErrors()
       }
 
+      var isStaffLoginOpen by remember { mutableStateOf(false) }
+      if (isStaffLoginOpen) {
+        val defaultBiz = ownerV2IdentityStore?.loadConfig()?.businessId.orEmpty()
+        StaffLoginDialog(
+          defaultBusinessId = defaultBiz,
+          qrRepository = qrOrderingRepository,
+          waiterRemoteClient = waiterRemoteClient,
+          tokenStorage = qrTokenStorage,
+          onAuthenticated = { staffSession ->
+            isStaffLoginOpen = false
+            onStartStaffSession?.invoke(staffSession)
+          },
+          onDismiss = { isStaffLoginOpen = false },
+        )
+      }
+
       LoginScreen(
         uiState = loginUiState,
         onCashierIdChange = loginViewModel::onCashierIdChange,
@@ -371,6 +401,11 @@ fun KJAppRoot(
         onConfirmReplaceExistingOwner = loginViewModel::onConfirmReplaceExistingOwner,
         onCancelReplaceExistingOwner = loginViewModel::onCancelReplaceExistingOwner,
         onDismissPairingBanner = loginViewModel::onDismissPairingBanner,
+        onOpenStaffLogin = if (qrOrderingRepository != null || waiterRemoteClient != null) {
+          { isStaffLoginOpen = true }
+        } else {
+          null
+        },
         modifier = modifier,
       )
     }
@@ -406,6 +441,10 @@ fun KJAppRoot(
         liveConnectionStateFlow = liveConnectionStateFlow,
         onManualSyncResult = onManualSyncResult,
         onPairingStateChanged = onPairingStateChanged,
+        qrOrderingRepository = qrOrderingRepository,
+        qrHostController = qrHostController,
+        waiterRemoteClient = waiterRemoteClient,
+        qrTokenStorage = qrTokenStorage,
         modifier = modifier,
       )
     }
@@ -446,8 +485,50 @@ fun KJAppShell(
   liveConnectionStateFlow: StateFlow<OwnerLiveConnectionState>? = null,
   onManualSyncResult: ((SyncRunResult) -> Unit)? = null,
   onPairingStateChanged: (() -> Unit)? = null,
+  qrOrderingRepository: QrOrderingRepository? = null,
+  qrHostController: QrHostController? = null,
+  waiterRemoteClient: WaiterRemoteClient? = null,
+  qrTokenStorage: QrTokenStorage? = null,
 ) {
   val context = LocalContext.current
+
+  // Hard RBAC gate: Waiter accounts inside the single Cashier APK ONLY see WaiterWorkspaceScreen.
+  // POS, Cart, Checkout, Receipts, Reports, Sync, Inventory, and Admin controls are NEVER composed.
+  if (activeSession?.isWaiterSession == true) {
+    val nsdHelper = remember(context) { QrNsdManagerHelper(context) }
+    val waiterVm: QrOrderingViewModel = viewModel(
+      key = "waiter_qr_vm_${activeSession.sessionId}",
+      factory = QrOrderingViewModel.Factory(
+        activeSession = activeSession,
+        repository = qrOrderingRepository,
+        hostController = null,
+        waiterRemoteClient = waiterRemoteClient,
+        tokenStorage = qrTokenStorage,
+        nsdHelper = nsdHelper,
+      ),
+    )
+    val waiterState by waiterVm.uiState.collectAsStateWithLifecycle()
+    WaiterWorkspaceScreen(
+      session = activeSession,
+      uiState = waiterState,
+      onSelectOrderFilter = waiterVm::selectOrderFilter,
+      onAdvanceOrderStatus = waiterVm::advanceOrderStatus,
+      onOpenReportPaymentDialog = waiterVm::openReportPaymentDialog,
+      onDismissReportPaymentDialog = waiterVm::dismissReportPaymentDialog,
+      onSubmitPaymentReport = waiterVm::submitPaymentReport,
+      onRefreshRemote = waiterVm::refreshRemoteOrders,
+      onRediscoverHost = waiterVm::rediscoverCashierHost,
+      onClearFeedback = waiterVm::clearFeedback,
+      onSignOut = {
+        qrTokenStorage?.clearWaiterHostConfig()
+        onLogoutConfirmed?.invoke()
+      },
+      modifier = modifier
+        .fillMaxSize()
+        .windowInsetsPadding(WindowInsets.safeDrawing),
+    )
+    return
+  }
   val effectiveCatalogRepo = catalogRepository ?: EmptyCatalogRepository
   val effectiveSummaryRepo = salesSummaryRepository ?: EmptySalesSummaryRepository
   val effectiveCartRepo = remember(cartRepository) { cartRepository ?: InMemoryCartRepository() }
@@ -500,6 +581,16 @@ fun KJAppShell(
   var activeTransactionSaleId by remember(activeSession?.sessionId) { mutableStateOf<String?>(null) }
   var isReportsVisible by remember(activeSession?.sessionId) { mutableStateOf(false) }
   var isSystemHealthVisible by remember(activeSession?.sessionId) { mutableStateOf(false) }
+  var isQrOrderingVisible by remember(activeSession?.sessionId) { mutableStateOf(false) }
+
+  val qrBusinessId = activeSession?.businessId?.trim().orEmpty()
+  val pendingQrOrdersCount by remember(qrOrderingRepository, qrBusinessId) {
+    if (qrOrderingRepository != null && qrBusinessId.isNotBlank()) {
+      qrOrderingRepository.observePendingOrderCount(qrBusinessId)
+    } else {
+      flowOf(0)
+    }
+  }.collectAsStateWithLifecycle(initialValue = 0)
 
   val backStackEntry by navController.currentBackStackEntryAsState()
   val currentDestination = KJDestination.fromRoute(backStackEntry?.destination?.route)
@@ -508,6 +599,7 @@ fun KJAppShell(
     activeProductDetails = null
     activeTransactionSaleId = null
     isReportsVisible = false
+    isQrOrderingVisible = false
     if (isCheckoutVisible) {
       isCheckoutVisible = false
       if (checkoutUiState.completedSale != null) {
@@ -571,6 +663,12 @@ fun KJAppShell(
             onShareReceipt = { receipt ->
               ReceiptShareHelper.shareReceiptText(context, receipt)
             },
+            onOpenQrOrdering = if (qrOrderingRepository != null) {
+              { isQrOrderingVisible = true }
+            } else {
+              null
+            },
+            pendingQrOrdersCount = pendingQrOrdersCount,
           )
         }
         composable(KJDestination.ROUTE_CART) {
@@ -699,6 +797,12 @@ fun KJAppShell(
             },
             onOpenReports = { isReportsVisible = true },
             onOpenSystemHealth = { isSystemHealthVisible = true },
+            onOpenQrOrdering = if (qrOrderingRepository != null) {
+              { isQrOrderingVisible = true }
+            } else {
+              null
+            },
+            pendingQrOrdersCount = pendingQrOrdersCount,
           )
         }
       }
@@ -887,7 +991,50 @@ fun KJAppShell(
         )
       }
 
-      if (activeProductDetails == null && !isCheckoutVisible && activeTransactionSaleId == null && !isReportsVisible && !isSystemHealthVisible) {
+      if (isQrOrderingVisible && qrOrderingRepository != null) {
+        val qrViewModel: QrOrderingViewModel = viewModel(
+          key = "cashier_qr_vm_${activeSession?.sessionId ?: "anonymous"}",
+          factory = QrOrderingViewModel.Factory(
+            activeSession = activeSession,
+            repository = qrOrderingRepository,
+            hostController = qrHostController,
+            waiterRemoteClient = waiterRemoteClient,
+            tokenStorage = qrTokenStorage,
+          ),
+        )
+        val qrUiState by qrViewModel.uiState.collectAsStateWithLifecycle()
+        QrOrdersAndTablesScreen(
+          uiState = qrUiState,
+          onBack = { isQrOrderingVisible = false },
+          onSelectTab = qrViewModel::selectTab,
+          onSelectOrderFilter = qrViewModel::selectOrderFilter,
+          onAdvanceOrderStatus = qrViewModel::advanceOrderStatus,
+          onOpenSettleDialog = qrViewModel::openSettleDialog,
+          onDismissSettleDialog = qrViewModel::dismissSettleDialog,
+          onSettleCashInputChange = qrViewModel::onSettleCashInputChange,
+          onConfirmSettleOrder = qrViewModel::confirmSettleOrderAsCash,
+          onDismissSettleReceipt = qrViewModel::dismissSettleReceipt,
+          onCreateTable = qrViewModel::createTable,
+          onRotateTableQr = qrViewModel::rotateTableQr,
+          onToggleTableActive = qrViewModel::toggleTableActive,
+          onAssignWaiterToTable = qrViewModel::assignWaiterToTable,
+          onOpenTableQrModal = qrViewModel::openTableQrModal,
+          onCloseTableQrModal = qrViewModel::closeTableQrModal,
+          onSaveStaffAccount = qrViewModel::saveStaffAccount,
+          onDeactivateStaffAccount = qrViewModel::deactivateStaffAccount,
+          onStartServer = qrViewModel::startQrServer,
+          onStopServer = qrViewModel::stopQrServer,
+          onRefreshNetwork = qrViewModel::refreshNetworkAddress,
+          onToggleStaffTokenVisibility = qrViewModel::toggleStaffTokenVisibility,
+          onRotateStaffToken = qrViewModel::rotateStaffToken,
+          onClearFeedback = qrViewModel::clearFeedback,
+          modifier = Modifier
+            .fillMaxSize()
+            .windowInsetsPadding(WindowInsets.safeDrawing),
+        )
+      }
+
+      if (activeProductDetails == null && !isCheckoutVisible && activeTransactionSaleId == null && !isReportsVisible && !isSystemHealthVisible && !isQrOrderingVisible) {
         KJCustomBottomNavigation(
           destinations = KJDestination.entries,
           selectedDestination = currentDestination,

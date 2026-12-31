@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  Permits local LAN / hotspot HTTP traffic required for offline KJ SMART BUSINESS 3Y
+  customer QR ordering and Waiter-to-Cashier communication on port 8091 and Owner LAN v2 (8088/8089).
+  App-layer validation restricts all outbound LAN requests strictly to private RFC1918/loopback IPs.
+-->
+<network-security-config>
+    <base-config cleartextTrafficPermitted="true" />
+</network-security-config>

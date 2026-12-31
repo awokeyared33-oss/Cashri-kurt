@@ -563,6 +563,16 @@
     <string name="quick_sell_invalid_qty">Enter a quantity of at least 1.</string>
     <string name="quick_sell_insufficient_stock">Only %1$d left in stock.</string>
     <string name="quick_sell_unavailable">This product is currently unavailable.</string>
+
+    <!-- KJ SMART BUSINESS 3Y: Customer QR Ordering & Waiter Role -->
+    <string name="qr_screen_title">Table QR Orders</string>
+    <string name="qr_entry_card_title">Table QR Orders &amp; Waiter</string>
+    <string name="qr_entry_card_subtitle">Local menu host (8091), table QR stickers &amp; Waiter staff</string>
+    <string name="qr_entry_card_subtitle_pending">%1$d pending QR order(s) • Tap to manage</string>
+    <string name="qr_entry_open_action">Open</string>
+    <string name="qr_sales_chip_label">QR Orders</string>
+    <string name="qr_sales_chip_pending">QR Orders (%1$d)</string>
+    <string name="login_staff_waiter_action">Waiter / Local Staff Sign In</string>
 </resources>
 
 

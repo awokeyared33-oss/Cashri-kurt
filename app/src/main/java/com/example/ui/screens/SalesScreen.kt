@@ -117,6 +117,8 @@ fun SalesScreen(
   onQuickSellCashInputChange: ((String) -> Unit)? = null,
   onQuickSellSubmit: (() -> Unit)? = null,
   onShareReceipt: ((ReceiptDocument) -> Unit)? = null,
+  onOpenQrOrdering: (() -> Unit)? = null,
+  pendingQrOrdersCount: Int = 0,
 ) {
   val resources = LocalResources.current
   val snackbarHostState = remember { SnackbarHostState() }
@@ -360,14 +362,27 @@ fun SalesScreen(
               )
             }
             Spacer(modifier = Modifier.width(KJSpacing.Sm))
-            Text(
-              text = formattedDate,
-              style = MaterialTheme.typography.labelSmall.copy(
-                color = KJColors.SecondaryText,
-                fontWeight = FontWeight.Medium,
-              ),
-              maxLines = 1,
-            )
+            if (onOpenQrOrdering != null) {
+              KJCategoryChip(
+                label = if (pendingQrOrdersCount > 0) {
+                  stringResource(R.string.qr_sales_chip_pending, pendingQrOrdersCount)
+                } else {
+                  stringResource(R.string.qr_sales_chip_label)
+                },
+                isSelected = pendingQrOrdersCount > 0,
+                onClick = onOpenQrOrdering,
+                modifier = Modifier.testTag("sales_open_qr_button"),
+              )
+            } else {
+              Text(
+                text = formattedDate,
+                style = MaterialTheme.typography.labelSmall.copy(
+                  color = KJColors.SecondaryText,
+                  fontWeight = FontWeight.Medium,
+                ),
+                maxLines = 1,
+              )
+            }
           }
         }
 

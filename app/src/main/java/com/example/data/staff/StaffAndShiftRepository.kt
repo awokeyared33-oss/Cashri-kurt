@@ -304,7 +304,9 @@ class RoomStaffAndShiftRepository(
   private fun resolveShiftScope(session: CashierSession?): ShiftScope? {
     if (session == null || session.cashierId.isBlank()) return null
     val businessId = when (session.source) {
-      SessionSource.OWNER_AUTHENTICATED -> session.businessId?.trim().takeIf { !it.isNullOrBlank() }
+      SessionSource.OWNER_AUTHENTICATED,
+      SessionSource.LOCAL_STAFF_AUTHENTICATED,
+      -> session.businessId?.trim().takeIf { !it.isNullOrBlank() }
         ?: return null
       SessionSource.DEBUG_PREVIEW -> session.businessId?.trim().takeIf { !it.isNullOrBlank() }
         ?: DEBUG_SHIFT_BUSINESS_SCOPE

@@ -43,6 +43,11 @@ import com.example.data.sync.v2.OwnerV2NetworkMonitor
 import com.example.data.sync.v2.OwnerV2PreAuthPairingController
 import com.example.data.sync.v2.OwnerV2SyncDiagnostics
 import com.example.data.sync.v2.SharedPreferencesOwnerV2CatalogVersionStore
+import com.example.data.qr.KeystoreQrTokenStorage
+import com.example.data.qr.KjQrOrderingDatabase
+import com.example.data.qr.QrHostController
+import com.example.data.qr.QrOrderingRepository
+import com.example.data.qr.WaiterRemoteClient
 import com.example.domain.auth.SessionState
 import com.example.ui.navigation.KJAppRoot
 import com.example.ui.theme.KurtJamboCashierTheme
@@ -53,6 +58,7 @@ class MainActivity : ComponentActivity() {
   private lateinit var ownerSyncCoordinator: RoomOwnerSyncCoordinator
   private var autoSyncManager: OwnerV2AutoSyncManager? = null
   private var networkMonitor: OwnerV2NetworkMonitor? = null
+  private var qrHostController: QrHostController? = null
 
   override fun onCreate(savedInstanceState: Bundle?) {
     super.onCreate(savedInstanceState)
@@ -178,13 +184,37 @@ class MainActivity : ComponentActivity() {
       diagnostics = syncDiagnostics,
     )
 
+    val qrDatabase = KjQrOrderingDatabase.getInstance(applicationContext)
+    val qrTokenStorage = KeystoreQrTokenStorage(applicationContext)
+    val qrOrderingRepository = QrOrderingRepository(
+      qrDao = qrDatabase.qrOrderingDao(),
+      catalogDao = database.catalogDao(),
+      saleDao = database.saleDao(),
+      saleFinalizer = saleRepository,
+      tokenStorage = qrTokenStorage,
+      financialConfigStorage = financialConfigStorage,
+      onSaleSettled = {
+        autoSyncManager?.triggerSingleSync(forceImmediate = true)
+      },
+    )
+    val waiterRemoteClient = WaiterRemoteClient()
+    val hostCtrl = QrHostController(
+      context = applicationContext,
+      repository = qrOrderingRepository,
+      tokenStorage = qrTokenStorage,
+      productImageStorage = productImageStorage,
+    )
+    qrHostController = hostCtrl
+
     networkMonitor = OwnerV2NetworkMonitor(
       context = applicationContext,
       onLocalNetworkAvailable = {
         autoSyncManager?.onNetworkChanged()
+        qrHostController?.onNetworkChanged()
       },
       onLocalNetworkLost = {
         autoSyncManager?.onNetworkLost()
+        qrHostController?.onNetworkChanged()
       },
     )
 
@@ -247,6 +277,12 @@ class MainActivity : ComponentActivity() {
           )
         }
       }
+      val activeBiz = (sessionManager.sessionState.value as? SessionState.Authenticated)
+        ?.session?.businessId?.takeIf { it.isNotBlank() }
+        ?: ownerV2IdentityStore.loadConfig().businessId.takeIf { it.isNotBlank() }
+      if (!activeBiz.isNullOrBlank()) {
+        runCatching { qrOrderingRepository.reconcilePendingSettlements(activeBiz) }
+      }
     }
 
     setContent {
@@ -277,6 +313,13 @@ class MainActivity : ComponentActivity() {
           liveConnectionStateFlow = autoSyncManager?.liveState,
           onManualSyncResult = { result -> autoSyncManager?.recordManualSyncResult(result) },
           onPairingStateChanged = { autoSyncManager?.refreshLiveStateFromStore() },
+          qrOrderingRepository = qrOrderingRepository,
+          qrHostController = hostCtrl,
+          waiterRemoteClient = waiterRemoteClient,
+          qrTokenStorage = qrTokenStorage,
+          onStartStaffSession = { staffSession ->
+            sessionManager.startAuthenticatedStaffSession(staffSession)
+          },
         )
       }
     }
@@ -310,5 +353,10 @@ class MainActivity : ComponentActivity() {
   override fun onLowMemory() {
     super.onLowMemory()
     CacheHygieneManager.shared.onLowMemory()
+  }
+
+  override fun onDestroy() {
+    qrHostController?.stopHosting(persistDisabled = false)
+    super.onDestroy()
   }
 }

@@ -114,6 +114,7 @@ fun LoginScreen(
   onConfirmReplaceExistingOwner: () -> Unit = {},
   onCancelReplaceExistingOwner: () -> Unit = {},
   onDismissPairingBanner: () -> Unit = {},
+  onOpenStaffLogin: (() -> Unit)? = null,
 ) {
   val focusManager = LocalFocusManager.current
 
@@ -612,6 +613,26 @@ fun LoginScreen(
           ),
           textAlign = TextAlign.Center,
         )
+        if (onOpenStaffLogin != null) {
+          Spacer(modifier = Modifier.height(4.dp))
+          OutlinedButton(
+            onClick = onOpenStaffLogin,
+            shape = RoundedCornerShape(KJCornerRadius.Button),
+            border = BorderStroke(1.dp, KJColors.PrimaryBlue),
+            contentPadding = PaddingValues(horizontal = 16.dp, vertical = 6.dp),
+            modifier = Modifier
+              .heightIn(min = KJSpacing.MinTouchTarget)
+              .testTag("login_staff_waiter_button"),
+          ) {
+            Text(
+              text = stringResource(R.string.login_staff_waiter_action),
+              style = MaterialTheme.typography.labelMedium.copy(
+                color = KJColors.PrimaryBlue,
+                fontWeight = FontWeight.SemiBold,
+              ),
+            )
+          }
+        }
         if (showDebugQuickAccess) {
           TextButton(
             onClick = onDebugPreviewAccess,

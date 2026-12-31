@@ -7,6 +7,7 @@ package com.example.domain.auth
  */
 enum class SessionSource {
   OWNER_AUTHENTICATED,
+  LOCAL_STAFF_AUTHENTICATED,
   DEBUG_PREVIEW,
 }
 
@@ -28,8 +29,15 @@ data class CashierSession(
   val isDevelopmentSession: Boolean
     get() = source == SessionSource.DEBUG_PREVIEW
 
+  val isWaiterSession: Boolean
+    get() = role.trim().equals("WAITER", ignoreCase = true) ||
+      role.trim().equals("SERVER", ignoreCase = true)
+
+  val canSettleSales: Boolean
+    get() = !isWaiterSession
+
   val canAuthorizeOwnerSync: Boolean
-    get() = source == SessionSource.OWNER_AUTHENTICATED && !businessId.isNullOrBlank()
+    get() = source == SessionSource.OWNER_AUTHENTICATED && !businessId.isNullOrBlank() && !isWaiterSession
 }
 
 /**

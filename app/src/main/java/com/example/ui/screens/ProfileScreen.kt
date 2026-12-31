@@ -26,6 +26,7 @@ import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.Person
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Print
+import androidx.compose.material.icons.rounded.QrCode2
 import androidx.compose.material.icons.rounded.Schedule
 import androidx.compose.material.icons.rounded.SwapHoriz
 import androidx.compose.material.icons.rounded.VerifiedUser
@@ -91,6 +92,8 @@ fun ProfileScreen(
   modifier: Modifier = Modifier,
   onOpenReports: (() -> Unit)? = null,
   onOpenSystemHealth: (() -> Unit)? = null,
+  onOpenQrOrdering: (() -> Unit)? = null,
+  pendingQrOrdersCount: Int = 0,
 ) {
   val session = uiState.activeSession
 
@@ -427,6 +430,57 @@ fun ProfileScreen(
                 )
               }
               ShiftHistoryItemRow(summary = summary)
+            }
+          }
+        }
+
+        if (onOpenQrOrdering != null) {
+          KJInfoCard(modifier = Modifier.testTag("profile_qr_ordering_card")) {
+            Row(
+              modifier = Modifier.fillMaxWidth(),
+              verticalAlignment = Alignment.CenterVertically,
+              horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+              Row(
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier.weight(1f),
+              ) {
+                Box(
+                  modifier = Modifier
+                    .size(38.dp)
+                    .clip(RoundedCornerShape(KJCornerRadius.Small))
+                    .background(if (pendingQrOrdersCount > 0) KJColors.WarningContainer else KJColors.LightBlue),
+                  contentAlignment = Alignment.Center,
+                ) {
+                  Icon(
+                    imageVector = Icons.Rounded.QrCode2,
+                    contentDescription = null,
+                    tint = if (pendingQrOrdersCount > 0) KJColors.Warning else KJColors.PrimaryBlue,
+                    modifier = Modifier.size(20.dp),
+                  )
+                }
+                Spacer(modifier = Modifier.width(KJSpacing.Md))
+                Column {
+                  Text(
+                    text = stringResource(R.string.qr_entry_card_title),
+                    style = MaterialTheme.typography.titleSmall.copy(color = KJColors.DeepNavy),
+                  )
+                  Text(
+                    text = if (pendingQrOrdersCount > 0) {
+                      stringResource(R.string.qr_entry_card_subtitle_pending, pendingQrOrdersCount)
+                    } else {
+                      stringResource(R.string.qr_entry_card_subtitle)
+                    },
+                    style = MaterialTheme.typography.bodySmall,
+                  )
+                }
+              }
+              TextButton(
+                onClick = onOpenQrOrdering,
+                modifier = Modifier.testTag("profile_open_qr_button"),
+              ) {
+                Text(stringResource(R.string.qr_entry_open_action))
+              }
             }
           }
         }

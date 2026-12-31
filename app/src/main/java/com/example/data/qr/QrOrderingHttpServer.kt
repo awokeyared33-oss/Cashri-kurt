@@ -1,0 +1,754 @@
+package com.example.data.qr
+
+import com.example.data.catalog.ProductImageStorage
+import com.example.domain.qr.CustomerOrder
+import com.example.domain.qr.OrderSubmissionItemInput
+import com.example.domain.qr.PublicMenuItemDto
+import com.example.domain.qr.QrApiErrorCodes
+import com.example.domain.qr.QrCryptoHelper
+import com.example.domain.qr.QrOrderStatus
+import com.example.domain.qr.QrOrderSubmitRequest
+import com.example.domain.qr.QrOrderingContract
+import com.example.domain.qr.QrSessionHandshakeRequest
+import com.example.domain.qr.StaffRole
+import kotlinx.coroutines.runBlocking
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.BufferedInputStream
+import java.io.ByteArrayOutputStream
+import java.io.File
+import java.net.InetAddress
+import java.net.InetSocketAddress
+import java.net.ServerSocket
+import java.net.Socket
+import java.net.URLDecoder
+import java.util.Locale
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.ExecutorService
+import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicBoolean
+
+/**
+ * Lightweight, hardened raw-ServerSocket HTTP/1.1 server implementing
+ * `KJ_SMART_BUSINESS_3Y_CASHIER_WAITER_CONTRACT.md` (v1) directly on the Cashier device.
+ *
+ * Allows customer phones (camera -> browser, NO app install) and Waiter phones (same APK)
+ * to operate 100% offline without the Owner phone being present or connected.
+ *
+ * Runs alongside the existing Owner LAN v2 sync port (8089) without altering or conflicting with it.
+ */
+class QrOrderingHttpServer(
+  private val repository: QrOrderingRepository,
+  private val businessIdProvider: () -> String,
+  private val businessNameProvider: () -> Pair<String, String> = { "Kurt & Jambo" to "ኩርት እና ጃምቦ" },
+  private val productImageStorage: ProductImageStorage? = null,
+  private val bindAddress: InetAddress? = null,
+  private val clockMs: () -> Long = { System.currentTimeMillis() },
+) {
+  private val running = AtomicBoolean(false)
+  private var serverSocket: ServerSocket? = null
+  private var acceptThread: Thread? = null
+  private var workerPool: ExecutorService? = null
+  private val rateLimitMap = ConcurrentHashMap<String, IpWindow>()
+
+  @Volatile
+  var boundPort: Int = -1
+    private set
+
+  val isRunning: Boolean
+    get() = running.get() && serverSocket?.isClosed == false
+
+  fun start(port: Int = QrOrderingContract.QR_ORDERING_DEFAULT_PORT): Result<Int> = synchronized(this) {
+    if (isRunning) return Result.success(boundPort)
+    return runCatching {
+      val sock = ServerSocket()
+      sock.reuseAddress = true
+      val addr = bindAddress ?: InetAddress.getByName("0.0.0.0")
+      sock.bind(InetSocketAddress(addr, port), 50)
+      serverSocket = sock
+      boundPort = sock.localPort
+      running.set(true)
+      val pool = Executors.newFixedThreadPool(MAX_WORKER_THREADS) { r ->
+        Thread(r, "kj-qr-http-worker").apply { isDaemon = true }
+      }
+      workerPool = pool
+      val thread = Thread({ acceptLoop(sock, pool) }, "kj-qr-http-accept").apply {
+        isDaemon = true
+        start()
+      }
+      acceptThread = thread
+      boundPort
+    }.onFailure {
+      stop()
+    }
+  }
+
+  fun stop() = synchronized(this) {
+    running.set(false)
+    runCatching { serverSocket?.close() }
+    serverSocket = null
+    acceptThread?.interrupt()
+    acceptThread = null
+    workerPool?.shutdownNow()
+    workerPool = null
+    boundPort = -1
+    rateLimitMap.clear()
+  }
+
+  private fun acceptLoop(sock: ServerSocket, pool: ExecutorService) {
+    while (running.get() && !sock.isClosed) {
+      val client = try {
+        sock.accept()
+      } catch (_: Exception) {
+        if (!running.get()) break
+        continue
+      }
+      try {
+        pool.execute { handleClient(client) }
+      } catch (_: Exception) {
+        runCatching { client.close() }
+      }
+    }
+  }
+
+  private fun handleClient(socket: Socket) {
+    try {
+      socket.soTimeout = SOCKET_READ_TIMEOUT_MS
+      val remoteIp = socket.inetAddress?.hostAddress ?: "unknown"
+      if (isRateLimited(remoteIp)) {
+        writeError(socket, 429, QrApiErrorCodes.RATE_LIMITED, "Too many requests. Please slow down.")
+        return
+      }
+      val request = readHttpRequest(BufferedInputStream(socket.getInputStream()))
+        ?: run {
+          writeError(socket, 400, QrApiErrorCodes.INVALID_REQUEST, "Malformed HTTP request.")
+          return
+        }
+      route(socket, request)
+    } catch (_: Exception) {
+      runCatching {
+        writeError(socket, 500, QrApiErrorCodes.INTERNAL_ERROR, "Internal server error.")
+      }
+    } finally {
+      runCatching { socket.close() }
+    }
+  }
+
+  private fun route(socket: Socket, req: ParsedHttpRequest) {
+    val activeBiz = businessIdProvider().trim()
+    val path = req.path
+    val method = req.method
+
+    // 1. Public LAN Discovery Beacon
+    if (method == "GET" && path == "/api/qr/v1/beacon") {
+      val names = businessNameProvider()
+      val beacon = runBlocking {
+        repository.buildBeacon(activeBiz, boundPort.coerceAtLeast(QrOrderingContract.QR_ORDERING_DEFAULT_PORT), names.first)
+      }
+      val json = JSONObject().apply {
+        put("contractVersion", beacon.contractVersion)
+        put("service", beacon.service)
+        put("businessId", beacon.businessId)
+        put("businessNameEnglish", beacon.businessNameEnglish)
+        put("businessNameAmharic", beacon.businessNameAmharic)
+        put("port", beacon.port)
+        put("serverTimeEpochMs", beacon.serverTimeEpochMs)
+        put("nsdServiceType", beacon.nsdServiceType)
+        put("hostRole", beacon.hostRole)
+      }
+      writeJson(socket, 200, json.toString())
+      return
+    }
+
+    // 2. Customer Browser Menu Page (HTML)
+    if (method == "GET" && path == "/menu") {
+      val biz = req.query["biz"].orEmpty()
+      val tid = req.query["tid"].orEmpty()
+      val qv = req.query["qv"]?.toIntOrNull() ?: 0
+      val sig = req.query["sig"].orEmpty()
+      if (biz != activeBiz) {
+        writeError(socket, 403, QrApiErrorCodes.INVALID_TABLE_QR, "QR code does not match this restaurant.")
+        return
+      }
+      val verified = runBlocking { repository.verifyTableQr(biz, tid, qv, sig) }
+      when (verified) {
+        is QrRepoResult.Error -> writeError(socket, verified.httpStatus, verified.code, verified.message)
+        is QrRepoResult.Success -> {
+          val names = businessNameProvider()
+          val html = QrMenuWebPageBuilder.buildHtml(names.first, verified.value.displayName)
+          writeBytes(socket, 200, "text/html; charset=utf-8", html.toByteArray(Charsets.UTF_8))
+        }
+      }
+      return
+    }
+
+    // 3. Public Digital Menu JSON
+    if (method == "GET" && path == "/api/qr/v1/menu") {
+      val biz = req.query["biz"].orEmpty()
+      val tid = req.query["tid"].orEmpty()
+      val qv = req.query["qv"]?.toIntOrNull() ?: 0
+      val sig = req.query["sig"].orEmpty()
+      if (biz != activeBiz) {
+        writeError(socket, 403, QrApiErrorCodes.INVALID_TABLE_QR, "QR code does not match this restaurant.")
+        return
+      }
+      val menuRes = runBlocking { repository.getPublicMenu(biz, tid, qv, sig) }
+      when (menuRes) {
+        is QrRepoResult.Error -> writeError(socket, menuRes.httpStatus, menuRes.code, menuRes.message)
+        is QrRepoResult.Success -> {
+          val arr = JSONArray()
+          menuRes.value.forEach { arr.put(encodeMenuItem(it)) }
+          val payload = JSONObject().apply {
+            put("contractVersion", QrOrderingContract.QR_CONTRACT_VERSION)
+            put("businessId", biz)
+            put("tableId", tid)
+            put("items", arr)
+          }
+          writeJson(socket, 200, payload.toString())
+        }
+      }
+      return
+    }
+
+    // 4. Customer Product Image (Strictly confined to ProductImageStorage + businessId check)
+    if (method == "GET" && path.startsWith("/api/qr/v1/menu/image/")) {
+      val rawProdId = path.removePrefix("/api/qr/v1/menu/image/")
+      val productId = runCatching { URLDecoder.decode(rawProdId, "UTF-8") }.getOrDefault(rawProdId).trim()
+      val biz = req.query["biz"].orEmpty().trim()
+      if (productId.isEmpty() || productId.contains("..") || productId.contains('/') || productId.contains('\\') || biz.isEmpty()) {
+        writeError(socket, 400, QrApiErrorCodes.INVALID_REQUEST, "Invalid image request.")
+        return
+      }
+      if (biz != activeBiz) {
+        writeError(socket, 403, QrApiErrorCodes.BUSINESS_MISMATCH, "Business mismatch.")
+        return
+      }
+      val storage = productImageStorage
+      val localPath = runBlocking { repository.findProductImagePath(biz, productId) }
+      if (storage == null || localPath.isNullOrBlank()) {
+        writeError(socket, 404, QrApiErrorCodes.PRODUCT_NOT_FOUND, "Image not found.")
+        return
+      }
+      val rootCanonical = runCatching { storage.imagesDir.canonicalPath + File.separator }.getOrNull()
+      val targetFile = runCatching { File(localPath).canonicalFile }.getOrNull()
+      if (rootCanonical == null || targetFile == null ||
+        !targetFile.path.startsWith(rootCanonical) || !targetFile.isFile
+      ) {
+        writeError(socket, 404, QrApiErrorCodes.PRODUCT_NOT_FOUND, "Image unavailable.")
+        return
+      }
+      val ext = targetFile.extension.lowercase(Locale.ROOT)
+      val mime = when (ext) {
+        "png" -> "image/png"
+        "webp" -> "image/webp"
+        else -> "image/jpeg"
+      }
+      val bytes = runCatching { targetFile.readBytes() }.getOrNull()
+      if (bytes == null || bytes.isEmpty() || bytes.size > MAX_IMAGE_SERVE_BYTES) {
+        writeError(socket, 404, QrApiErrorCodes.PRODUCT_NOT_FOUND, "Image unavailable.")
+        return
+      }
+      writeBytes(socket, 200, mime, bytes)
+      return
+    }
+
+    // 5. Returning-Customer Session Handshake
+    if (method == "POST" && path == "/api/qr/v1/session") {
+      val json = parseJsonBody(req.body) ?: run {
+        writeError(socket, 400, QrApiErrorCodes.INVALID_REQUEST, "Invalid JSON payload.")
+        return
+      }
+      val biz = json.optString("businessId", "").trim()
+      if (biz != activeBiz) {
+        writeError(socket, 403, QrApiErrorCodes.INVALID_TABLE_QR, "QR code does not match this restaurant.")
+        return
+      }
+      val res = runBlocking {
+        repository.handshakeCustomerSession(
+          QrSessionHandshakeRequest(
+            businessId = biz,
+            tableId = json.optString("tableId", "").trim(),
+            qrVersion = json.optInt("qrVersion", 0),
+            sig = json.optString("sig", "").trim(),
+            existingSessionToken = json.optString("existingSessionToken", "").takeIf { it.isNotBlank() && it != "null" },
+            customerName = json.optString("customerName", ""),
+            customerPhone = json.optString("customerPhone", ""),
+          ),
+        )
+      }
+      when (res) {
+        is QrRepoResult.Error -> writeError(socket, res.httpStatus, res.code, res.message)
+        is QrRepoResult.Success -> {
+          val s = res.value
+          writeJson(
+            socket,
+            200,
+            JSONObject().apply {
+              put("contractVersion", QrOrderingContract.QR_CONTRACT_VERSION)
+              put("sessionId", s.sessionId)
+              put("sessionToken", s.sessionToken)
+              put("isReturningCustomer", s.isReturningCustomer)
+              put("customerId", s.customerId)
+              put("customerName", s.customerName)
+              put("customerPhone", s.customerPhone)
+              put("previousOrderCount", s.previousOrderCount)
+              put("expiresAtMs", s.expiresAtMs)
+            }.toString(),
+          )
+        }
+      }
+      return
+    }
+
+    // 6. Submit Customer Order (Idempotent; strictly ignores client prices/totals/paymentStatus)
+    if (method == "POST" && path == "/api/qr/v1/orders") {
+      val json = parseJsonBody(req.body) ?: run {
+        writeError(socket, 400, QrApiErrorCodes.INVALID_REQUEST, "Invalid JSON payload.")
+        return
+      }
+      val biz = json.optString("businessId", "").trim()
+      if (biz != activeBiz) {
+        writeError(socket, 403, QrApiErrorCodes.INVALID_TABLE_QR, "QR code does not match this restaurant.")
+        return
+      }
+      val itemsArr = json.optJSONArray("items") ?: JSONArray()
+      val items = ArrayList<OrderSubmissionItemInput>(itemsArr.length())
+      for (i in 0 until itemsArr.length()) {
+        val obj = itemsArr.optJSONObject(i) ?: continue
+        items.add(
+          OrderSubmissionItemInput(
+            productId = obj.optString("productId", "").trim(),
+            quantity = obj.optInt("quantity", 0),
+            weightKg = obj.optDouble("weightKg", 0.0).takeIf { it.isFinite() && it >= 0.0 } ?: 0.0,
+            cookingStyle = obj.optString("cookingStyle", ""),
+            specialNotes = obj.optString("specialNotes", ""),
+          ),
+        )
+      }
+      val res = runBlocking {
+        repository.submitCustomerOrder(
+          QrOrderSubmitRequest(
+            businessId = biz,
+            tableId = json.optString("tableId", "").trim(),
+            qrVersion = json.optInt("qrVersion", 0),
+            sig = json.optString("sig", "").trim(),
+            sessionToken = json.optString("sessionToken", "").trim(),
+            idempotencyKey = json.optString("idempotencyKey", "").trim(),
+            customerName = json.optString("customerName", ""),
+            customerPhone = json.optString("customerPhone", ""),
+            notes = json.optString("notes", ""),
+            items = items,
+          ),
+        )
+      }
+      when (res) {
+        is QrRepoResult.Error -> writeError(socket, res.httpStatus, res.code, res.message)
+        is QrRepoResult.Success -> writeJson(socket, res.httpStatus, encodeOrder(res.value).toString())
+      }
+      return
+    }
+
+    // 7. Customer Order Status (Session-Scoped)
+    if (method == "GET" && path == "/api/qr/v1/orders/status") {
+      val biz = req.query["biz"].orEmpty().trim()
+      val orderId = req.query["orderId"].orEmpty().trim()
+      val sessionToken = req.query["sessionToken"].orEmpty().trim()
+      if (biz != activeBiz) {
+        writeError(socket, 403, QrApiErrorCodes.BUSINESS_MISMATCH, "Business mismatch.")
+        return
+      }
+      val res = runBlocking { repository.getCustomerOrderStatus(biz, orderId, sessionToken) }
+      when (res) {
+        is QrRepoResult.Error -> writeError(socket, res.httpStatus, res.code, res.message)
+        is QrRepoResult.Success -> writeJson(socket, 200, encodeOrder(res.value).toString())
+      }
+      return
+    }
+
+    // 8. Remote Waiter / Staff PIN Login (same APK connecting over LAN/hotspot)
+    if (method == "POST" && path == "/api/qr/v1/staff/auth/login") {
+      val staffHeader = req.header(QrOrderingContract.STAFF_TOKEN_HEADER)
+      if (!repository.verifyStaffToken(activeBiz, staffHeader)) {
+        writeError(socket, 401, QrApiErrorCodes.UNAUTHORIZED, "Missing or invalid X-KJ-Staff-Token.")
+        return
+      }
+      val json = parseJsonBody(req.body) ?: run {
+        writeError(socket, 400, QrApiErrorCodes.INVALID_REQUEST, "Invalid JSON payload.")
+        return
+      }
+      val staffId = json.optString("staffId", "").trim()
+      val pin = json.optString("pin", "").toCharArray()
+      val deviceId = json.optString("deviceId", "WAITER-DEVICE").trim()
+      val res = runBlocking { repository.authenticateLocalStaff(activeBiz, staffId, pin, deviceId) }
+      when (res) {
+        is QrRepoResult.Error -> writeError(socket, res.httpStatus, res.code, res.message)
+        is QrRepoResult.Success -> {
+          val (sess, rawToken) = res.value
+          writeJson(
+            socket,
+            200,
+            JSONObject().apply {
+              put("contractVersion", QrOrderingContract.QR_CONTRACT_VERSION)
+              put("sessionId", sess.sessionId)
+              put("staffSessionToken", rawToken)
+              put("staffId", sess.cashierId)
+              put("displayName", sess.displayName)
+              put("role", sess.role)
+              put("businessId", sess.businessId)
+              put("expiresAtMs", sess.expiresAtEpochMs ?: 0L)
+            }.toString(),
+          )
+        }
+      }
+      return
+    }
+
+    // 9. Staff — List Order Queue (requires valid X-KJ-Staff-Token)
+    if (method == "GET" && path == "/api/qr/v1/staff/orders") {
+      val auth = authorizeStaffRequest(activeBiz, req) ?: run {
+        writeError(socket, 401, QrApiErrorCodes.UNAUTHORIZED, "Missing or invalid X-KJ-Staff-Token.")
+        return
+      }
+      val statusFilter = req.query["status"].orEmpty()
+        .split(',')
+        .mapNotNull { QrOrderStatus.fromWireOrNull(it) }
+        .toSet()
+      val waiterFilter = if (auth.role == StaffRole.WAITER && !auth.isSharedToken) auth.staffId else null
+      val orders = runBlocking {
+        repository.listOrdersForStaff(activeBiz, statusFilter, waiterFilter)
+      }
+      val arr = JSONArray()
+      orders.forEach { arr.put(encodeOrder(it)) }
+      writeJson(socket, 200, arr.toString())
+      return
+    }
+
+    // 10. Staff — Advance Order Status (enforces state machine + RBAC)
+    if (method == "POST" && path == "/api/qr/v1/staff/orders/status") {
+      val auth = authorizeStaffRequest(activeBiz, req) ?: run {
+        writeError(socket, 401, QrApiErrorCodes.UNAUTHORIZED, "Missing or invalid X-KJ-Staff-Token.")
+        return
+      }
+      val json = parseJsonBody(req.body) ?: run {
+        writeError(socket, 400, QrApiErrorCodes.INVALID_REQUEST, "Invalid JSON payload.")
+        return
+      }
+      val orderId = json.optString("orderId", "").trim()
+      val newStatus = QrOrderStatus.fromWireOrNull(json.optString("newStatus", ""))
+        ?: run {
+          writeError(socket, 400, QrApiErrorCodes.INVALID_REQUEST, "Invalid newStatus value.")
+          return
+        }
+      val staffName = json.optString("staffName", auth.displayName).ifBlank { auth.displayName }
+      val deviceId = json.optString("deviceId", auth.deviceId).ifBlank { auth.deviceId }
+      val note = json.optString("note", "")
+      val res = runBlocking {
+        repository.advanceOrderStatus(
+          businessId = activeBiz,
+          orderId = orderId,
+          newStatus = newStatus,
+          actorRole = auth.role,
+          actorStaffId = auth.staffId,
+          actorName = staffName,
+          deviceId = deviceId,
+          note = note,
+        )
+      }
+      when (res) {
+        is QrRepoResult.Error -> writeError(socket, res.httpStatus, res.code, res.message)
+        is QrRepoResult.Success -> writeJson(socket, 200, encodeOrder(res.value).toString())
+      }
+      return
+    }
+
+    // 11. Waiter — Report Collected Payment to Cashier (NEVER marks order PAID!)
+    if (method == "POST" && path == "/api/qr/v1/staff/orders/report-payment") {
+      val auth = authorizeStaffRequest(activeBiz, req) ?: run {
+        writeError(socket, 401, QrApiErrorCodes.UNAUTHORIZED, "Missing or invalid X-KJ-Staff-Token.")
+        return
+      }
+      val json = parseJsonBody(req.body) ?: run {
+        writeError(socket, 400, QrApiErrorCodes.INVALID_REQUEST, "Invalid JSON payload.")
+        return
+      }
+      val orderId = json.optString("orderId", "").trim()
+      val methodLabel = json.optString("paymentMethod", "CASH")
+      val amountMinor = json.optLong("amountMinor", 0L)
+      val note = json.optString("note", "")
+      val res = runBlocking {
+        repository.reportCollectedPayment(
+          businessId = activeBiz,
+          orderId = orderId,
+          methodLabel = methodLabel,
+          amountMinor = amountMinor,
+          note = note,
+          staffId = auth.staffId,
+          staffName = auth.displayName,
+          actorRole = auth.role,
+        )
+      }
+      when (res) {
+        is QrRepoResult.Error -> writeError(socket, res.httpStatus, res.code, res.message)
+        is QrRepoResult.Success -> writeJson(socket, 200, encodeOrder(res.value).toString())
+      }
+      return
+    }
+
+    // Explicit fail-closed block if any client attempts direct settlement via QR HTTP server
+    if (path.contains("/settle") || path.contains("/mark-paid") || path.contains("/payment/approve")) {
+      writeError(
+        socket,
+        403,
+        QrApiErrorCodes.FORBIDDEN,
+        "Direct payment settlement over QR HTTP is prohibited. Payments must be approved inside the Cashier POS workflow.",
+      )
+      return
+    }
+
+    writeError(socket, 404, QrApiErrorCodes.INVALID_REQUEST, "Endpoint not found.")
+  }
+
+  private data class RequestAuth(
+    val staffId: String,
+    val displayName: String,
+    val role: StaffRole,
+    val deviceId: String,
+    val isSharedToken: Boolean,
+  )
+
+  private fun authorizeStaffRequest(activeBiz: String, req: ParsedHttpRequest): RequestAuth? {
+    val staffToken = req.header(QrOrderingContract.STAFF_TOKEN_HEADER)
+    val sessionToken = req.header(QrOrderingContract.STAFF_SESSION_HEADER)
+    if (!repository.verifyStaffToken(activeBiz, staffToken)) {
+      return null
+    }
+    if (!sessionToken.isNullOrBlank()) {
+      val resolved = runBlocking { repository.resolveStaffSessionToken(activeBiz, sessionToken) }
+        ?: return null
+      return RequestAuth(
+        staffId = resolved.staffId,
+        displayName = resolved.displayName,
+        role = resolved.role,
+        deviceId = resolved.deviceId,
+        isSharedToken = false,
+      )
+    }
+    // Shared per-business X-KJ-Staff-Token per contract v1 (e.g., Owner/Cashier terminal)
+    return RequestAuth(
+      staffId = "STAFF-TOKEN",
+      displayName = "Authorized Staff",
+      role = StaffRole.CASHIER,
+      deviceId = "LAN-STAFF",
+      isSharedToken = true,
+    )
+  }
+
+  private fun encodeMenuItem(m: PublicMenuItemDto): JSONObject = JSONObject().apply {
+    put("productId", m.productId)
+    put("nameEnglish", m.nameEnglish)
+    put("nameAmharic", m.nameAmharic)
+    put("categoryId", m.categoryId)
+    put("categoryName", m.categoryName)
+    put("sellingPriceEtb", m.sellingPriceEtb)
+    put("currencyCode", m.currencyCode)
+    put("unitLabelEnglish", m.unitLabelEnglish)
+    put("unitLabelAmharic", m.unitLabelAmharic)
+    put("isWeightBased", m.isWeightBased)
+    put("inStock", m.inStock)
+    put("status", m.status)
+    put("descriptionEnglish", m.descriptionEnglish)
+    put("descriptionAmharic", m.descriptionAmharic)
+    put("ingredients", m.ingredients)
+    put("allergens", m.allergens)
+    put("caloriesKcal", m.caloriesKcal ?: JSONObject.NULL)
+    put("proteinGrams", m.proteinGrams ?: JSONObject.NULL)
+    put("carbsGrams", m.carbsGrams ?: JSONObject.NULL)
+    put("fatGrams", m.fatGrams ?: JSONObject.NULL)
+    put("nutritionNotes", m.nutritionNotes)
+    put("prepTimeMinutes", m.prepTimeMinutes ?: JSONObject.NULL)
+    put("servingSizeLabel", m.servingSizeLabel)
+    put("isFeatured", m.isFeatured)
+    put("displayOrder", m.displayOrder)
+    put("imageUrl", m.imageUrl ?: JSONObject.NULL)
+  }
+
+  private fun encodeOrder(o: CustomerOrder): JSONObject = JSONObject().apply {
+    put("contractVersion", QrOrderingContract.QR_CONTRACT_VERSION)
+    put("orderId", o.orderId)
+    put("businessId", o.businessId)
+    put("tableId", o.tableId)
+    put("tableName", o.tableNameSnapshot)
+    put("qrVersion", o.qrVersion)
+    put("customerName", o.customerName)
+    put("customerPhone", o.customerPhone)
+    put("status", o.status.name)
+    put("paymentStatus", o.paymentStatus.name)
+    put("currencyCode", o.currencyCode)
+    put("subtotalMinor", o.subtotalMinor)
+    put("totalMinor", o.totalMinor)
+    put("totalEtb", o.totalMinor.toDouble() / 100.0)
+    put("notes", o.notes)
+    put("assignedWaiterId", o.assignedWaiterId ?: JSONObject.NULL)
+    put("paymentReportedByWaiter", o.paymentReportedByWaiter)
+    put("reportedPaymentMethod", o.reportedPaymentMethod ?: JSONObject.NULL)
+    put("reportedAmountMinor", o.reportedAmountMinor ?: JSONObject.NULL)
+    put("reportedPaymentNote", o.reportedPaymentNote ?: JSONObject.NULL)
+    put("reportedByStaffName", o.reportedByStaffName ?: JSONObject.NULL)
+    put("linkedSaleId", o.linkedSaleId ?: JSONObject.NULL)
+    put("linkedLocalReference", o.linkedLocalReference ?: JSONObject.NULL)
+    put("lastUpdatedByStaffName", o.lastUpdatedByStaffName ?: JSONObject.NULL)
+    put("lastUpdatedByDeviceId", o.lastUpdatedByDeviceId ?: JSONObject.NULL)
+    put("createdAtEpochMs", o.createdAtEpochMs)
+    put("updatedAtEpochMs", o.updatedAtEpochMs)
+    val itemsArr = JSONArray()
+    o.items.forEach { item ->
+      itemsArr.put(
+        JSONObject().apply {
+          put("itemId", item.itemId)
+          put("productId", item.productId)
+          put("productName", item.productNameSnapshot)
+          put("categoryId", item.categoryIdSnapshot)
+          put("isWeightBased", item.isWeightBased)
+          put("quantity", item.quantity)
+          put("weightKg", item.weightKg)
+          put("unitPriceSnapshotMinor", item.unitPriceSnapshotMinor)
+          put("lineTotalMinor", item.lineTotalMinor)
+          put("cookingStyle", item.cookingStyle)
+          put("specialNotes", item.specialNotes)
+        },
+      )
+    }
+    put("items", itemsArr)
+  }
+
+  private fun parseJsonBody(body: String): JSONObject? =
+    if (body.isBlank()) null else runCatching { JSONObject(body) }.getOrNull()
+
+  private fun writeJson(socket: Socket, code: Int, json: String) =
+    writeBytes(socket, code, "application/json; charset=utf-8", json.toByteArray(Charsets.UTF_8))
+
+  private fun writeError(socket: Socket, code: Int, errorCode: String, message: String) {
+    val json = JSONObject().apply {
+      put("error", errorCode)
+      put("message", message)
+      put("contractVersion", QrOrderingContract.QR_CONTRACT_VERSION)
+    }.toString()
+    writeJson(socket, code, json)
+  }
+
+  private fun writeBytes(socket: Socket, statusCode: Int, contentType: String, body: ByteArray) {
+    val reason = when (statusCode) {
+      200 -> "OK"
+      201 -> "Created"
+      400 -> "Bad Request"
+      401 -> "Unauthorized"
+      403 -> "Forbidden"
+      404 -> "Not Found"
+      409 -> "Conflict"
+      429 -> "Too Many Requests"
+      else -> "Internal Server Error"
+    }
+    val headers = "HTTP/1.1 $statusCode $reason\r\n" +
+      "Content-Type: $contentType\r\n" +
+      "Content-Length: ${body.size}\r\n" +
+      "Connection: close\r\n" +
+      "X-Content-Type-Options: nosniff\r\n" +
+      "Cache-Control: no-store\r\n\r\n"
+    val out = socket.getOutputStream()
+    out.write(headers.toByteArray(Charsets.US_ASCII))
+    out.write(body)
+    out.flush()
+  }
+
+  private fun isRateLimited(ip: String): Boolean {
+    val now = clockMs()
+    val window = rateLimitMap.compute(ip) { _, existing ->
+      if (existing == null || now - existing.windowStartMs >= RATE_WINDOW_MS) {
+        IpWindow(now, 1)
+      } else {
+        IpWindow(existing.windowStartMs, existing.count + 1)
+      }
+    } ?: return false
+    if (rateLimitMap.size > 512) {
+      rateLimitMap.entries.removeIf { now - it.value.windowStartMs > RATE_WINDOW_MS * 2 }
+    }
+    return window.count > MAX_REQUESTS_PER_WINDOW
+  }
+
+  private data class IpWindow(val windowStartMs: Long, val count: Int)
+
+  private data class ParsedHttpRequest(
+    val method: String,
+    val path: String,
+    val query: Map<String, String>,
+    val headers: Map<String, String>,
+    val body: String,
+  ) {
+    fun header(name: String): String? = headers[name.lowercase(Locale.ROOT)]
+  }
+
+  private fun readHttpRequest(input: BufferedInputStream): ParsedHttpRequest? {
+    val requestLine = readAsciiLine(input, MAX_HEADER_LINE_BYTES) ?: return null
+    val parts = requestLine.trim().split(' ')
+    if (parts.size < 2) return null
+    val method = parts[0].uppercase(Locale.ROOT)
+    val rawTarget = parts[1]
+    val qIdx = rawTarget.indexOf('?')
+    val path = if (qIdx >= 0) rawTarget.substring(0, qIdx) else rawTarget
+    val queryStr = if (qIdx >= 0) rawTarget.substring(qIdx + 1) else ""
+    val query = QrCryptoHelper.parseQueryParams(queryStr)
+
+    val headers = HashMap<String, String>()
+    var headerBytes = 0
+    while (true) {
+      val line = readAsciiLine(input, MAX_HEADER_LINE_BYTES) ?: break
+      headerBytes += line.length
+      if (headerBytes > MAX_TOTAL_HEADERS_BYTES) return null
+      if (line.isEmpty()) break
+      val colon = line.indexOf(':')
+      if (colon > 0) {
+        val k = line.substring(0, colon).trim().lowercase(Locale.ROOT)
+        val v = line.substring(colon + 1).trim()
+        headers[k] = v
+      }
+    }
+
+    val contentLength = headers["content-length"]?.toIntOrNull()?.coerceAtLeast(0) ?: 0
+    if (contentLength > MAX_BODY_BYTES) return null
+    val body = if (contentLength > 0) {
+      val buf = ByteArray(contentLength)
+      var read = 0
+      while (read < contentLength) {
+        val n = input.read(buf, read, contentLength - read)
+        if (n < 0) break
+        read += n
+      }
+      String(buf, 0, read, Charsets.UTF_8)
+    } else {
+      ""
+    }
+    return ParsedHttpRequest(method, path, query, headers, body)
+  }
+
+  private fun readAsciiLine(input: BufferedInputStream, maxBytes: Int): String? {
+    val out = ByteArrayOutputStream(128)
+    while (out.size() < maxBytes) {
+      val b = input.read()
+      if (b < 0) return if (out.size() == 0) null else out.toString("US-ASCII")
+      if (b == '\n'.code) break
+      if (b != '\r'.code) out.write(b)
+    }
+    return out.toString("US-ASCII")
+  }
+
+  private companion object {
+    const val MAX_WORKER_THREADS = 8
+    const val SOCKET_READ_TIMEOUT_MS = 5_000
+    const val MAX_HEADER_LINE_BYTES = 8 * 1024
+    const val MAX_TOTAL_HEADERS_BYTES = 16 * 1024
+    const val MAX_BODY_BYTES = 256 * 1024
+    const val MAX_IMAGE_SERVE_BYTES = 4 * 1024 * 1024
+    const val RATE_WINDOW_MS = 10_000L
+    const val MAX_REQUESTS_PER_WINDOW = 60
+  }
+}

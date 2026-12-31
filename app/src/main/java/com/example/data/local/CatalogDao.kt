@@ -419,6 +419,49 @@ interface CatalogDao {
     }
   }
 
+  @Query(
+    """
+    SELECT * FROM products
+    WHERE businessId = :businessId AND id = :productId
+    LIMIT 1
+    """,
+  )
+  suspend fun getProductById(businessId: String, productId: String): LocalProductEntity?
+
+  @Query(
+    """
+    SELECT * FROM products
+    WHERE businessId = :businessId AND isActive = 1
+    ORDER BY categoryName COLLATE NOCASE ASC, name COLLATE NOCASE ASC
+    LIMIT :limit
+    """,
+  )
+  suspend fun getAllActiveProducts(businessId: String, limit: Int = 500): List<LocalProductEntity>
+
+  /**
+   * Atomically decrements stock only for tracked products with sufficient available quantity.
+   * Returns 1 when decremented, 0 when product is untracked, missing, or has insufficient stock.
+   */
+  @Query(
+    """
+    UPDATE products
+    SET stockQuantity = stockQuantity - :decrementBy,
+        isAvailable = CASE WHEN (stockQuantity - :decrementBy) <= 0 THEN 0 ELSE isAvailable END,
+        updatedAtEpochMs = :updatedAtEpochMs
+    WHERE businessId = :businessId
+      AND id = :productId
+      AND trackStock = 1
+      AND stockQuantity IS NOT NULL
+      AND stockQuantity >= :decrementBy
+    """,
+  )
+  suspend fun decrementStockIfTracked(
+    businessId: String,
+    productId: String,
+    decrementBy: Int,
+    updatedAtEpochMs: Long,
+  ): Int
+
   @Query("DELETE FROM products WHERE businessId = :businessId")
   suspend fun clearProductsForBusiness(businessId: String)
 
