@@ -80,12 +80,10 @@ class LanV2OwnerPairingGateway(
     }
 
     val deviceId = identityStore.getOrCreateDeviceId()
-    // Save pinned target configuration prior to registration (token wiped after server reply).
-    val nextSeq = existing.nextTxSequenceNumber.coerceAtLeast(1L)
-    val preservedPending = existing.pendingSaleSequences
-    identityStore.saveConfig(
+    // Atomically save pinned target configuration prior to registration (token wiped after server reply).
+    identityStore.updateConfig { current ->
       OwnerV2ConnectionConfig(
-        deviceId = deviceId,
+        deviceId = current.deviceId.ifBlank { deviceId },
         ownerHost = data.host,
         ownerPort = data.port,
         businessId = data.businessId,
@@ -94,11 +92,11 @@ class LanV2OwnerPairingGateway(
         pendingPairingToken = data.effectivePairingNonce,
         deviceStatus = OwnerV2DeviceStatus.NOT_PAIRED,
         lastStatusMessage = "",
-        lastPairedAtEpochMs = existing.lastPairedAtEpochMs,
-        nextTxSequenceNumber = nextSeq,
-        pendingSaleSequences = preservedPending,
-      ),
-    )
+        lastPairedAtEpochMs = current.lastPairedAtEpochMs,
+        nextTxSequenceNumber = current.nextTxSequenceNumber,
+        pendingSaleSequences = current.pendingSaleSequences,
+      )
+    }
 
     val cashierName = request.activeSession.displayName.trim().ifBlank { request.activeSession.cashierId }
     val regResult = client.registerDevice(
@@ -116,9 +114,10 @@ class LanV2OwnerPairingGateway(
         val outcome = regResult.value
         val now = clockMs()
         val finalBizName = outcome.businessName.ifBlank { data.deviceName }
-        identityStore.saveConfig(
+        // Reload latest identity config atomically so concurrent sequence reservations are never lost.
+        identityStore.updateConfig { current ->
           OwnerV2ConnectionConfig(
-            deviceId = deviceId,
+            deviceId = current.deviceId.ifBlank { deviceId },
             ownerHost = data.host,
             ownerPort = data.port,
             businessId = outcome.businessId,
@@ -127,11 +126,15 @@ class LanV2OwnerPairingGateway(
             pendingPairingToken = "",
             deviceStatus = outcome.deviceStatus,
             lastStatusMessage = outcome.message,
-            lastPairedAtEpochMs = if (outcome.deviceStatus == OwnerV2DeviceStatus.APPROVED) now else existing.lastPairedAtEpochMs,
-            nextTxSequenceNumber = nextSeq,
-            pendingSaleSequences = preservedPending,
-          ),
-        )
+            lastPairedAtEpochMs = if (outcome.deviceStatus == OwnerV2DeviceStatus.APPROVED) {
+              now
+            } else {
+              current.lastPairedAtEpochMs
+            },
+            nextTxSequenceNumber = current.nextTxSequenceNumber,
+            pendingSaleSequences = current.pendingSaleSequences,
+          )
+        }
         when (outcome.deviceStatus) {
           OwnerV2DeviceStatus.APPROVED -> OwnerPairingResult.Paired(
             pairingRecord = buildVerifiedRecord(
@@ -202,36 +205,39 @@ class LanV2OwnerPairingGateway(
       )
     ) {
       is OwnerV2CallResult.Success -> sessionRes.value.use {
-        val updated = cfg.copy(
-          deviceStatus = OwnerV2DeviceStatus.APPROVED,
-          lastStatusMessage = "Connected over encrypted LAN v2.",
-          lastPairedAtEpochMs = nowEpochMs,
-        )
-        identityStore.saveConfig(updated)
+        val updated = identityStore.updateConfig { latest ->
+          latest.copy(
+            deviceStatus = OwnerV2DeviceStatus.APPROVED,
+            lastStatusMessage = "Connected over encrypted LAN v2.",
+            lastPairedAtEpochMs = nowEpochMs,
+          )
+        }
         OwnerPairingResult.Paired(
           pairingRecord = buildVerifiedRecord(
-            businessId = cfg.businessId,
-            businessName = cfg.businessName,
-            trustedOwnerPublicKey = cfg.trustedOwnerPublicKey,
+            businessId = updated.businessId.ifBlank { cfg.businessId },
+            businessName = updated.businessName.ifBlank { cfg.businessName },
+            trustedOwnerPublicKey = updated.trustedOwnerPublicKey.ifBlank { cfg.trustedOwnerPublicKey },
             nowEpochMs = nowEpochMs,
           ),
           connectionToken = connectionToken
-            ?: "lan_v2_${LanV2SecureChannel.computeKeyThumbprint(cfg.trustedOwnerPublicKey)}",
+            ?: "lan_v2_${LanV2SecureChannel.computeKeyThumbprint(updated.trustedOwnerPublicKey.ifBlank { cfg.trustedOwnerPublicKey })}",
         )
       }
 
       is OwnerV2CallResult.AuthOrApprovalError -> {
-        val newStatus = when (sessionRes.status) {
-          OwnerV2DeviceStatus.REVOKED -> OwnerV2DeviceStatus.REVOKED
-          OwnerV2DeviceStatus.PENDING_APPROVAL -> OwnerV2DeviceStatus.PENDING_APPROVAL
-          else -> cfg.deviceStatus
+        val updated = identityStore.updateConfig { latest ->
+          val newStatus = when (sessionRes.status) {
+            OwnerV2DeviceStatus.REVOKED -> OwnerV2DeviceStatus.REVOKED
+            OwnerV2DeviceStatus.PENDING_APPROVAL -> OwnerV2DeviceStatus.PENDING_APPROVAL
+            else -> latest.deviceStatus
+          }
+          latest.copy(deviceStatus = newStatus, lastStatusMessage = sessionRes.message)
         }
-        identityStore.saveConfig(cfg.copy(deviceStatus = newStatus, lastStatusMessage = sessionRes.message))
-        when (newStatus) {
+        when (updated.deviceStatus) {
           OwnerV2DeviceStatus.PENDING_APPROVAL -> OwnerPairingResult.PendingApproval(
             statusMessage = sessionRes.message,
-            businessId = cfg.businessId,
-            businessName = cfg.businessName,
+            businessId = updated.businessId.ifBlank { cfg.businessId },
+            businessName = updated.businessName.ifBlank { cfg.businessName },
           )
           OwnerV2DeviceStatus.REVOKED -> OwnerPairingResult.Rejected(
             "Device was revoked by Owner. Ask the Owner to approve or re-pair this device.",
@@ -241,12 +247,12 @@ class LanV2OwnerPairingGateway(
       }
 
       is OwnerV2CallResult.IdentityMismatch -> {
-        identityStore.saveConfig(cfg.copy(lastStatusMessage = sessionRes.message))
+        identityStore.updateConfig { latest -> latest.copy(lastStatusMessage = sessionRes.message) }
         OwnerPairingResult.BusinessVerificationFailed(sessionRes.message)
       }
 
       is OwnerV2CallResult.ProtocolDowngradeBlocked -> {
-        identityStore.saveConfig(cfg.copy(lastStatusMessage = sessionRes.message))
+        identityStore.updateConfig { latest -> latest.copy(lastStatusMessage = sessionRes.message) }
         OwnerPairingResult.Rejected(sessionRes.message)
       }
 
@@ -268,14 +274,13 @@ class LanV2OwnerPairingGateway(
   }
 
   private fun saveStatus(status: OwnerV2DeviceStatus, message: String) {
-    val cfg = identityStore.loadConfig()
-    identityStore.saveConfig(
-      cfg.copy(
+    identityStore.updateConfig { latest ->
+      latest.copy(
         deviceStatus = status,
         lastStatusMessage = message.take(200),
         pendingPairingToken = "",
-      ),
-    )
+      )
+    }
   }
 
   private fun buildVerifiedRecord(
@@ -1472,23 +1477,40 @@ class LanV2OwnerSyncTransport(
     cfg: OwnerV2ConnectionConfig,
     err: OwnerV2CallResult.AuthOrApprovalError,
   ) {
-    // Reload latest config so reserved pendingSaleSequences / nextTxSequenceNumber are never overwritten by a stale snapshot.
-    val latest = when (val loadState = identityStore.loadConfigResult()) {
-      is IdentityLoadState.Ready -> loadState.config
-      else -> cfg
-    }
-    val nextStatus = when (err.status) {
-      OwnerV2DeviceStatus.REVOKED -> OwnerV2DeviceStatus.REVOKED
-      OwnerV2DeviceStatus.PENDING_APPROVAL -> OwnerV2DeviceStatus.PENDING_APPROVAL
-      else -> latest.deviceStatus
-    }
-    if (nextStatus != latest.deviceStatus || err.message != latest.lastStatusMessage) {
-      identityStore.saveConfig(
-        latest.copy(
-          deviceStatus = nextStatus,
-          lastStatusMessage = err.message.take(200),
-        ),
-      )
+    // Atomically reload latest config so reserved pendingSaleSequences / nextTxSequenceNumber are never overwritten by a stale snapshot.
+    when (identityStore.loadConfigResult()) {
+      is IdentityLoadState.Ready -> identityStore.updateConfig { latest ->
+        val nextStatus = when (err.status) {
+          OwnerV2DeviceStatus.REVOKED -> OwnerV2DeviceStatus.REVOKED
+          OwnerV2DeviceStatus.PENDING_APPROVAL -> OwnerV2DeviceStatus.PENDING_APPROVAL
+          else -> latest.deviceStatus
+        }
+        if (nextStatus != latest.deviceStatus || err.message != latest.lastStatusMessage) {
+          latest.copy(
+            deviceStatus = nextStatus,
+            lastStatusMessage = err.message.take(200),
+          )
+        } else {
+          latest
+        }
+      }
+      else -> {
+        val nextStatus = when (err.status) {
+          OwnerV2DeviceStatus.REVOKED -> OwnerV2DeviceStatus.REVOKED
+          OwnerV2DeviceStatus.PENDING_APPROVAL -> OwnerV2DeviceStatus.PENDING_APPROVAL
+          else -> cfg.deviceStatus
+        }
+        if (nextStatus != cfg.deviceStatus || err.message != cfg.lastStatusMessage) {
+          runCatching {
+            identityStore.saveConfig(
+              cfg.copy(
+                deviceStatus = nextStatus,
+                lastStatusMessage = err.message.take(200),
+              ),
+            )
+          }
+        }
+      }
     }
   }
 

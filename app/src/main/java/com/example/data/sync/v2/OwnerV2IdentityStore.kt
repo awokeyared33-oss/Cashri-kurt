@@ -99,6 +99,37 @@ interface OwnerV2IdentityStore {
     }
   }
   fun saveConfig(config: OwnerV2ConnectionConfig)
+
+  /**
+   * Atomically loads the latest writable configuration, applies [transform], and persists the
+   * result while holding the store lock. Never allows a stale caller snapshot to erase
+   * `deviceId`, decrease `nextTxSequenceNumber`, or drop reserved `pendingSaleSequences` entries.
+   * Throws [OwnerV2IdentityUnavailableException] if encrypted storage is unreadable.
+   */
+  fun updateConfig(
+    transform: (OwnerV2ConnectionConfig) -> OwnerV2ConnectionConfig,
+  ): OwnerV2ConnectionConfig {
+    val current = when (val state = loadConfigResult()) {
+      is IdentityLoadState.Ready -> state.config
+      IdentityLoadState.Empty -> OwnerV2ConnectionConfig()
+      is IdentityLoadState.TemporarilyUnavailable -> throw OwnerV2IdentityUnavailableException(
+        state = state,
+        message = state.reason,
+        cause = state.cause,
+      )
+      is IdentityLoadState.PermanentlyInvalidated -> throw OwnerV2IdentityUnavailableException(
+        state = state,
+        message = state.reason,
+        cause = state.cause,
+      )
+    }
+    val updated = mergePreservingSequenceSafety(current, transform(current))
+    if (updated != current) {
+      saveConfig(updated)
+    }
+    return updated
+  }
+
   fun clearPairing()
   fun clearPendingPairingToken()
   fun nextTransactionSequenceNumber(): Long
@@ -130,6 +161,39 @@ interface OwnerV2IdentityStore {
    * metadata. Never called automatically by read/write error handlers.
    */
   fun resetCorruptedIdentity(): Boolean = false
+
+  companion object {
+    /**
+     * Enforces monotonic sequence and identity preservation invariants when merging a config
+     * update with the latest persisted state. Only [releaseSequenceForSales] removes entries
+     * from `pendingSaleSequences`.
+     */
+    internal fun mergePreservingSequenceSafety(
+      current: OwnerV2ConnectionConfig,
+      transformed: OwnerV2ConnectionConfig,
+    ): OwnerV2ConnectionConfig {
+      val mergedPending = LinkedHashMap<String, Long>()
+      for ((saleId, seq) in transformed.pendingSaleSequences) {
+        val clean = saleId.trim()
+        if (clean.isNotEmpty() && seq >= 1L) mergedPending[clean] = seq
+      }
+      for ((saleId, seq) in current.pendingSaleSequences) {
+        val clean = saleId.trim()
+        if (clean.isNotEmpty() && seq >= 1L) mergedPending[clean] = seq
+      }
+      val maxPending = mergedPending.values.maxOrNull() ?: 0L
+      val safeNextSeq = maxOf(
+        current.nextTxSequenceNumber.coerceAtLeast(1L),
+        transformed.nextTxSequenceNumber.coerceAtLeast(1L),
+        if (maxPending > 0L) maxPending + 1L else 1L,
+      )
+      return transformed.copy(
+        deviceId = transformed.deviceId.ifBlank { current.deviceId },
+        nextTxSequenceNumber = safeNextSeq,
+        pendingSaleSequences = mergedPending,
+      )
+    }
+  }
 }
 
 /**
@@ -166,6 +230,19 @@ class InMemoryOwnerV2IdentityStore(
       deviceId = config.deviceId.ifBlank { getOrCreateDeviceId() },
       nextTxSequenceNumber = config.nextTxSequenceNumber.coerceAtLeast(1L),
     )
+  }
+
+  @Synchronized
+  override fun updateConfig(
+    transform: (OwnerV2ConnectionConfig) -> OwnerV2ConnectionConfig,
+  ): OwnerV2ConnectionConfig {
+    val current = config
+    val updated = OwnerV2IdentityStore.mergePreservingSequenceSafety(current, transform(current))
+    val withDeviceId = updated.copy(deviceId = updated.deviceId.ifBlank { getOrCreateDeviceId() })
+    if (withDeviceId != current) {
+      this.config = withDeviceId
+    }
+    return this.config
   }
 
   @Synchronized
@@ -472,6 +549,23 @@ class KeystoreOwnerV2IdentityStore internal constructor(
     } finally {
       plainBytes?.let { Arrays.fill(it, 0.toByte()) }
     }
+  }
+
+  @Synchronized
+  override fun updateConfig(
+    transform: (OwnerV2ConnectionConfig) -> OwnerV2ConnectionConfig,
+  ): OwnerV2ConnectionConfig {
+    val current = requireWritableConfig()
+    val merged = OwnerV2IdentityStore.mergePreservingSequenceSafety(current, transform(current))
+    val finalConfig = if (merged.deviceId.isBlank()) {
+      merged.copy(deviceId = "kj_cashier_" + UUID.randomUUID().toString().replace("-", "").take(12))
+    } else {
+      merged
+    }
+    if (finalConfig != current) {
+      saveConfig(finalConfig)
+    }
+    return finalConfig
   }
 
   @Synchronized

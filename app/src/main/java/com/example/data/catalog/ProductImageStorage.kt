@@ -182,10 +182,7 @@ class ProductImageStorage(
       return false
     }
     val cleanSha = expectedSha256?.trim()?.lowercase(Locale.ROOT)?.takeIf { it.isNotEmpty() }
-      ?: return true
-    if (file.name.contains("_${cleanSha.take(12)}.")) {
-      return runCatching { sha256File(file) == cleanSha }.getOrDefault(false)
-    }
+      ?: return false
     return runCatching { sha256File(file) == cleanSha }.getOrDefault(false)
   }
 

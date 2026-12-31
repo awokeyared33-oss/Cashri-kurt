@@ -653,148 +653,45 @@ class RoomOwnerSyncCoordinator(
 
           when (catalogResult) {
             is CatalogSyncResult.Updated -> {
-              val payload = catalogResult.payload
-              val allCategoriesMatch = payload.categories.all {
-                BusinessIdentityVerifier.verifyRecordBelongsToBusiness(verifiedBusinessId, it.businessId)
-              }
-              val allProductsMatch = payload.products.all {
-                BusinessIdentityVerifier.verifyRecordBelongsToBusiness(verifiedBusinessId, it.businessId)
-              }
-              val envelopeMatches = BusinessIdentityVerifier.verifyRecordBelongsToBusiness(
-                expectedBusinessId = verifiedBusinessId,
-                recordBusinessId = payload.businessId,
-              )
-              val financialConfig = payload.financialConfig
-              val financialConfigMatches = financialConfig == null ||
-                BusinessIdentityVerifier.verifyRecordBelongsToBusiness(
-                  expectedBusinessId = verifiedBusinessId,
-                  recordBusinessId = financialConfig.businessId,
+              when (
+                val persistOutcome = persistVerifiedCatalogPayload(
+                  verifiedBusinessId = verifiedBusinessId,
+                  payload = catalogResult.payload,
                 )
-              if (!envelopeMatches || !allCategoriesMatch || !allProductsMatch || !financialConfigMatches) {
-                val msg = "Catalog update rejected due to business identity mismatch."
-                diagnostics.record(
-                  com.example.data.sync.v2.SyncDiagnosticStage.IDENTITY_VERIFICATION,
-                  false,
-                  msg,
-                )
-                saveSnapshot(
-                  currentSnapshot.copy(
-                    pairingRecord = currentSnapshot.pairingRecord?.copy(
-                      verificationStatus = BusinessVerificationStatus.MISMATCH_FAILED,
+              ) {
+                is CatalogPersistOutcome.IdentityMismatch -> {
+                  saveSnapshot(
+                    currentSnapshot.copy(
+                      pairingRecord = currentSnapshot.pairingRecord?.copy(
+                        verificationStatus = BusinessVerificationStatus.MISMATCH_FAILED,
+                      ),
+                      syncMetadata = currentSnapshot.syncMetadata.copy(
+                        lastSyncAttemptEpochMs = clockMs(),
+                        lastSyncErrorSummary = persistOutcome.message,
+                      ),
                     ),
-                    syncMetadata = currentSnapshot.syncMetadata.copy(
-                      lastSyncAttemptEpochMs = clockMs(),
-                      lastSyncErrorSummary = msg,
-                    ),
-                  ),
-                )
-                return@withSyncSession SyncRunResult.BusinessVerificationFailed(msg)
-              }
-              val previousFinancialConfig = if (financialConfig != null) {
-                runCatching { financialConfigStorage?.load(verifiedBusinessId) }.getOrNull()
-              } else {
-                null
-              }
-              var savedNewFinancialConfig = false
-              try {
-                if (financialConfig != null && financialConfigStorage != null) {
-                  financialConfigStorage.save(financialConfig)
-                  savedNewFinancialConfig = true
-                }
-                if (payload.isIncremental) {
-                  catalogRepository.saveIncrementalCatalogDelta(
-                    businessId = verifiedBusinessId,
-                    categories = payload.categories,
-                    products = payload.products,
-                    deletedProductIds = payload.deletedProductIds,
-                    deletedCategoryIds = payload.deletedCategoryIds,
-                    updatedAtEpochMs = payload.serverTimestampEpochMs,
                   )
-                } else {
-                  catalogRepository.saveFullCatalogSnapshot(
-                    businessId = verifiedBusinessId,
-                    categories = payload.categories,
-                    products = payload.products,
-                    updatedAtEpochMs = payload.serverTimestampEpochMs,
-                  )
+                  return@withSyncSession SyncRunResult.BusinessVerificationFailed(persistOutcome.message)
                 }
-                if (payload.deletedProductIds.isNotEmpty()) {
-                  val existingPaths = runCatching { catalogRepository.getProductImagePaths(verifiedBusinessId) }
-                    .getOrDefault(emptyMap())
-                  for (deletedId in payload.deletedProductIds) {
-                    val cleanId = deletedId.trim()
-                    if (cleanId.isEmpty()) continue
-                    val oldPath = existingPaths[cleanId]
-                    if (!oldPath.isNullOrBlank() && productImageStorage != null) {
-                      runCatching { productImageStorage.removeImageFile(oldPath) }
-                    }
-                    runCatching {
-                      catalogRepository.updateProductImageLocalPath(
-                        businessId = verifiedBusinessId,
-                        productId = cleanId,
-                        imageLocalPath = null,
-                        updatedAtEpochMs = payload.serverTimestampEpochMs,
-                      )
-                    }
-                    catalogVersionStore?.clearImageUpdatedAtMs(verifiedBusinessId, cleanId)
+                is CatalogPersistOutcome.Committed -> {
+                  catalogUpdatedCount = persistOutcome.updatedCount
+                  catalogSyncEpochMs = clockMs()
+                  // Best-effort product image sync: never rolls back or fails the catalog commit.
+                  if (productImageStorage != null && catalogResult.payload.productImageDescriptors.isNotEmpty()) {
+                    syncProductImagesBestEffort(
+                      businessId = verifiedBusinessId,
+                      descriptors = catalogResult.payload.productImageDescriptors,
+                      storage = productImageStorage,
+                      serverTimestampEpochMs = catalogResult.payload.serverTimestampEpochMs,
+                      connectionToken = currentSnapshot.connectionToken,
+                      allowReplacedRefresh = true,
+                    )
                   }
                 }
-                if (financialConfig != null) {
-                  onFinancialConfigUpdated?.invoke(financialConfig)
+                is CatalogPersistOutcome.Failed -> {
+                  failedCount++
+                  lastError = persistOutcome.message
                 }
-                if (payload.catalogVersion > 0L) {
-                  catalogVersionStore?.save(
-                    businessId = verifiedBusinessId,
-                    snapshot = com.example.data.sync.v2.CatalogVersionSnapshot(
-                      catalogVersion = payload.catalogVersion,
-                      productsVersion = payload.productsVersion,
-                      categoriesVersion = payload.categoriesVersion,
-                      imagesVersion = payload.imagesVersion,
-                      settingsVersion = payload.settingsVersion,
-                      updatedAtEpochMs = payload.serverTimestampEpochMs,
-                    ),
-                  )
-                }
-                com.example.data.cache.CacheHygieneManager.shared.onProductOrCategoryChanged()
-                catalogUpdatedCount = payload.products.size + payload.deletedProductIds.size + payload.deletedCategoryIds.size
-                catalogSyncEpochMs = clockMs()
-                diagnostics.record(
-                  com.example.data.sync.v2.SyncDiagnosticStage.ROOM_TRANSACTION,
-                  true,
-                  "Committed catalog ${if (payload.isIncremental) "delta" else "snapshot"}: products=${payload.products.size}, deleted=${payload.deletedProductIds.size}, deletedCats=${payload.deletedCategoryIds.size}, categories=${payload.categories.size}, ver=${payload.catalogVersion}, finComplete=${financialConfig?.isCompleteForCheckout}",
-                )
-                // Best-effort product image sync: never rolls back or fails the catalog commit.
-                if (productImageStorage != null && payload.productImageDescriptors.isNotEmpty()) {
-                  syncProductImagesBestEffort(
-                    businessId = verifiedBusinessId,
-                    descriptors = payload.productImageDescriptors,
-                    storage = productImageStorage,
-                    serverTimestampEpochMs = payload.serverTimestampEpochMs,
-                    connectionToken = currentSnapshot.connectionToken,
-                    allowReplacedRefresh = true,
-                  )
-                }
-              } catch (dbErr: Exception) {
-                if (savedNewFinancialConfig && financialConfigStorage != null) {
-                  runCatching {
-                    if (previousFinancialConfig != null) {
-                      financialConfigStorage.save(previousFinancialConfig)
-                    } else {
-                      financialConfigStorage.clear(verifiedBusinessId)
-                    }
-                  }
-                }
-                failedCount++
-                val msg = sanitizeErrorSummary(
-                  "Local catalog save failed (${dbErr.javaClass.simpleName}). Previous catalog kept.",
-                  "Local catalog save failed. Previous catalog kept.",
-                )
-                lastError = msg
-                diagnostics.record(
-                  com.example.data.sync.v2.SyncDiagnosticStage.ROOM_TRANSACTION,
-                  false,
-                  msg,
-                )
               }
             }
 
@@ -956,6 +853,141 @@ class RoomOwnerSyncCoordinator(
     snapshotFlow.value = snapshot
   }
 
+  private sealed class CatalogPersistOutcome {
+    data class Committed(val updatedCount: Int) : CatalogPersistOutcome()
+    data class IdentityMismatch(val message: String) : CatalogPersistOutcome()
+    data class Failed(val message: String) : CatalogPersistOutcome()
+  }
+
+  private suspend fun persistVerifiedCatalogPayload(
+    verifiedBusinessId: String,
+    payload: com.example.domain.sync.CatalogSyncPayload,
+  ): CatalogPersistOutcome {
+    val allCategoriesMatch = payload.categories.all {
+      BusinessIdentityVerifier.verifyRecordBelongsToBusiness(verifiedBusinessId, it.businessId)
+    }
+    val allProductsMatch = payload.products.all {
+      BusinessIdentityVerifier.verifyRecordBelongsToBusiness(verifiedBusinessId, it.businessId)
+    }
+    val envelopeMatches = BusinessIdentityVerifier.verifyRecordBelongsToBusiness(
+      expectedBusinessId = verifiedBusinessId,
+      recordBusinessId = payload.businessId,
+    )
+    val financialConfig = payload.financialConfig
+    val financialConfigMatches = financialConfig == null ||
+      BusinessIdentityVerifier.verifyRecordBelongsToBusiness(
+        expectedBusinessId = verifiedBusinessId,
+        recordBusinessId = financialConfig.businessId,
+      )
+    if (!envelopeMatches || !allCategoriesMatch || !allProductsMatch || !financialConfigMatches) {
+      val msg = "Catalog update rejected due to business identity mismatch."
+      diagnostics.record(
+        com.example.data.sync.v2.SyncDiagnosticStage.IDENTITY_VERIFICATION,
+        false,
+        msg,
+      )
+      return CatalogPersistOutcome.IdentityMismatch(msg)
+    }
+
+    val previousFinancialConfig = if (financialConfig != null) {
+      runCatching { financialConfigStorage?.load(verifiedBusinessId) }.getOrNull()
+    } else {
+      null
+    }
+    var savedNewFinancialConfig = false
+    return try {
+      if (financialConfig != null && financialConfigStorage != null) {
+        financialConfigStorage.save(financialConfig)
+        savedNewFinancialConfig = true
+      }
+      if (payload.isIncremental) {
+        catalogRepository.saveIncrementalCatalogDelta(
+          businessId = verifiedBusinessId,
+          categories = payload.categories,
+          products = payload.products,
+          deletedProductIds = payload.deletedProductIds,
+          deletedCategoryIds = payload.deletedCategoryIds,
+          updatedAtEpochMs = payload.serverTimestampEpochMs,
+        )
+      } else {
+        catalogRepository.saveFullCatalogSnapshot(
+          businessId = verifiedBusinessId,
+          categories = payload.categories,
+          products = payload.products,
+          updatedAtEpochMs = payload.serverTimestampEpochMs,
+        )
+      }
+      if (payload.deletedProductIds.isNotEmpty()) {
+        val existingPaths = runCatching { catalogRepository.getProductImagePaths(verifiedBusinessId) }
+          .getOrDefault(emptyMap())
+        for (deletedId in payload.deletedProductIds) {
+          val cleanId = deletedId.trim()
+          if (cleanId.isEmpty()) continue
+          val oldPath = existingPaths[cleanId]
+          if (!oldPath.isNullOrBlank()) {
+            runCatching { productImageStorage?.removeImageFile(oldPath) }
+          }
+          runCatching {
+            catalogRepository.updateProductImageLocalPath(
+              businessId = verifiedBusinessId,
+              productId = cleanId,
+              imageLocalPath = null,
+              updatedAtEpochMs = payload.serverTimestampEpochMs,
+            )
+          }
+          catalogVersionStore?.clearImageUpdatedAtMs(verifiedBusinessId, cleanId)
+        }
+      }
+      if (financialConfig != null) {
+        onFinancialConfigUpdated?.invoke(financialConfig)
+      }
+      if (payload.catalogVersion > 0L) {
+        catalogVersionStore?.save(
+          businessId = verifiedBusinessId,
+          snapshot = com.example.data.sync.v2.CatalogVersionSnapshot(
+            catalogVersion = payload.catalogVersion,
+            productsVersion = payload.productsVersion,
+            categoriesVersion = payload.categoriesVersion,
+            imagesVersion = payload.imagesVersion,
+            settingsVersion = payload.settingsVersion,
+            updatedAtEpochMs = payload.serverTimestampEpochMs,
+          ),
+        )
+      }
+      com.example.data.cache.CacheHygieneManager.shared.onProductOrCategoryChanged()
+      val updatedCount = payload.products.size + payload.deletedProductIds.size + payload.deletedCategoryIds.size
+      diagnostics.record(
+        com.example.data.sync.v2.SyncDiagnosticStage.ROOM_TRANSACTION,
+        true,
+        "Committed catalog ${if (payload.isIncremental) "delta" else "snapshot"}: products=${payload.products.size}, deleted=${payload.deletedProductIds.size}, deletedCats=${payload.deletedCategoryIds.size}, categories=${payload.categories.size}, ver=${payload.catalogVersion}, finComplete=${financialConfig?.isCompleteForCheckout}",
+      )
+      CatalogPersistOutcome.Committed(updatedCount)
+    } catch (dbErr: Exception) {
+      if (savedNewFinancialConfig) {
+        val finStorage = financialConfigStorage
+        if (finStorage != null) {
+          runCatching {
+            if (previousFinancialConfig != null) {
+              finStorage.save(previousFinancialConfig)
+            } else {
+              finStorage.clear(verifiedBusinessId)
+            }
+          }
+        }
+      }
+      val msg = sanitizeErrorSummary(
+        "Local catalog save failed (${dbErr.javaClass.simpleName}). Previous catalog kept.",
+        "Local catalog save failed. Previous catalog kept.",
+      )
+      diagnostics.record(
+        com.example.data.sync.v2.SyncDiagnosticStage.ROOM_TRANSACTION,
+        false,
+        msg,
+      )
+      CatalogPersistOutcome.Failed(msg)
+    }
+  }
+
   private suspend fun syncProductImagesBestEffort(
     businessId: String,
     descriptors: List<ProductImageDescriptor>,
@@ -963,6 +995,7 @@ class RoomOwnerSyncCoordinator(
     serverTimestampEpochMs: Long,
     connectionToken: String? = null,
     allowReplacedRefresh: Boolean = true,
+    forceRedownloadProductIds: Set<String> = emptySet(),
   ) {
     val existingPaths = runCatching { catalogRepository.getProductImagePaths(businessId) }
       .getOrDefault(emptyMap())
@@ -994,12 +1027,18 @@ class RoomOwnerSyncCoordinator(
         continue
       }
       if (!descriptor.hasDownloadableImage || unsupported) continue
+      val forceRedownload = descriptor.productId in forceRedownloadProductIds
       val storedUpdatedAt = catalogVersionStore?.getImageUpdatedAtMs(businessId, descriptor.productId)
       val timestampChanged = descriptor.imageUpdatedAtMs != null &&
         descriptor.imageUpdatedAtMs > 0L &&
         storedUpdatedAt != null &&
         descriptor.imageUpdatedAtMs != storedUpdatedAt
-      if (!timestampChanged && storage.isLocalImageCurrent(previousPath, descriptor.sha256, descriptor.sizeBytes)) {
+      val hasExpectedSha = !descriptor.sha256.isNullOrBlank()
+      if (!forceRedownload &&
+        !timestampChanged &&
+        hasExpectedSha &&
+        storage.isLocalImageCurrent(previousPath, descriptor.sha256, descriptor.sizeBytes)
+      ) {
         continue
       }
       when (val result = runCatching { syncTransport.downloadProductImage(businessId, descriptor) }.getOrNull()) {
@@ -1028,6 +1067,8 @@ class RoomOwnerSyncCoordinator(
                 productId = descriptor.productId,
                 imageUpdatedAtMs = descriptor.imageUpdatedAtMs,
               )
+            } else if (forceRedownload) {
+              catalogVersionStore?.clearImageUpdatedAtMs(businessId, descriptor.productId)
             }
             downloaded++
           } else {
@@ -1081,18 +1122,29 @@ class RoomOwnerSyncCoordinator(
         )
       }.getOrNull()
       if (refreshedCatalog is CatalogSyncResult.Updated) {
-        val refreshedDescriptors = refreshedCatalog.payload.productImageDescriptors
-          .filter { it.productId in replacedProductIds }
-        if (refreshedDescriptors.isNotEmpty()) {
-          syncProductImagesBestEffort(
-            businessId = businessId,
-            descriptors = refreshedDescriptors,
-            storage = storage,
-            serverTimestampEpochMs = refreshedCatalog.payload.serverTimestampEpochMs,
-            connectionToken = connectionToken,
-            allowReplacedRefresh = false,
-          )
+        val persistOutcome = persistVerifiedCatalogPayload(
+          verifiedBusinessId = businessId,
+          payload = refreshedCatalog.payload,
+        )
+        if (persistOutcome is CatalogPersistOutcome.Committed) {
+          val refreshedDescriptors = refreshedCatalog.payload.productImageDescriptors
+            .filter { it.productId in replacedProductIds }
+          if (refreshedDescriptors.isNotEmpty()) {
+            syncProductImagesBestEffort(
+              businessId = businessId,
+              descriptors = refreshedDescriptors,
+              storage = storage,
+              serverTimestampEpochMs = refreshedCatalog.payload.serverTimestampEpochMs,
+              connectionToken = connectionToken,
+              allowReplacedRefresh = false,
+              forceRedownloadProductIds = replacedProductIds,
+            )
+          }
+        } else {
+          failed += replacedProductIds.size
         }
+      } else {
+        failed += replacedProductIds.size
       }
     }
 

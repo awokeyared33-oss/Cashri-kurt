@@ -190,14 +190,11 @@ class OwnerV2PreAuthPairingController(
         }
       }
 
-      val existing = identityStore.loadConfig()
       val deviceId = identityStore.getOrCreateDeviceId()
-      val nextSeq = existing.nextTxSequenceNumber.coerceAtLeast(1L)
-      val preservedPendingSequences = existing.pendingSaleSequences
 
-      identityStore.saveConfig(
+      identityStore.updateConfig { current ->
         OwnerV2ConnectionConfig(
-          deviceId = deviceId,
+          deviceId = current.deviceId.ifBlank { deviceId },
           ownerHost = data.host,
           ownerPort = data.port,
           businessId = data.businessId,
@@ -206,11 +203,11 @@ class OwnerV2PreAuthPairingController(
           pendingPairingToken = data.effectivePairingNonce,
           deviceStatus = OwnerV2DeviceStatus.NOT_PAIRED,
           lastStatusMessage = "",
-          lastPairedAtEpochMs = existing.lastPairedAtEpochMs,
-          nextTxSequenceNumber = nextSeq,
-          pendingSaleSequences = preservedPendingSequences,
-        ),
-      )
+          lastPairedAtEpochMs = current.lastPairedAtEpochMs,
+          nextTxSequenceNumber = current.nextTxSequenceNumber,
+          pendingSaleSequences = current.pendingSaleSequences,
+        )
+      }
 
       val regRes = client.registerDevice(
         host = data.host,
@@ -228,9 +225,10 @@ class OwnerV2PreAuthPairingController(
           val finalBizName = outcome.businessName.ifBlank { data.deviceName }
           val now = clockMs()
 
-          identityStore.saveConfig(
+          // Reload latest identity config atomically so concurrent sequence reservations are never lost.
+          identityStore.updateConfig { current ->
             OwnerV2ConnectionConfig(
-              deviceId = deviceId,
+              deviceId = current.deviceId.ifBlank { deviceId },
               ownerHost = data.host,
               ownerPort = data.port,
               businessId = outcome.businessId,
@@ -242,12 +240,12 @@ class OwnerV2PreAuthPairingController(
               lastPairedAtEpochMs = if (outcome.deviceStatus == OwnerV2DeviceStatus.APPROVED) {
                 now
               } else {
-                existing.lastPairedAtEpochMs
+                current.lastPairedAtEpochMs
               },
-              nextTxSequenceNumber = nextSeq,
-              pendingSaleSequences = preservedPendingSequences,
-            ),
-          )
+              nextTxSequenceNumber = current.nextTxSequenceNumber,
+              pendingSaleSequences = current.pendingSaleSequences,
+            )
+          }
 
           when (outcome.deviceStatus) {
             OwnerV2DeviceStatus.PENDING_APPROVAL -> PreAuthPairingOutcome.PendingApproval(
@@ -378,7 +376,6 @@ class OwnerV2PreAuthPairingController(
     trustedOwnerPublicKey: String,
     nowEpochMs: Long,
   ): PreAuthPairingOutcome {
-    val cfg = identityStore.loadConfig()
     return when (
       val sessionRes = client.establishSession(
         host = host,
@@ -388,13 +385,13 @@ class OwnerV2PreAuthPairingController(
       )
     ) {
       is OwnerV2CallResult.Success -> sessionRes.value.use {
-        identityStore.saveConfig(
-          cfg.copy(
+        identityStore.updateConfig { latest ->
+          latest.copy(
             deviceStatus = OwnerV2DeviceStatus.APPROVED,
             lastStatusMessage = "Paired and verified over encrypted LAN v2.",
             lastPairedAtEpochMs = nowEpochMs,
-          ),
-        )
+          )
+        }
         persistPairingRecord(businessId, businessName, trustedOwnerPublicKey, nowEpochMs)
         PreAuthPairingOutcome.Approved(
           businessId = businessId,
@@ -407,21 +404,27 @@ class OwnerV2PreAuthPairingController(
       }
 
       is OwnerV2CallResult.AuthOrApprovalError -> {
-        val currentStatus = cfg.deviceStatus
-        val combinedAuthMsg = sessionRes.message.contains("pending approval", ignoreCase = true) &&
-          sessionRes.message.contains("revoked", ignoreCase = true)
-        val resolvedStatus = when {
-          sessionRes.status == OwnerV2DeviceStatus.REVOKED -> OwnerV2DeviceStatus.REVOKED
-          sessionRes.status == OwnerV2DeviceStatus.PENDING_APPROVAL -> OwnerV2DeviceStatus.PENDING_APPROVAL
-          combinedAuthMsg && currentStatus == OwnerV2DeviceStatus.PENDING_APPROVAL ->
-            OwnerV2DeviceStatus.PENDING_APPROVAL
-          sessionRes.message.contains("pending", ignoreCase = true) && !combinedAuthMsg ->
-            OwnerV2DeviceStatus.PENDING_APPROVAL
-          sessionRes.message.contains("revoked", ignoreCase = true) && !combinedAuthMsg ->
-            OwnerV2DeviceStatus.REVOKED
-          else -> OwnerV2DeviceStatus.REJECTED
+        val updated = identityStore.updateConfig { latest ->
+          val currentStatus = latest.deviceStatus
+          val combinedAuthMsg = sessionRes.message.contains("pending approval", ignoreCase = true) &&
+            sessionRes.message.contains("revoked", ignoreCase = true)
+          val resolved = when {
+            sessionRes.status == OwnerV2DeviceStatus.REVOKED -> OwnerV2DeviceStatus.REVOKED
+            sessionRes.status == OwnerV2DeviceStatus.PENDING_APPROVAL -> OwnerV2DeviceStatus.PENDING_APPROVAL
+            combinedAuthMsg && currentStatus == OwnerV2DeviceStatus.PENDING_APPROVAL ->
+              OwnerV2DeviceStatus.PENDING_APPROVAL
+            sessionRes.message.contains("pending", ignoreCase = true) && !combinedAuthMsg ->
+              OwnerV2DeviceStatus.PENDING_APPROVAL
+            sessionRes.message.contains("revoked", ignoreCase = true) && !combinedAuthMsg ->
+              OwnerV2DeviceStatus.REVOKED
+            else -> OwnerV2DeviceStatus.REJECTED
+          }
+          latest.copy(
+            deviceStatus = resolved,
+            lastStatusMessage = sessionRes.message.take(200),
+          )
         }
-        saveStatus(resolvedStatus, sessionRes.message)
+        val resolvedStatus = updated.deviceStatus
         if (resolvedStatus == OwnerV2DeviceStatus.REVOKED) {
           markStoredPairingRevoked()
           PreAuthPairingOutcome.Revoked(
@@ -510,13 +513,12 @@ class OwnerV2PreAuthPairingController(
   }
 
   private fun saveStatus(status: OwnerV2DeviceStatus, message: String) {
-    val cfg = identityStore.loadConfig()
-    identityStore.saveConfig(
-      cfg.copy(
+    identityStore.updateConfig { latest ->
+      latest.copy(
         deviceStatus = status,
         lastStatusMessage = message.take(200),
-      ),
-    )
+      )
+    }
   }
 
   private fun mapAuthError(err: OwnerV2CallResult.AuthOrApprovalError): PreAuthPairingOutcome =
