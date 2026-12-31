@@ -1,0 +1,718 @@
+================================================================================
+KURT & JAMBO OWNER -> CASHIER V10 SECURE SESSION-REFRESH COMPATIBILITY HANDOFF
+================================================================================
+Authoritative Source Tree: ./app/
+Source Files Inspected:
+  - app/src/main/java/com/example/sync/SyncPayloadModels.kt
+  - app/src/main/java/com/example/sync/LanSecureChannel.kt
+  - app/src/main/java/com/example/sync/OwnerLanV2Protocol.kt
+  - app/src/main/java/com/example/sync/OwnerSyncServer.kt
+  - app/src/main/java/com/example/sync/SyncSecurityManager.kt
+
+Transport Endpoint:
+  Method: POST
+  Path:   /api/v2/handshake/refresh
+  Outer Envelope: SecureFrameEnvelope (AES-256-GCM, 128-bit tag, 96-bit IV)
+  Outer JSON Serializer: Moshi.Builder().add(KotlinJsonAdapterFactory()).build()
+    (SyncPayloadModels DTOs use @JsonClass(generateAdapter = true))
+  Protocol Version: 2
+  Cipher Suite: ECDH-P256-HKDF-SHA256-AES-256-GCM
+  Session TTL: SESSION_TTL_MS = 15L * 60L * 1000L (900,000 ms / 15 minutes)
+  Allowed Clock Skew: MAX_TIMESTAMP_SKEW_MS = 5L * 60L * 1000L (300,000 ms / ±5 min)
+  Refresh Recommendation Window: SESSION_REFRESH_RECOMMEND_WINDOW_MS = 3L * 60L * 1000L
+  Outer AAD Format:
+    "KJ-LAN-v2|$direction|$sessionId|$deviceId|$businessId|$endpoint|$seq|$frameNonce"
+    (UTF-8 bytes; direction = "C2S" for request, "S2C" for response)
+  Outer IV Format (12 bytes):
+    prefix4 (4 bytes) || seq (8 bytes, big-endian ByteBuffer.putLong(seq), seq > 0L)
+  Outer Request Frame Limits:
+    MAX_PLAINTEXT_JSON_BYTES = 700_000
+    MAX_CIPHERTEXT_B64_CHARS = 960_000
+    frameNonce.length in 12..128
+  Inner Sign/Verify Algorithm:
+    SIGN_ALGORITHM = "SHA256withECDSA"
+    Signature encoding: Base64.NO_WRAP (standard Base64, DER-encoded ECDSA bytes)
+  Server Nonce Generation (SyncSecurityManager.generateChallengeNonce):
+    24 random bytes via SecureRandom(), Base64.encodeToString(randomBytes, Base64.NO_WRAP)
+  New Session ID Generation (OwnerLanV2Protocol.generateV2SessionId):
+    32 random bytes via SecureRandom(), Base64.URL_SAFE or Base64.NO_WRAP or Base64.NO_PADDING,
+    prefixed with "sess_v2_"
+
+Outer SecureFrameEnvelope DTO (reference):
+@JsonClass(generateAdapter = true)
+data class SecureFrameEnvelope(
+  val protocolVersion: Int,
+  val sessionId: String,
+  val deviceId: String,
+  val businessId: String,
+  val endpoint: String,
+  val seq: Long,
+  val frameNonce: String,
+  val ciphertextB64: String
+)
+
+NOTE ON TRIMMING FOR SIGNATURE VERIFICATION:
+  - refreshNonce is trimmed (`val refreshNonce = req.refreshNonce.trim()`) before
+    validation, signature verification, replay checks, salt computation, and reply.
+  - clientEphemeralPublicKey is trimmed (`val rawClientEph = req.clientEphemeralPublicKey.trim()`).
+  - For buildClientRefreshSignaturePayload(...) and buildServerRefreshSignaturePayload(...),
+    the server passes `rawClientEph` (trimmed request string).
+  - For computeRefreshSalt(...), computeEcdhSharedSecret(...), and ephHistory replay checks,
+    the server uses `canonicalClientEph = LanSecureChannel.encodePublicKey(decodedClientEph)`.
+  - For strict compatibility, the Cashier should send `clientEphemeralPublicKey` already
+    encoded with `Base64.encodeToString(publicKey.encoded, Base64.NO_WRAP)` so that
+    `rawClientEph == canonicalClientEph`.
+
+================================================================================
+1. SessionRefreshRequestDto (Fields, Types, Serialization Rules)
+================================================================================
+File: app/src/main/java/com/example/sync/SyncPayloadModels.kt (lines 442-451)
+Serializer: Moshi (`@JsonClass(generateAdapter = true)`), encrypted as UTF-8 JSON
+  inside SecureFrameEnvelope (direction = "C2S", endpoint = "/api/v2/handshake/refresh").
+
+Field                     | Kotlin Type | Default | Server Validation / Rule
+--------------------------|-------------|---------|-----------------------------------------
+deviceId                  | String      | (req)   | Must equal session.deviceId (else 403)
+businessId                | String      | (req)   | Must equal session.businessId (else 403)
+clientTimestamp           | Long        | (req)   | > 0L and abs(now - clientTimestamp) <= 300_000L (else 401 CLOCK_SKEW_EXCEEDED)
+oldSessionId              | String      | ""      | Must be non-blank and equal session.sessionId (else 401)
+refreshNonce              | String      | ""      | Trimmed; length 16..128; all chars ASCII 0x21..0x7E and != '|' (else 400)
+clientEphemeralPublicKey  | String      | ""      | Trimmed; non-blank (else 400); valid X.509 Base64 NO_WRAP NIST P-256 key (else 403)
+clientSignature           | String      | ""      | Non-blank (else 401); Base64 NO_WRAP SHA256withECDSA over client payload using device's pinned identity key (else 401)
+
+Note on defaults: Although Moshi accepts omitted optional fields using Kotlin default "",
+the server explicitly rejects blank/invalid oldSessionId, refreshNonce,
+clientEphemeralPublicKey, and clientSignature and immediately closes/zeroizes the old session.
+
+================================================================================
+2. SessionRefreshResponseDto (Fields, Types, Serialization Rules)
+================================================================================
+File: app/src/main/java/com/example/sync/SyncPayloadModels.kt (lines 453-465)
+Serializer: Moshi (`@JsonClass(generateAdapter = true)`), encrypted as UTF-8 JSON
+  inside SecureFrameEnvelope (direction = "S2C", endpoint = "/api/v2/handshake/refresh")
+  using the OLD session's trafficKeys and nextS2cSeq++ BEFORE the old session is removed
+  and zeroized. HTTP status on success is 200.
+
+Field                     | Kotlin Type | Default | Populated Value on Success
+--------------------------|-------------|---------|-----------------------------------------
+authorized                | Boolean     | (req)   | true
+authToken                 | String      | ""      | newSessionId ("sess_v2_" + 32-byte url-safe base64 no-wrap no-padding)
+message                   | String      | (req)   | "Encrypted LAN v2 session refreshed with fresh ECDH traffic keys"
+serverTimestamp           | Long        | 0L      | now (Owner epoch millis)
+sessionExpiresAtMs        | Long        | 0L      | now + LanSecureChannel.SESSION_TTL_MS (now + 900_000L)
+clockOffsetMs             | Long        | 0L      | now - req.clientTimestamp
+refreshNonce              | String      | ""      | Echo of trimmed client refreshNonce
+serverNonce               | String      | ""      | Fresh 24-byte SecureRandom, Base64.NO_WRAP
+serverEphemeralPublicKey  | String      | ""      | Fresh Owner ephemeral P-256 pubkey, X.509 DER, Base64.NO_WRAP
+serverSignature           | String      | ""      | Owner identity key SHA256withECDSA (Base64.NO_WRAP) over server payload
+
+================================================================================
+3. Client Refresh ECDSA Signature Payload Construction
+================================================================================
+Function: LanSecureChannel.buildClientRefreshSignaturePayload(...)
+Algorithm: SHA256withECDSA (SyncSecurityManager.verifySignature)
+Character Encoding: Charsets.UTF_8
+Exact Format (pipe-delimited, no trailing pipe):
+  "V2_REFRESH_REQ|$oldSessionId|$refreshNonce|$deviceId|$businessId|$clientTimestamp|$clientEphemeralPublicKey"
+
+Values passed by server (OwnerLanV2Protocol.kt lines 1088-1095):
+  oldSessionId             = session.sessionId
+  refreshNonce             = refreshNonce  (i.e. req.refreshNonce.trim())
+  deviceId                 = session.deviceId
+  businessId               = session.businessId
+  clientTimestamp          = req.clientTimestamp
+  clientEphemeralPublicKey = rawClientEph  (i.e. req.clientEphemeralPublicKey.trim())
+
+Verified against: SyncSecurityManager.getTrustedCashierPublicKey(session.deviceId)
+Signature encoding: Base64.NO_WRAP
+
+================================================================================
+4. Server Refresh ECDSA Signature Payload Construction
+================================================================================
+Function: LanSecureChannel.buildServerRefreshSignaturePayload(...)
+Algorithm: SHA256withECDSA (SyncSecurityManager.signData)
+Character Encoding: Charsets.UTF_8
+Exact Format (pipe-delimited, no trailing pipe):
+  "V2_REFRESH_RES|$oldSessionId|$newSessionId|$refreshNonce|$serverNonce|$deviceId|$businessId|$serverTimestamp|$sessionExpiresAtMs|$clientEphemeralPublicKey|$serverEphemeralPublicKey"
+
+Values passed by server (OwnerLanV2Protocol.kt lines 1167-1178):
+  oldSessionId             = session.sessionId
+  newSessionId             = newSessionId
+  refreshNonce             = refreshNonce  (i.e. req.refreshNonce.trim())
+  serverNonce              = serverNonce
+  deviceId                 = session.deviceId
+  businessId               = session.businessId
+  serverTimestamp          = now
+  sessionExpiresAtMs       = newExpiresAtMs  (now + 900_000L)
+  clientEphemeralPublicKey = rawClientEph    (i.e. req.clientEphemeralPublicKey.trim())
+  serverEphemeralPublicKey = serverEphPubB64 (Base64.NO_WRAP X.509 DER)
+
+Signed with: Owner device identity EC private key (SyncSecurityManager.signData)
+Signature encoding: Base64.NO_WRAP
+
+================================================================================
+5. computeRefreshSalt()
+================================================================================
+Function: LanSecureChannel.computeRefreshSalt(...)
+Hash: SHA-256 (MessageDigest.getInstance("SHA-256").digest(...))
+Character Encoding: Charsets.UTF_8
+Output Length: 32 bytes
+Exact Preimage:
+  "V2_REFRESH|$oldSessionId|$refreshNonce|$serverNonce|$ownerEphemeralPublicKeyB64|$cashierEphemeralPublicKeyB64"
+
+Argument order passed by server (OwnerLanV2Protocol.kt lines 1137-1143):
+  oldSessionId                 = session.sessionId
+  refreshNonce                 = refreshNonce
+  serverNonce                  = serverNonce
+  ownerEphemeralPublicKeyB64   = serverEphPubB64
+  cashierEphemeralPublicKeyB64 = canonicalClientEph
+
+IMPORTANT: Owner ephemeral public key comes BEFORE Cashier ephemeral public key!
+
+================================================================================
+6. HKDF-SHA256 Parameters (Salt, Info, Output Lengths, Key Derivation Order)
+================================================================================
+Function: LanSecureChannel.deriveSessionKeys(...) -> LanSecureChannel.hkdfSha256(...)
+Standard: RFC 5869 HKDF using HmacSHA256
+
+Parameters passed on refresh (OwnerLanV2Protocol.kt lines 1144-1155):
+  ikm (sharedSecret):
+    ECDH P-256 raw shared secret from KeyAgreement.getInstance("ECDH")
+    Validation: secret.size >= 32 && secret.any { it != 0.toByte() }
+  salt (refreshSalt):
+    32-byte output of computeRefreshSalt(...)
+    (In hkdfSha256: if salt.isEmpty(), substitutes ByteArray(32) of zeros; never empty here)
+  domain:
+    "TRAFFIC"
+  info (UTF-8 bytes):
+    "KJ-LAN-v2|$domain|$sessionId|$deviceId|$businessId"
+    Specifically on refresh:
+    "KJ-LAN-v2|TRAFFIC|$newSessionId|$deviceId|$businessId"
+  outputLen (HKDF_OKM_LEN):
+    72 bytes = (AES_KEY_LEN * 2) + (IV_PREFIX_LEN * 2) = (32 * 2) + (4 * 2)
+
+Derivation Steps:
+  1. Extract: PRK = HMAC-SHA256(key = effectiveSalt, data = ikm)  (32 bytes)
+  2. Expand:
+       counter starts at 1 (single byte: counter.toByte()), t starts empty (ByteArray(0))
+       T(1) = HMAC-SHA256(key = PRK, data = t || info || 0x01) -> bytes [0..31]
+       T(2) = HMAC-SHA256(key = PRK, data = T(1) || info || 0x02) -> bytes [32..63]
+       T(3) = HMAC-SHA256(key = PRK, data = T(2) || info || 0x03) -> bytes [64..71] (first 8 bytes)
+       OKM = T(1) || T(2) || T(3)[0..7]  (72 bytes total)
+  3. Zeroize PRK in memory: prk.fill(0)
+
+================================================================================
+7. Traffic-Key and IV-Prefix Allocation
+================================================================================
+From the 72-byte OKM (LanSecureChannel.kt lines 189-194):
+  Bytes [0, 32)   (32 bytes): c2sKeyBytes   — AES-256 key for Cashier -> Owner (DIR_C2S = "C2S")
+  Bytes [32, 64)  (32 bytes): s2cKeyBytes   — AES-256 key for Owner -> Cashier (DIR_S2C = "S2C")
+  Bytes [64, 68)  (4 bytes):  c2sIvPrefix4  — 4-byte IV prefix for Cashier -> Owner
+  Bytes [68, 72)  (4 bytes):  s2cIvPrefix4  — 4-byte IV prefix for Owner -> Cashier
+
+Per-Frame 96-bit (12-byte) AES-GCM IV:
+  IV = prefix4 (4 bytes) || seq (8-byte big-endian signed Long, seq > 0L)
+  New session starts with:
+    lastC2sSeq = 0L  (first accepted C2S frame on new session must have seq >= 1L)
+    nextS2cSeq = 1L  (first S2C frame on new session uses seq = 1L)
+
+Disjointness Check (OwnerLanV2Protocol.kt lines 385-393, 1159-1165):
+  ALL four slices must differ from the old session (checked via !MessageDigest.isEqual):
+    - c2sKeyBytes != old.c2sKeyBytes
+    - s2cKeyBytes != old.s2cKeyBytes
+    - c2sIvPrefix4 != old.c2sIvPrefix4
+    - s2cIvPrefix4 != old.s2cIvPrefix4
+  If ANY slice matches, server closes/zeroizes old session and returns HTTP 500 REAUTH_REQUIRED.
+
+================================================================================
+8. Old-Session Invalidation and Key-Zeroization Behaviour
+================================================================================
+Success Path (OwnerLanV2Protocol.kt lines 1195-1237):
+  1. Encrypt SessionRefreshResponseDto under the OLD session (`session.trafficKeys`,
+     `session.nextS2cSeq++`, direction = "S2C", endpoint = "/api/v2/handshake/refresh").
+  2. Record `refreshNonce` in `refreshNonceHistory[deviceId]`, and record BOTH
+     `canonicalClientEph` and `serverEphPubB64` in `refreshEphemeralKeyHistory[deviceId]`.
+  3. Install new `V2SessionEntry` in `sessions[newSessionId]` with fresh `derivedKeys`,
+     `expiresAtMs = now + 900_000L`, `lastC2sSeq = 0L`, `nextS2cSeq = 1L`.
+     Set `installedNewSession = true`.
+  4. Update `deviceMeta[session.deviceId]`: `lastSeenAtMs = now`,
+     `lastClockOffsetMs = clockOffsetMs`, `hadExpiredSession = false`.
+  5. Immediately remove obsolete session: `sessions.remove(session.sessionId)`.
+  6. Immediately zeroize obsolete session keys & nonces: `session.zeroKeys()`:
+       - trafficKeys.c2sKeyBytes.fill(0)
+       - trafficKeys.s2cKeyBytes.fill(0)
+       - trafficKeys.c2sIvPrefix4.fill(0)
+       - trafficKeys.s2cIvPrefix4.fill(0)
+       - seenFrameNonces.clear()
+  7. In `finally`:
+       - Zeroize `sharedSecret` (if non-null)
+       - Zeroize `refreshSalt` (if non-null)
+       - If `!installedNewSession`, zeroize `newTrafficKeys` (all 4 byte arrays)
+
+Failure Path (ANY validation, signature, replay, keygen, disjointness, or exception failure):
+  1. Calls `closeSessionForReauth(session)`:
+       - `sessions.remove(session.sessionId)`
+       - `session.zeroKeys()`
+       - `deviceMeta.computeIfAbsent(session.deviceId) { DeviceConnectionMeta() }.hadExpiredSession = true`
+  2. Device pairing (pinned public key and APPROVED status) is PRESERVED (`pairingPreserved:true`).
+  3. Note: replay caches (`nonceHistory`, `ephHistory`) are ONLY recorded after the reply is
+     encrypted successfully, just before installing the new session.
+  4. In `finally`: `sharedSecret`, `refreshSalt`, and `newTrafficKeys` (since
+     `installedNewSession == false`) are all zeroized.
+
+Note on outer envelope failures (inside `executeEncryptedSessionFrame` before refresh handler):
+  - Unknown session / expired session -> HTTP 401 code="SESSION_EXPIRED", retryable=true,
+    pairingPreserved=true, serverTimestamp included (if expired in-place, session is zeroized & removed).
+  - Revoked/unauthorized device or unpinned key -> `revokeDevice(session.deviceId)` + HTTP 403.
+  - Bad GCM tag -> HTTP 401 (does NOT advance replay window or close session).
+  - Replayed/out-of-order seq or replayed frameNonce -> HTTP 401 (does NOT close session).
+
+================================================================================
+9. REAUTH_REQUIRED HTTP Status and JSON Responses
+================================================================================
+Returned as plaintext JSON (NOT encrypted in SecureFrameEnvelope!) via
+`OwnerLanV2Protocol.reauthRequiredErrorResult(...)`.
+
+JSON Schema:
+  {
+    "error": "<escaped message>",
+    "code": "<code string>",
+    "rehandshakeRequired": true,
+    "retryable": true,
+    "pairingPreserved": true
+    [,"serverTimestamp": <epochMillis>]   // included ONLY when includeServerTimestamp = true
+  }
+
+ALL error status codes and JSON `code` values returned by `handleHandshakeRefresh()`:
+  Condition                                             | HTTP | code                    | serverTimestamp
+  ------------------------------------------------------|------|-------------------------|----------------
+  Malformed/null SessionRefreshRequestDto JSON          | 400  | REAUTH_REQUIRED         | omitted
+  Inner deviceId or businessId mismatch                 | 403  | REAUTH_REQUIRED         | omitted
+  Blank or mismatched oldSessionId                      | 401  | REAUTH_REQUIRED         | omitted
+  Clock skew > ±5 min (or clientTimestamp <= 0)         | 401  | CLOCK_SKEW_EXCEEDED     | included
+  Missing or malformed refreshNonce                     | 400  | REAUTH_REQUIRED         | omitted
+  Blank clientEphemeralPublicKey                        | 400  | REAUTH_REQUIRED         | omitted
+  Invalid or non-P-256 clientEphemeralPublicKey         | 403  | REAUTH_REQUIRED         | omitted
+  Device public key is not pinned                       | 403  | REAUTH_REQUIRED         | omitted
+  Blank clientSignature                                 | 401  | REAUTH_REQUIRED         | omitted
+  clientSignature ECDSA verification failed             | 401  | REAUTH_REQUIRED         | omitted
+  Replayed refreshNonce                                 | 401  | REFRESH_REPLAY_DETECTED | omitted
+  Replayed client ephemeral public key                  | 401  | REFRESH_REPLAY_DETECTED | omitted
+  Server ephemeral key collided with client or history  | 500  | REAUTH_REQUIRED         | omitted
+  Derived traffic keys/IV prefixes not disjoint         | 500  | REAUTH_REQUIRED         | omitted
+  Unexpected Throwable caught in handler                | 401  | REAUTH_REQUIRED         | omitted
+
+Exact example JSON for default REAUTH_REQUIRED:
+  {"error":"<message>","code":"REAUTH_REQUIRED","rehandshakeRequired":true,"retryable":true,"pairingPreserved":true}
+
+NOTE: Clients MUST treat `rehandshakeRequired == true` (regardless of whether `code` is
+"REAUTH_REQUIRED", "CLOCK_SKEW_EXCEEDED", or "REFRESH_REPLAY_DETECTED") as requiring a
+full fresh authenticated handshake (`/api/v2/handshake/init` -> `/api/v2/handshake/complete`).
+
+================================================================================
+10. Replay Protection Rules (Refresh Nonces & Ephemeral Public Keys)
+================================================================================
+Constants (OwnerLanV2Protocol.kt lines 62-66):
+  REFRESH_NONCE_MIN_LEN = 16
+  REFRESH_NONCE_MAX_LEN = 128
+  REFRESH_REPLAY_TTL_MS = 60L * 60L * 1000L  (3,600,000 ms / 1 hour)
+  MAX_TRACKED_REFRESH_DEVICES = 64
+  MAX_SEEN_REFRESH_ITEMS_PER_DEVICE = 64
+
+Refresh Nonce Format Validation (`isValidRefreshNonce`):
+  - Trimmed length MUST be in 16..128 inclusive.
+  - Every character MUST be printable non-whitespace ASCII in 0x21..0x7E AND MUST NOT be '|'.
+
+Per-Device BoundedReplayCache (`refreshNonceHistory` & `refreshEphemeralKeyHistory`):
+  - Keyed by `session.deviceId` (each map tracks up to 64 devices; when full, evicts
+    first key returned by `map.keys().asSequence().firstOrNull()`).
+  - Each device cache stores up to 64 entries with TTL of 1 hour (`now - timestamp > 3_600_000L`).
+  - Both `contains(value, now)` and `record(value, now)` prune expired entries first.
+  - When `entries.size > 64`, oldest entry (insertion order in LinkedHashMap) is evicted.
+  - On `record(value, now)`, existing key is removed and re-inserted with `now`.
+  - Both caches are pruned during `pruneExpired(now)` (empty device caches are removed)
+    and cleared for a device on `revokeDevice(deviceId)` or globally on `clearAll()`.
+
+Checks Performed on Every Refresh:
+  1. `refreshNonce` must NOT exist in `refreshNonceHistory[session.deviceId]`
+     -> else closeSessionForReauth + HTTP 401 `REFRESH_REPLAY_DETECTED`.
+  2. `canonicalClientEph` must NOT exist in `refreshEphemeralKeyHistory[session.deviceId]`
+     -> else closeSessionForReauth + HTTP 401 `REFRESH_REPLAY_DETECTED`.
+  3. Fresh `serverEphPubB64` must NOT equal `canonicalClientEph` AND must NOT exist in
+     `refreshEphemeralKeyHistory[session.deviceId]`
+     -> else closeSessionForReauth + HTTP 500 `REAUTH_REQUIRED`.
+  4. On success (after reply encrypted under old session), records:
+       - `nonceHistory.record(refreshNonce, now)`
+       - `ephHistory.record(canonicalClientEph, now)`
+       - `ephHistory.record(serverEphPubB64, now)`
+
+Outer Frame Replay Protection (in `executeEncryptedSessionFrame`):
+  - `env.seq` MUST be strictly greater than `session.lastC2sSeq` (monotonic; starts at 0L).
+  - `env.frameNonce` must NOT be in `session.seenFrameNonces` (bounded FIFO of 128 nonces).
+  - Executed inside `synchronized(session)`; replay window only advances after GCM tag passes.
+
+================================================================================
+11. Public-Key Encoding and Curve Validation Requirements
+================================================================================
+Encoding:
+  - X.509 SubjectPublicKeyInfo (DER) encoded via `Base64.encodeToString(publicKey.encoded, Base64.NO_WRAP)`.
+  - Decoded via `Base64.decode(publicKeyBase64, Base64.NO_WRAP)` -> `KeyFactory.getInstance("EC")`
+    -> `generatePublic(X509EncodedKeySpec(bytes))`.
+  - Blank string rejected with `IllegalArgumentException("Blank EC public key")`.
+
+Curve & Point Validation (`LanSecureChannel.validateNistP256PublicKey`):
+  - Must be an instance of `java.security.interfaces.ECPublicKey`.
+  - Point `ecKey.w` MUST NOT equal `ECPoint.POINT_INFINITY`.
+  - Domain parameters `ecKey.params` MUST be non-null.
+  - Field `params.curve.field` MUST be `ECFieldFp`.
+  - Domain parameters MUST match NIST P-256 (secp256r1) EXACTLY:
+      p        = FFFFFFFF00000001000000000000000000000000FFFFFFFFFFFFFFFFFFFFFFFF
+      a        = FFFFFFFF00000001000000000000000000000000FFFFFFFFFFFFFFFFFFFFFFFC
+      b        = 5AC635D8AA3A93E7B3EBBD55769886BC651D06B0CC53B0F63BCE3C3E27D2604B
+      Gx       = 6B17D1F2E12C4247F8BCE6E563A440F277037D812DEB33A0F4A13945D898C296
+      Gy       = 4FE342E2FE1A7F9B8EE7EB4A7C0F9E162BCE33576B315ECECBB6406837BF51F5
+      n (order)= FFFFFFFF00000000FFFFFFFFFFFFFFFFBCE6FAADA7179E84F3B9CAC2FC632551
+      cofactor = 1
+  - Affine coordinates MUST satisfy: 0 < x < p AND 0 < y < p.
+  - On-curve equation MUST hold: y^2 mod p == (x^3 + a*x + b) mod p.
+  - Applied to BOTH the ephemeral client public key and the pinned Cashier identity key
+    (inside `SyncSecurityManager.verifySignature` via `LanSecureChannel.decodeEcPublicKey`).
+
+Ephemeral Keypair Generation:
+  KeyPairGenerator.getInstance("EC")
+    .initialize(ECGenParameterSpec("secp256r1"), secureRandom)
+
+================================================================================
+VERBATIM KOTLIN IMPLEMENTATIONS FROM ./app/
+================================================================================
+
+--- 1. SessionRefreshRequestDto (SyncPayloadModels.kt:442-451) ---
+@JsonClass(generateAdapter = true)
+data class SessionRefreshRequestDto(
+  val deviceId: String,
+  val businessId: String,
+  val clientTimestamp: Long,
+  val oldSessionId: String = "",
+  val refreshNonce: String = "",
+  val clientEphemeralPublicKey: String = "",
+  val clientSignature: String = ""
+)
+
+--- 2. SessionRefreshResponseDto (SyncPayloadModels.kt:453-465) ---
+@JsonClass(generateAdapter = true)
+data class SessionRefreshResponseDto(
+  val authorized: Boolean,
+  val authToken: String = "",
+  val message: String,
+  val serverTimestamp: Long = 0L,
+  val sessionExpiresAtMs: Long = 0L,
+  val clockOffsetMs: Long = 0L,
+  val refreshNonce: String = "",
+  val serverNonce: String = "",
+  val serverEphemeralPublicKey: String = "",
+  val serverSignature: String = ""
+)
+
+--- 3. computeRefreshSalt() (LanSecureChannel.kt:151-165) ---
+  /**
+   * Derives a domain-separated HKDF-SHA256 salt for LAN v2 session refresh key rotation,
+   * binding the previous session ID, both fresh nonces, and both fresh P-256 ephemeral keys.
+   */
+  fun computeRefreshSalt(
+    oldSessionId: String,
+    refreshNonce: String,
+    serverNonce: String,
+    ownerEphemeralPublicKeyB64: String,
+    cashierEphemeralPublicKeyB64: String
+  ): ByteArray {
+    val input = "V2_REFRESH|$oldSessionId|$refreshNonce|$serverNonce|$ownerEphemeralPublicKeyB64|$cashierEphemeralPublicKeyB64"
+      .toByteArray(Charsets.UTF_8)
+    return MessageDigest.getInstance("SHA-256").digest(input)
+  }
+
+--- 4. buildClientRefreshSignaturePayload() (LanSecureChannel.kt:351-359) ---
+  fun buildClientRefreshSignaturePayload(
+    oldSessionId: String,
+    refreshNonce: String,
+    deviceId: String,
+    businessId: String,
+    clientTimestamp: Long,
+    clientEphemeralPublicKey: String
+  ): ByteArray = "V2_REFRESH_REQ|$oldSessionId|$refreshNonce|$deviceId|$businessId|$clientTimestamp|$clientEphemeralPublicKey"
+    .toByteArray(Charsets.UTF_8)
+
+--- 5. buildServerRefreshSignaturePayload() (LanSecureChannel.kt:361-376) ---
+  fun buildServerRefreshSignaturePayload(
+    oldSessionId: String,
+    newSessionId: String,
+    refreshNonce: String,
+    serverNonce: String,
+    deviceId: String,
+    businessId: String,
+    serverTimestamp: Long,
+    sessionExpiresAtMs: Long,
+    clientEphemeralPublicKey: String,
+    serverEphemeralPublicKey: String
+  ): ByteArray = (
+    "V2_REFRESH_RES|$oldSessionId|$newSessionId|$refreshNonce|$serverNonce|" +
+      "$deviceId|$businessId|$serverTimestamp|$sessionExpiresAtMs|" +
+      "$clientEphemeralPublicKey|$serverEphemeralPublicKey"
+    ).toByteArray(Charsets.UTF_8)
+
+--- 6. handleHandshakeRefresh() (OwnerLanV2Protocol.kt:988-1239) ---
+  /**
+   * Encrypted LAN v2 authenticated session refresh with genuine fresh P-256 ephemeral ECDH
+   * key exchange and domain-separated HKDF-SHA256 derivation.
+   *
+   * Security guarantees:
+   * - Requires fresh client P-256 ephemeral key, fresh refresh nonce, exact oldSessionId binding,
+   *   and ECDSA signature verified against the device's pinned identity key.
+   * - Generates a fresh server P-256 ephemeral keypair and serverNonce, signs the refresh reply
+   *   binding both session IDs, nonces, timestamps, and both ephemeral public keys.
+   * - Derives completely fresh directional AES-256-GCM keys and IV prefixes via HKDF-SHA256
+   *   and verifies disjointness from the obsolete session before resetting sequence counters.
+   * - Fails closed on any missing, invalid, replayed, or malformed refresh material by closing
+   *   and zeroizing the old session while preserving device pairing for full re-handshake.
+   */
+  fun handleHandshakeRefresh(requestBody: String): HttpResult {
+    return executeEncryptedSessionFrame(requestBody, ENDPOINT_HANDSHAKE_REFRESH) { session, plainJson, now ->
+      var sharedSecret: ByteArray? = null
+      var refreshSalt: ByteArray? = null
+      var newTrafficKeys: LanSecureChannel.SessionKeys? = null
+      var installedNewSession = false
+      try {
+        val req = try {
+          moshi.adapter(SessionRefreshRequestDto::class.java).fromJson(plainJson)
+        } catch (_: Throwable) {
+          null
+        }
+        if (req == null) {
+          closeSessionForReauth(session)
+          return@executeEncryptedSessionFrame reauthRequiredErrorResult(
+            400,
+            "Invalid session refresh payload; full authenticated handshake required"
+          )
+        }
+        if (req.deviceId != session.deviceId || req.businessId != session.businessId) {
+          closeSessionForReauth(session)
+          return@executeEncryptedSessionFrame reauthRequiredErrorResult(
+            403,
+            "Inner session refresh identity mismatch; full authenticated handshake required"
+          )
+        }
+        if (req.oldSessionId.isBlank() || req.oldSessionId != session.sessionId) {
+          closeSessionForReauth(session)
+          return@executeEncryptedSessionFrame reauthRequiredErrorResult(
+            401,
+            "Session refresh oldSessionId mismatch; full authenticated handshake required"
+          )
+        }
+        if (!isTimestampWithinSkew(req.clientTimestamp, now)) {
+          closeSessionForReauth(session)
+          return@executeEncryptedSessionFrame reauthRequiredErrorResult(
+            401,
+            "Session refresh clock skew exceeds allowed ±5 minutes; sync clock and run full handshake",
+            code = "CLOCK_SKEW_EXCEEDED",
+            includeServerTimestamp = true
+          )
+        }
+
+        val refreshNonce = req.refreshNonce.trim()
+        if (!isValidRefreshNonce(refreshNonce)) {
+          closeSessionForReauth(session)
+          return@executeEncryptedSessionFrame reauthRequiredErrorResult(
+            400,
+            "Missing or malformed refreshNonce; full authenticated handshake required"
+          )
+        }
+
+        val rawClientEph = req.clientEphemeralPublicKey.trim()
+        if (rawClientEph.isBlank()) {
+          closeSessionForReauth(session)
+          return@executeEncryptedSessionFrame reauthRequiredErrorResult(
+            400,
+            "Missing fresh client ephemeral P-256 public key; full authenticated handshake required"
+          )
+        }
+        val decodedClientEph = try {
+          LanSecureChannel.decodeEcPublicKey(rawClientEph)
+        } catch (_: IllegalArgumentException) {
+          closeSessionForReauth(session)
+          return@executeEncryptedSessionFrame reauthRequiredErrorResult(
+            403,
+            "Invalid or non-P-256 client ephemeral public key; full authenticated handshake required"
+          )
+        }
+        val canonicalClientEph = LanSecureChannel.encodePublicKey(decodedClientEph)
+
+        val pinnedPk = SyncSecurityManager.getTrustedCashierPublicKey(session.deviceId)
+        if (pinnedPk.isNullOrBlank()) {
+          closeSessionForReauth(session)
+          return@executeEncryptedSessionFrame reauthRequiredErrorResult(
+            403,
+            "Device public key is not pinned; pairing required"
+          )
+        }
+        if (req.clientSignature.isBlank()) {
+          closeSessionForReauth(session)
+          return@executeEncryptedSessionFrame reauthRequiredErrorResult(
+            401,
+            "Missing client refresh ECDSA signature; full authenticated handshake required"
+          )
+        }
+        val clientSigPayload = LanSecureChannel.buildClientRefreshSignaturePayload(
+          oldSessionId = session.sessionId,
+          refreshNonce = refreshNonce,
+          deviceId = session.deviceId,
+          businessId = session.businessId,
+          clientTimestamp = req.clientTimestamp,
+          clientEphemeralPublicKey = rawClientEph
+        )
+        if (!SyncSecurityManager.verifySignature(clientSigPayload, req.clientSignature, pinnedPk)) {
+          closeSessionForReauth(session)
+          return@executeEncryptedSessionFrame reauthRequiredErrorResult(
+            401,
+            "Client refresh ECDSA signature verification failed; full authenticated handshake required"
+          )
+        }
+
+        val nonceHistory = getOrCreateReplayCache(refreshNonceHistory, session.deviceId)
+        val ephHistory = getOrCreateReplayCache(refreshEphemeralKeyHistory, session.deviceId)
+        if (nonceHistory.contains(refreshNonce, now)) {
+          closeSessionForReauth(session)
+          return@executeEncryptedSessionFrame reauthRequiredErrorResult(
+            401,
+            "Replayed refresh nonce detected; full authenticated handshake required",
+            code = "REFRESH_REPLAY_DETECTED"
+          )
+        }
+        if (ephHistory.contains(canonicalClientEph, now)) {
+          closeSessionForReauth(session)
+          return@executeEncryptedSessionFrame reauthRequiredErrorResult(
+            401,
+            "Replayed client ephemeral key detected; full authenticated handshake required",
+            code = "REFRESH_REPLAY_DETECTED"
+          )
+        }
+
+        val serverEphKp = LanSecureChannel.generateEphemeralEcKeyPair()
+        val serverEphPubB64 = LanSecureChannel.encodePublicKey(serverEphKp.public)
+        if (canonicalClientEph == serverEphPubB64 || ephHistory.contains(serverEphPubB64, now)) {
+          closeSessionForReauth(session)
+          return@executeEncryptedSessionFrame reauthRequiredErrorResult(
+            500,
+            "Failed to generate unique ephemeral refresh key; full authenticated handshake required"
+          )
+        }
+
+        val serverNonce = SyncSecurityManager.generateChallengeNonce()
+        val newSessionId = generateV2SessionId()
+        val newExpiresAtMs = now + LanSecureChannel.SESSION_TTL_MS
+
+        refreshSalt = LanSecureChannel.computeRefreshSalt(
+          oldSessionId = session.sessionId,
+          refreshNonce = refreshNonce,
+          serverNonce = serverNonce,
+          ownerEphemeralPublicKeyB64 = serverEphPubB64,
+          cashierEphemeralPublicKeyB64 = canonicalClientEph
+        )
+        sharedSecret = LanSecureChannel.computeEcdhSharedSecret(
+          localPrivate = serverEphKp.private,
+          remotePublicBase64 = canonicalClientEph
+        )
+        val derivedKeys = LanSecureChannel.deriveSessionKeys(
+          sharedSecret = sharedSecret,
+          salt = refreshSalt,
+          domain = "TRAFFIC",
+          sessionId = newSessionId,
+          deviceId = session.deviceId,
+          businessId = session.businessId
+        )
+        newTrafficKeys = derivedKeys
+
+        // Fail closed if any derived key or IV prefix matches the obsolete session
+        if (!areTrafficKeysDisjoint(session.trafficKeys, derivedKeys)) {
+          closeSessionForReauth(session)
+          return@executeEncryptedSessionFrame reauthRequiredErrorResult(
+            500,
+            "Derived refresh traffic keys were not distinct; full authenticated handshake required"
+          )
+        }
+
+        val serverSigPayload = LanSecureChannel.buildServerRefreshSignaturePayload(
+          oldSessionId = session.sessionId,
+          newSessionId = newSessionId,
+          refreshNonce = refreshNonce,
+          serverNonce = serverNonce,
+          deviceId = session.deviceId,
+          businessId = session.businessId,
+          serverTimestamp = now,
+          sessionExpiresAtMs = newExpiresAtMs,
+          clientEphemeralPublicKey = rawClientEph,
+          serverEphemeralPublicKey = serverEphPubB64
+        )
+        val serverSignature = SyncSecurityManager.signData(serverSigPayload)
+        val clockOffsetMs = now - req.clientTimestamp
+
+        val replyDto = SessionRefreshResponseDto(
+          authorized = true,
+          authToken = newSessionId,
+          message = "Encrypted LAN v2 session refreshed with fresh ECDH traffic keys",
+          serverTimestamp = now,
+          sessionExpiresAtMs = newExpiresAtMs,
+          clockOffsetMs = clockOffsetMs,
+          refreshNonce = refreshNonce,
+          serverNonce = serverNonce,
+          serverEphemeralPublicKey = serverEphPubB64,
+          serverSignature = serverSignature
+        )
+        // Encrypt reply under the OLD session before swapping & zeroizing
+        val reply = encryptSessionReply(
+          session = session,
+          endpoint = ENDPOINT_HANDSHAKE_REFRESH,
+          plainReplyJson = moshi.adapter(SessionRefreshResponseDto::class.java).toJson(replyDto)
+        )
+
+        nonceHistory.record(refreshNonce, now)
+        ephHistory.record(canonicalClientEph, now)
+        ephHistory.record(serverEphPubB64, now)
+
+        sessions[newSessionId] = V2SessionEntry(
+          sessionId = newSessionId,
+          deviceId = session.deviceId,
+          businessId = session.businessId,
+          trafficKeys = derivedKeys,
+          expiresAtMs = newExpiresAtMs
+        )
+        installedNewSession = true
+
+        deviceMeta.computeIfAbsent(session.deviceId) { DeviceConnectionMeta() }.apply {
+          lastSeenAtMs = now
+          lastClockOffsetMs = clockOffsetMs
+          hadExpiredSession = false
+        }
+
+        // Remove and zeroize obsolete session immediately after reply encryption & swap
+        sessions.remove(session.sessionId)
+        session.zeroKeys()
+        onSyncActivity("Refreshed encrypted v2 session with fresh ECDH keys for ${session.deviceId}")
+        reply
+      } catch (_: Throwable) {
+        closeSessionForReauth(session)
+        reauthRequiredErrorResult(
+          401,
+          "Session refresh failed; old session closed and full authenticated handshake required"
+        )
+      } finally {
+        sharedSecret?.let { zeroBytes(it) }
+        refreshSalt?.let { zeroBytes(it) }
+        if (!installedNewSession) {
+          newTrafficKeys?.let { zeroSessionKeys(it) }
+        }
+      }
+    }
+  }
+
+================================================================================
+END OF HANDOFF
+================================================================================

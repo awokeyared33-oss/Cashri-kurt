@@ -30,6 +30,10 @@ class OwnerV2Session internal constructor(
   var isClosed: Boolean = false
     private set
 
+  // Serializes outbound encrypted HTTP frame exchanges per session so concurrent callers
+  // never invert C2S/S2C sequence numbers on the wire. Lock order: frameIoLock -> this.
+  internal val frameIoLock = Any()
+
   private val seenS2cFrameNonces = object : LinkedHashMap<String, Boolean>(64, 0.75f, false) {
     override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Boolean>?): Boolean =
       size > MAX_TRACKED_NONCES
@@ -88,6 +92,9 @@ sealed class OwnerV2CallResult<out T> {
     val errorCode: String? = null,
     val retryAfterSeconds: Int? = null,
     val serverTimestamp: Long? = null,
+    val rehandshakeRequired: Boolean = false,
+    val retryable: Boolean = false,
+    val pairingPreserved: Boolean = false,
   ) : OwnerV2CallResult<Nothing>()
   data class HttpApiError(
     val httpCode: Int,
@@ -135,6 +142,12 @@ class OwnerV2LanClient(
 
   @Volatile
   private var clockOffsetMs: Long = 0L
+
+  // Bounded client-side replay caches (64 items/device, 1-hour TTL) mirroring Owner's rules
+  // to reject replayed server nonces or ephemeral keys across session refreshes.
+  private val replayLock = Any()
+  private val seenServerRefreshNonces = BoundedReplayCache(MAX_SEEN_REFRESH_ITEMS, REFRESH_REPLAY_TTL_MS)
+  private val seenRefreshEphemeralKeys = BoundedReplayCache(MAX_SEEN_REFRESH_ITEMS, REFRESH_REPLAY_TTL_MS)
 
   fun adjustedClockMs(): Long = clockMs() + clockOffsetMs
 
@@ -622,9 +635,19 @@ class OwnerV2LanClient(
   }
 
   /**
-   * Proactively rotates an active encrypted session using `POST /api/v2/handshake/refresh`.
-   * Preserves pairing keys and device identity. On success, returns the rotated [OwnerV2Session]
-   * and wipes the old session's key material when replaced.
+   * Implements Owner V10 authenticated session refresh (`POST /api/v2/handshake/refresh`).
+   *
+   * Security guarantees:
+   * - Sends fresh P-256 ephemeral public key (canonical Base64.NO_WRAP X.509 DER), fresh printable-ASCII
+   *   refreshNonce, exact oldSessionId, and SHA256withECDSA signature over `V2_REFRESH_REQ|...`.
+   * - Encrypts request and decrypts response under the OLD session keys BEFORE installing the new session.
+   * - Verifies Owner's `V2_REFRESH_RES|...` SHA256withECDSA signature against the pinned Owner identity key.
+   * - Checks authorized == true, non-blank rotated authToken, matching refreshNonce, fresh serverNonce,
+   *   timestamp/expiry bounds, valid NIST P-256 server ephemeral key, non-reflection, and replay history.
+   * - Derives traffic keys with `SHA256("V2_REFRESH|oldSid|refreshNonce|serverNonce|ownerEph|cashierEph")`
+   *   and `KJ-LAN-v2|TRAFFIC|newSid|deviceId|businessId` (72 bytes OKM), requiring all 4 slices disjoint.
+   * - Zeroizes temporary sharedSecret, salt, and rejected keys in `finally`; closes old session fail-closed
+   *   on any failure while preserving pairing and pending sales.
    */
   fun refreshSession(session: OwnerV2Session): OwnerV2CallResult<OwnerV2Session> {
     if (session.isClosed) {
@@ -633,109 +656,303 @@ class OwnerV2LanClient(
         httpCode = 401,
         message = "LAN v2 session is closed.",
         errorCode = OwnerV2ErrorCodes.SESSION_EXPIRED,
+        rehandshakeRequired = true,
+        retryable = true,
+        pairingPreserved = true,
       )
     }
-    val ephKp = LanV2SecureChannel.generateEphemeralEcKeyPair()
-    val ephPubB64 = LanV2SecureChannel.encodePublicKey(ephKp.public)
-    val replyPlain = sendEncryptedFrameWithClockSkewRetry(session, ENDPOINT_HANDSHAKE_REFRESH) {
-      OwnerV2JsonCodec.encodeSessionRefreshRequest(
-        SessionRefreshRequestWireDto(
-          sessionId = session.sessionId,
-          deviceId = session.deviceId,
-          businessId = session.businessId,
-          clientTimestamp = adjustedClockMs(),
-          clientEphemeralPublicKey = ephPubB64,
-        ),
+
+    val oldSessionId = session.sessionId
+    val deviceId = session.deviceId
+    val businessId = session.businessId
+    var sharedSecret: ByteArray? = null
+    var refreshSalt: ByteArray? = null
+    var newKeys: LanV2SecureChannel.SessionKeys? = null
+    var installed = false
+
+    try {
+      val ephKp = LanV2SecureChannel.generateEphemeralEcKeyPair()
+      val ephPubB64 = LanV2SecureChannel.encodePublicKey(ephKp.public)
+      val refreshNonce = LanV2SecureChannel.generateRefreshNonce()
+      if (!LanV2SecureChannel.isValidRefreshNonce(refreshNonce)) {
+        session.close()
+        return OwnerV2CallResult.AuthOrApprovalError(
+          status = null,
+          httpCode = 401,
+          message = "Failed to generate valid refresh nonce.",
+          errorCode = OwnerV2ErrorCodes.REAUTH_REQUIRED,
+          rehandshakeRequired = true,
+          retryable = true,
+          pairingPreserved = true,
+        )
+      }
+      val clientTimestamp = adjustedClockMs()
+      val clientSigPayload = LanV2SecureChannel.buildClientRefreshSignaturePayload(
+        oldSessionId = oldSessionId,
+        refreshNonce = refreshNonce,
+        deviceId = deviceId,
+        businessId = businessId,
+        clientTimestamp = clientTimestamp,
+        clientEphemeralPublicKey = ephPubB64,
       )
-    }
-    val plain = when (replyPlain) {
-      is OwnerV2CallResult.Success -> replyPlain.value
-      is OwnerV2CallResult.AuthOrApprovalError -> return replyPlain
-      is OwnerV2CallResult.HttpApiError -> return replyPlain
-      is OwnerV2CallResult.IdentityMismatch -> return replyPlain
-      is OwnerV2CallResult.ProtocolDowngradeBlocked -> return replyPlain
-      is OwnerV2CallResult.NetworkError -> return replyPlain
-    }
-    val dto = OwnerV2JsonCodec.decodeSessionRefreshResponse(plain)
-      ?: return OwnerV2CallResult.NetworkError("Malformed decrypted session refresh response.")
-    if (!LanV2SecureChannel.areBusinessIdsEqual(session.businessId, dto.businessId) ||
-      dto.deviceId != session.deviceId
-    ) {
-      return OwnerV2CallResult.IdentityMismatch(
-        "Session refresh response identity mismatch with active Owner session.",
+      val clientSignature = try {
+        identityStore.sign(clientSigPayload)
+      } catch (_: Exception) {
+        session.close()
+        return OwnerV2CallResult.AuthOrApprovalError(
+          status = null,
+          httpCode = 401,
+          message = "Unable to sign session refresh request with device identity key.",
+          errorCode = OwnerV2ErrorCodes.REAUTH_REQUIRED,
+          rehandshakeRequired = true,
+          retryable = true,
+          pairingPreserved = true,
+        )
+      }
+
+      val requestDto = SessionRefreshRequestWireDto(
+        deviceId = deviceId,
+        businessId = businessId,
+        clientTimestamp = clientTimestamp,
+        oldSessionId = oldSessionId,
+        refreshNonce = refreshNonce,
+        clientEphemeralPublicKey = ephPubB64,
+        clientSignature = clientSignature,
       )
-    }
-    val serverEph = dto.serverEphemeralPublicKey?.takeIf { it.isNotBlank() }
-    if (serverEph == null || !LanV2SecureChannel.isValidEcPublicKeyBase64(serverEph)) {
-      // Never copy old AES-256-GCM keys or IV prefixes while resetting sequence numbers.
-      session.close()
-      diagnostics.record(
-        SyncDiagnosticStage.DEVICE_SESSION_STATE,
-        false,
-        "Session refresh rejected: missing or invalid server ephemeral key; fresh ECDH handshake required.",
+
+      // Send once under OLD session keys (do NOT retry on closed session after CLOCK_SKEW_EXCEEDED).
+      val replyPlain = sendEncryptedFrame(
+        session = session,
+        endpoint = ENDPOINT_HANDSHAKE_REFRESH,
+        plaintextJson = OwnerV2JsonCodec.encodeSessionRefreshRequest(requestDto),
       )
-      return OwnerV2CallResult.AuthOrApprovalError(
-        status = null,
-        httpCode = 401,
-        message = "Owner session refresh did not provide a valid fresh ephemeral key. Re-establishing session required.",
-        errorCode = OwnerV2ErrorCodes.SESSION_EXPIRED,
+      val plain = when (replyPlain) {
+        is OwnerV2CallResult.Success -> replyPlain.value
+        is OwnerV2CallResult.AuthOrApprovalError -> {
+          if (replyPlain.errorCode == OwnerV2ErrorCodes.CLOCK_SKEW_EXCEEDED) {
+            applyClockOffsetFromServerTimestamp(replyPlain.serverTimestamp)
+          }
+          session.close()
+          return replyPlain
+        }
+        is OwnerV2CallResult.HttpApiError -> {
+          session.close()
+          return replyPlain
+        }
+        is OwnerV2CallResult.IdentityMismatch -> {
+          session.close()
+          return replyPlain
+        }
+        is OwnerV2CallResult.ProtocolDowngradeBlocked -> {
+          session.close()
+          return replyPlain
+        }
+        is OwnerV2CallResult.NetworkError -> {
+          session.close()
+          return replyPlain
+        }
+      }
+
+      val dto = OwnerV2JsonCodec.decodeSessionRefreshResponse(plain)
+        ?: return OwnerV2CallResult.NetworkError("Malformed decrypted session refresh response.")
+
+      if (!dto.authorized) {
+        return OwnerV2CallResult.AuthOrApprovalError(
+          status = null,
+          httpCode = 401,
+          message = dto.message.ifBlank { "Owner denied session refresh; full handshake required." },
+          errorCode = OwnerV2ErrorCodes.REAUTH_REQUIRED,
+          rehandshakeRequired = true,
+          retryable = true,
+          pairingPreserved = true,
+        )
+      }
+
+      val newSessionId = dto.authToken.trim()
+      if (newSessionId.isEmpty() || newSessionId == oldSessionId) {
+        diagnostics.record(
+          SyncDiagnosticStage.DEVICE_SESSION_STATE,
+          false,
+          "Session refresh rejected: missing or unrotated authToken; fresh ECDH handshake required.",
+        )
+        return OwnerV2CallResult.AuthOrApprovalError(
+          status = null,
+          httpCode = 401,
+          message = "Owner session refresh did not provide a rotated authToken. Re-establishing session required.",
+          errorCode = OwnerV2ErrorCodes.REAUTH_REQUIRED,
+          rehandshakeRequired = true,
+          retryable = true,
+          pairingPreserved = true,
+        )
+      }
+
+      val echoedRefreshNonce = dto.refreshNonce.trim()
+      if (!LanV2SecureChannel.isValidRefreshNonce(echoedRefreshNonce) || echoedRefreshNonce != refreshNonce) {
+        return OwnerV2CallResult.IdentityMismatch(
+          "Session refresh response refreshNonce mismatch.",
+        )
+      }
+
+      val serverNonce = dto.serverNonce.trim()
+      if (!LanV2SecureChannel.isValidRefreshNonce(serverNonce) || serverNonce == refreshNonce) {
+        return OwnerV2CallResult.IdentityMismatch(
+          "Session refresh response missing or invalid serverNonce.",
+        )
+      }
+
+      val nowForCheck = adjustedClockMs()
+      if (dto.serverTimestamp <= 0L || abs(nowForCheck - dto.serverTimestamp) > LanV2SecureChannel.MAX_TIMESTAMP_SKEW_MS) {
+        return OwnerV2CallResult.IdentityMismatch(
+          "Session refresh response serverTimestamp invalid or outside ±5 minute skew window.",
+        )
+      }
+      if (dto.sessionExpiresAtMs <= dto.serverTimestamp || dto.sessionExpiresAtMs <= nowForCheck) {
+        return OwnerV2CallResult.IdentityMismatch(
+          "Session refresh response expiry timestamp is invalid or already expired.",
+        )
+      }
+
+      val rawServerEph = dto.serverEphemeralPublicKey.trim()
+      val canonicalServerEph = try {
+        val decoded = LanV2SecureChannel.decodeEcPublicKey(rawServerEph)
+        LanV2SecureChannel.encodePublicKey(decoded)
+      } catch (_: Exception) {
+        diagnostics.record(
+          SyncDiagnosticStage.DEVICE_SESSION_STATE,
+          false,
+          "Session refresh rejected: missing or invalid server ephemeral P-256 key; fresh ECDH handshake required.",
+        )
+        return OwnerV2CallResult.AuthOrApprovalError(
+          status = null,
+          httpCode = 401,
+          message = "Owner session refresh did not provide a valid fresh P-256 ephemeral key. Re-establishing session required.",
+          errorCode = OwnerV2ErrorCodes.SESSION_EXPIRED,
+          rehandshakeRequired = true,
+          retryable = true,
+          pairingPreserved = true,
+        )
+      }
+
+      if (LanV2SecureChannel.arePublicKeysEqual(canonicalServerEph, ephPubB64)) {
+        return OwnerV2CallResult.AuthOrApprovalError(
+          status = null,
+          httpCode = 401,
+          message = "Owner session refresh reflected the client ephemeral key. Re-establishing session required.",
+          errorCode = OwnerV2ErrorCodes.SESSION_EXPIRED,
+          rehandshakeRequired = true,
+          retryable = true,
+          pairingPreserved = true,
+        )
+      }
+
+      if (dto.serverSignature.isBlank()) {
+        return OwnerV2CallResult.IdentityMismatch(
+          "Session refresh response missing Owner ECDSA signature.",
+        )
+      }
+      val serverSigPayload = LanV2SecureChannel.buildServerRefreshSignaturePayload(
+        oldSessionId = oldSessionId,
+        newSessionId = newSessionId,
+        refreshNonce = refreshNonce,
+        serverNonce = serverNonce,
+        deviceId = deviceId,
+        businessId = businessId,
+        serverTimestamp = dto.serverTimestamp,
+        sessionExpiresAtMs = dto.sessionExpiresAtMs,
+        clientEphemeralPublicKey = ephPubB64,
+        serverEphemeralPublicKey = rawServerEph,
       )
-    }
-    val sharedSecret = try {
-      LanV2SecureChannel.computeEcdhSharedSecret(ephKp.private, serverEph)
-    } catch (_: Exception) {
-      session.close()
-      return OwnerV2CallResult.IdentityMismatch("Invalid Owner ephemeral key in session refresh.")
-    }
-    val newKeys = try {
-      val salt = LanV2SecureChannel.computeChallengeSalt(
-        challengeNonce = session.sessionId,
-        ownerEphemeralPublicKeyB64 = serverEph,
+      if (!LanV2SecureChannel.verifySignature(serverSigPayload, dto.serverSignature, session.trustedOwnerPublicKey)) {
+        return OwnerV2CallResult.IdentityMismatch(
+          "Session refresh Owner ECDSA signature verification failed.",
+        )
+      }
+
+      synchronized(replayLock) {
+        val replayCheckNow = clockMs()
+        if (seenServerRefreshNonces.contains(serverNonce, replayCheckNow) ||
+          seenRefreshEphemeralKeys.contains(canonicalServerEph, replayCheckNow)
+        ) {
+          return OwnerV2CallResult.AuthOrApprovalError(
+            status = null,
+            httpCode = 401,
+            message = "Replayed server refresh nonce or ephemeral key detected; full handshake required.",
+            errorCode = OwnerV2ErrorCodes.REFRESH_REPLAY_DETECTED,
+            rehandshakeRequired = true,
+            retryable = true,
+            pairingPreserved = true,
+          )
+        }
+      }
+
+      sharedSecret = try {
+        LanV2SecureChannel.computeEcdhSharedSecret(ephKp.private, canonicalServerEph)
+      } catch (_: Exception) {
+        return OwnerV2CallResult.IdentityMismatch("Invalid Owner ephemeral key in session refresh.")
+      }
+      refreshSalt = LanV2SecureChannel.computeRefreshSalt(
+        oldSessionId = oldSessionId,
+        refreshNonce = refreshNonce,
+        serverNonce = serverNonce,
+        ownerEphemeralPublicKeyB64 = canonicalServerEph,
         cashierEphemeralPublicKeyB64 = ephPubB64,
       )
-      LanV2SecureChannel.deriveSessionKeys(
+      val derivedKeys = LanV2SecureChannel.deriveSessionKeys(
         sharedSecret = sharedSecret,
-        salt = salt,
+        salt = refreshSalt,
         domain = "TRAFFIC",
-        sessionId = dto.sessionId,
-        deviceId = session.deviceId,
-        businessId = session.businessId,
+        sessionId = newSessionId,
+        deviceId = deviceId,
+        businessId = businessId,
       )
-    } finally {
-      sharedSecret.fill(0)
-    }
-    // Fail closed if derived key or IV prefix material ever matches the previous session.
-    if (newKeys.c2sKeyBytes.contentEquals(session.trafficKeys.c2sKeyBytes) ||
-      newKeys.s2cKeyBytes.contentEquals(session.trafficKeys.s2cKeyBytes) ||
-      newKeys.c2sIvPrefix4.contentEquals(session.trafficKeys.c2sIvPrefix4) ||
-      newKeys.s2cIvPrefix4.contentEquals(session.trafficKeys.s2cIvPrefix4)
-    ) {
-      newKeys.wipe()
+      newKeys = derivedKeys
+
+      // Exact Owner disjointness check: ALL four slices must differ from obsolete session.
+      if (!LanV2SecureChannel.areTrafficKeysDisjoint(session.trafficKeys, derivedKeys)) {
+        return OwnerV2CallResult.AuthOrApprovalError(
+          status = null,
+          httpCode = 401,
+          message = "Session refresh failed to rotate all traffic keys and IV prefixes. Re-establishing session required.",
+          errorCode = OwnerV2ErrorCodes.REAUTH_REQUIRED,
+          rehandshakeRequired = true,
+          retryable = true,
+          pairingPreserved = true,
+        )
+      }
+
+      synchronized(replayLock) {
+        val recordNow = clockMs()
+        seenServerRefreshNonces.record(serverNonce, recordNow)
+        seenRefreshEphemeralKeys.record(canonicalServerEph, recordNow)
+        seenRefreshEphemeralKeys.record(ephPubB64, recordNow)
+      }
+      applyClockOffsetFromServerTimestamp(dto.serverTimestamp)
+
+      val refreshedSession = OwnerV2Session(
+        sessionId = newSessionId,
+        deviceId = deviceId,
+        businessId = businessId,
+        host = session.host,
+        port = session.port,
+        trustedOwnerPublicKey = session.trustedOwnerPublicKey,
+        trafficKeys = derivedKeys,
+        nextC2sSeq = 1L, // corresponds to lastC2sSeq = 0L
+        expectedS2cSeq = 1L, // corresponds to nextS2cSeq = 1L
+        expiresAtEpochMs = dto.sessionExpiresAtMs,
+        refreshRecommended = false,
+      )
+      installed = true
+      // Wipe obsolete session only after new session is fully authenticated and built.
       session.close()
-      return OwnerV2CallResult.AuthOrApprovalError(
-        status = null,
-        httpCode = 401,
-        message = "Session refresh failed to rotate cryptographic keys. Re-establishing session required.",
-        errorCode = OwnerV2ErrorCodes.SESSION_EXPIRED,
-      )
+      return OwnerV2CallResult.Success(refreshedSession)
+    } finally {
+      sharedSecret?.fill(0)
+      refreshSalt?.fill(0)
+      if (!installed) {
+        newKeys?.wipe()
+        session.close()
+      }
     }
-    val refreshedSession = OwnerV2Session(
-      sessionId = dto.sessionId,
-      deviceId = session.deviceId,
-      businessId = session.businessId,
-      host = session.host,
-      port = session.port,
-      trustedOwnerPublicKey = session.trustedOwnerPublicKey,
-      trafficKeys = newKeys,
-      nextC2sSeq = 1L,
-      expectedS2cSeq = 1L,
-      expiresAtEpochMs = dto.sessionExpiresAtMs.takeIf { it > 0L }
-        ?: (adjustedClockMs() + LanV2SecureChannel.SESSION_TTL_MS),
-      refreshRecommended = dto.refreshRecommended,
-    )
-    // Wipe old session material securely once replacement session is built.
-    session.close()
-    return OwnerV2CallResult.Success(refreshedSession)
   }
 
   /**
@@ -1203,6 +1420,8 @@ class OwnerV2LanClient(
   ): OwnerV2CallResult<String> {
     val first = sendEncryptedFrame(session, endpoint, plaintextBuilder())
     if (first is OwnerV2CallResult.AuthOrApprovalError &&
+      !first.rehandshakeRequired &&
+      !session.isClosed &&
       first.httpCode == 401 &&
       first.errorCode == OwnerV2ErrorCodes.CLOCK_SKEW_EXCEEDED &&
       applyClockOffsetFromServerTimestamp(first.serverTimestamp)
@@ -1221,6 +1440,14 @@ class OwnerV2LanClient(
     session: OwnerV2Session,
     endpoint: String,
     plaintextJson: String,
+  ): OwnerV2CallResult<String> = synchronized(session.frameIoLock) {
+    sendEncryptedFrameLocked(session, endpoint, plaintextJson)
+  }
+
+  private fun sendEncryptedFrameLocked(
+    session: OwnerV2Session,
+    endpoint: String,
+    plaintextJson: String,
   ): OwnerV2CallResult<String> {
     val frame = synchronized(session) {
       if (session.isClosed) {
@@ -1229,6 +1456,9 @@ class OwnerV2LanClient(
           httpCode = 401,
           message = "LAN v2 session is closed.",
           errorCode = OwnerV2ErrorCodes.SESSION_EXPIRED,
+          rehandshakeRequired = true,
+          retryable = true,
+          pairingPreserved = true,
         )
       }
       val seq = session.nextC2sSeq
@@ -1275,6 +1505,28 @@ class OwnerV2LanClient(
       val apiErr = OwnerV2JsonCodec.decodeApiError(httpRes.body)
       val msg = apiErr?.message ?: "Encrypted request to $endpoint failed (${httpRes.code})."
       val retryAfter = httpRes.retryAfterSeconds ?: apiErr?.retryAfterSeconds
+      val isReauth = apiErr != null && (
+        apiErr.rehandshakeRequired ||
+          apiErr.code == OwnerV2ErrorCodes.REAUTH_REQUIRED ||
+          apiErr.code == OwnerV2ErrorCodes.REFRESH_REPLAY_DETECTED
+        )
+      if (isReauth) {
+        if (apiErr.code == OwnerV2ErrorCodes.CLOCK_SKEW_EXCEEDED) {
+          applyClockOffsetFromServerTimestamp(apiErr.serverTimestamp)
+        }
+        session.close()
+        return OwnerV2CallResult.AuthOrApprovalError(
+          status = null,
+          httpCode = httpRes.code,
+          message = "HTTP ${httpRes.code}: $msg",
+          errorCode = apiErr.code,
+          retryAfterSeconds = retryAfter,
+          serverTimestamp = apiErr.serverTimestamp,
+          rehandshakeRequired = true,
+          retryable = apiErr.retryable,
+          pairingPreserved = apiErr.pairingPreserved,
+        )
+      }
       return when (httpRes.code) {
         401, 403 -> OwnerV2CallResult.AuthOrApprovalError(
           status = classifyHandshakeOrSessionAuthStatus(msg),
@@ -1283,6 +1535,9 @@ class OwnerV2LanClient(
           errorCode = apiErr?.code,
           retryAfterSeconds = retryAfter,
           serverTimestamp = apiErr?.serverTimestamp,
+          rehandshakeRequired = apiErr?.rehandshakeRequired ?: false,
+          retryable = apiErr?.retryable ?: false,
+          pairingPreserved = apiErr?.pairingPreserved ?: false,
         )
         404, 405, 501 -> OwnerV2CallResult.HttpApiError(
           httpCode = httpRes.code,
@@ -1622,6 +1877,42 @@ class OwnerV2LanClient(
     private const val STREAM_BUFFER_BYTES = 8 * 1024
     private const val MAX_HEADER_COUNT = 128
     private const val MAX_CHUNK_COUNT = 4096
+    private const val MAX_SEEN_REFRESH_ITEMS = 64
+    private const val REFRESH_REPLAY_TTL_MS = 60L * 60L * 1000L
+  }
+
+  private class BoundedReplayCache(
+    private val maxSize: Int,
+    private val ttlMs: Long,
+  ) {
+    private val entries = LinkedHashMap<String, Long>(maxSize, 0.75f, false)
+
+    private fun prune(nowMs: Long) {
+      val iter = entries.entries.iterator()
+      while (iter.hasNext()) {
+        val e = iter.next()
+        if (nowMs - e.value > ttlMs) iter.remove()
+      }
+      while (entries.size > maxSize) {
+        val firstKey = entries.entries.firstOrNull()?.key ?: break
+        entries.remove(firstKey)
+      }
+    }
+
+    fun contains(value: String, nowMs: Long): Boolean {
+      prune(nowMs)
+      return entries.containsKey(value)
+    }
+
+    fun record(value: String, nowMs: Long) {
+      prune(nowMs)
+      entries.remove(value)
+      entries[value] = nowMs
+      while (entries.size > maxSize) {
+        val firstKey = entries.entries.firstOrNull()?.key ?: break
+        entries.remove(firstKey)
+      }
+    }
   }
 }
 

@@ -27,6 +27,8 @@ object OwnerV2RejectionReasons {
 object OwnerV2ErrorCodes {
   const val CLOCK_SKEW_EXCEEDED = "CLOCK_SKEW_EXCEEDED"
   const val SESSION_EXPIRED = "SESSION_EXPIRED"
+  const val REAUTH_REQUIRED = "REAUTH_REQUIRED"
+  const val REFRESH_REPLAY_DETECTED = "REFRESH_REPLAY_DETECTED"
   const val CHALLENGE_INVALID = "CHALLENGE_INVALID"
   const val CHALLENGE_EXPIRED = "CHALLENGE_EXPIRED"
   const val RECOVERY_IN_PROGRESS = "RECOVERY_IN_PROGRESS"
@@ -41,6 +43,9 @@ data class OwnerV2ApiError(
   val message: String?,
   val serverTimestamp: Long? = null,
   val retryAfterSeconds: Int? = null,
+  val rehandshakeRequired: Boolean = false,
+  val retryable: Boolean = false,
+  val pairingPreserved: Boolean = false,
 )
 
 enum class OwnerV2DeviceStatus {
@@ -134,21 +139,26 @@ data class AuthChallengeVerifyResponseDto(
 )
 
 data class SessionRefreshRequestWireDto(
-  val sessionId: String,
   val deviceId: String,
   val businessId: String,
   val clientTimestamp: Long,
-  val clientEphemeralPublicKey: String? = null,
+  val oldSessionId: String = "",
+  val refreshNonce: String = "",
+  val clientEphemeralPublicKey: String = "",
+  val clientSignature: String = "",
 )
 
 data class SessionRefreshResponseWireDto(
-  val sessionId: String,
-  val deviceId: String,
-  val businessId: String,
-  val sessionExpiresAtMs: Long,
-  val refreshRecommended: Boolean = false,
+  val authorized: Boolean,
+  val authToken: String = "",
+  val message: String,
   val serverTimestamp: Long = 0L,
-  val serverEphemeralPublicKey: String? = null,
+  val sessionExpiresAtMs: Long = 0L,
+  val clockOffsetMs: Long = 0L,
+  val refreshNonce: String = "",
+  val serverNonce: String = "",
+  val serverEphemeralPublicKey: String = "",
+  val serverSignature: String = "",
 )
 
 data class SyncStateRequestWireDto(
@@ -503,35 +513,34 @@ object OwnerV2JsonCodec {
   }.getOrNull()
 
   fun encodeSessionRefreshRequest(req: SessionRefreshRequestWireDto): String = JSONObject().apply {
-    put("sessionId", req.sessionId)
     put("deviceId", req.deviceId)
     put("businessId", req.businessId)
     put("clientTimestamp", req.clientTimestamp)
-    if (!req.clientEphemeralPublicKey.isNullOrBlank()) {
-      put("clientEphemeralPublicKey", req.clientEphemeralPublicKey)
-    }
+    put("oldSessionId", req.oldSessionId)
+    put("refreshNonce", req.refreshNonce)
+    put("clientEphemeralPublicKey", req.clientEphemeralPublicKey)
+    put("clientSignature", req.clientSignature)
   }.toString()
 
   fun decodeSessionRefreshResponse(json: String): SessionRefreshResponseWireDto? = runCatching {
     val o = JSONObject(json)
-    val sessionId = o.optString("sessionId", "").trim()
-      .ifBlank { o.optString("authToken", "").trim() }
-    val businessId = o.optString("businessId", "").trim()
-    val deviceId = o.optString("deviceId", "").trim()
-    if (sessionId.isEmpty() || businessId.isEmpty() || deviceId.isEmpty()) return@runCatching null
-    val expiresAt = if (o.has("sessionExpiresAtMs") && !o.isNull("sessionExpiresAtMs")) {
-      o.optLong("sessionExpiresAtMs", 0L)
-    } else {
-      o.optLong("expiresAtMs", 0L)
+    if (!o.has("authorized") || o.isNull("authorized") || o.get("authorized") !is Boolean) {
+      return@runCatching null
+    }
+    if (!o.has("message") || o.isNull("message") || o.get("message") !is String) {
+      return@runCatching null
     }
     SessionRefreshResponseWireDto(
-      sessionId = sessionId,
-      deviceId = deviceId,
-      businessId = businessId,
-      sessionExpiresAtMs = expiresAt.coerceAtLeast(0L),
-      refreshRecommended = o.optBoolean("refreshRecommended", false),
-      serverTimestamp = o.optLong("serverTimestamp", 0L).coerceAtLeast(0L),
-      serverEphemeralPublicKey = o.optNullableString("serverEphemeralPublicKey"),
+      authorized = o.getBoolean("authorized"),
+      authToken = if (o.has("authToken") && !o.isNull("authToken")) o.getString("authToken") else "",
+      message = o.getString("message"),
+      serverTimestamp = if (o.has("serverTimestamp") && !o.isNull("serverTimestamp")) o.getLong("serverTimestamp") else 0L,
+      sessionExpiresAtMs = if (o.has("sessionExpiresAtMs") && !o.isNull("sessionExpiresAtMs")) o.getLong("sessionExpiresAtMs") else 0L,
+      clockOffsetMs = if (o.has("clockOffsetMs") && !o.isNull("clockOffsetMs")) o.getLong("clockOffsetMs") else 0L,
+      refreshNonce = if (o.has("refreshNonce") && !o.isNull("refreshNonce")) o.getString("refreshNonce") else "",
+      serverNonce = if (o.has("serverNonce") && !o.isNull("serverNonce")) o.getString("serverNonce") else "",
+      serverEphemeralPublicKey = if (o.has("serverEphemeralPublicKey") && !o.isNull("serverEphemeralPublicKey")) o.getString("serverEphemeralPublicKey") else "",
+      serverSignature = if (o.has("serverSignature") && !o.isNull("serverSignature")) o.getString("serverSignature") else "",
     )
   }.getOrNull()
 
@@ -1031,7 +1040,14 @@ object OwnerV2JsonCodec {
     } else {
       null
     }
-    if (code == null && msg == null && serverTimestamp == null && retryAfterSeconds == null) {
+    val rehandshakeRequired = o.has("rehandshakeRequired") && !o.isNull("rehandshakeRequired") &&
+      o.optBoolean("rehandshakeRequired", false)
+    val retryable = o.has("retryable") && !o.isNull("retryable") &&
+      o.optBoolean("retryable", false)
+    val pairingPreserved = o.has("pairingPreserved") && !o.isNull("pairingPreserved") &&
+      o.optBoolean("pairingPreserved", false)
+    val hasAnyReauthFlag = o.has("rehandshakeRequired") || o.has("retryable") || o.has("pairingPreserved")
+    if (code == null && msg == null && serverTimestamp == null && retryAfterSeconds == null && !hasAnyReauthFlag) {
       return@runCatching null
     }
     OwnerV2ApiError(
@@ -1039,6 +1055,9 @@ object OwnerV2JsonCodec {
       message = msg,
       serverTimestamp = serverTimestamp,
       retryAfterSeconds = retryAfterSeconds,
+      rehandshakeRequired = rehandshakeRequired,
+      retryable = retryable,
+      pairingPreserved = pairingPreserved,
     )
   }.getOrNull()
 

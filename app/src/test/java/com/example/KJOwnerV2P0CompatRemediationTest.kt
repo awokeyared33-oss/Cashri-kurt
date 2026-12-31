@@ -859,17 +859,52 @@ class KJOwnerV2P0CompatRemediationTest {
     val newServerEphB64 = LanV2SecureChannel.encodePublicKey(newServerEphKp.public)
     val expectedNewExp = fakeNowMs + 900_000L
 
+    val idStoreRef = AtomicReference<InMemoryOwnerV2IdentityStore>()
     val (server, thread) = startMockServer { path, body, sock ->
       val (env, plain) = decryptIncoming(body, sKeysRef.get(), path)
       val req = JSONObject(plain)
+      val oldSid = req.getString("oldSessionId")
+      val rNonce = req.getString("refreshNonce")
+      val reqDevId = req.getString("deviceId")
+      val reqBizId = req.getString("businessId")
+      val reqTs = req.getLong("clientTimestamp")
+      val clientEph = req.getString("clientEphemeralPublicKey")
+      val clientSig = req.getString("clientSignature")
+      assertTrue(
+        LanV2SecureChannel.verifySignature(
+          LanV2SecureChannel.buildClientRefreshSignaturePayload(oldSid, rNonce, reqDevId, reqBizId, reqTs, clientEph),
+          clientSig,
+          idStoreRef.get().getDevicePublicKeyBase64(),
+        ),
+      )
+      val serverNonce = LanV2SecureChannel.generateRefreshNonce()
+      val newSid = "sess_v2_rotated_2"
+      val serverSig = LanV2SecureChannel.signWithKey(
+        ownerKp.private,
+        LanV2SecureChannel.buildServerRefreshSignaturePayload(
+          oldSessionId = oldSid,
+          newSessionId = newSid,
+          refreshNonce = rNonce,
+          serverNonce = serverNonce,
+          deviceId = reqDevId,
+          businessId = reqBizId,
+          serverTimestamp = fakeNowMs,
+          sessionExpiresAtMs = expectedNewExp,
+          clientEphemeralPublicKey = clientEph,
+          serverEphemeralPublicKey = newServerEphB64,
+        ),
+      )
       val resp = JSONObject().apply {
-        put("businessId", bizId)
-        put("deviceId", req.getString("deviceId"))
-        put("sessionId", "sess_rotated_2")
-        put("sessionExpiresAtMs", expectedNewExp)
-        put("refreshRecommended", false)
-        put("serverEphemeralPublicKey", newServerEphB64)
+        put("authorized", true)
+        put("authToken", newSid)
+        put("message", "Encrypted LAN v2 session refreshed with fresh ECDH traffic keys")
         put("serverTimestamp", fakeNowMs)
+        put("sessionExpiresAtMs", expectedNewExp)
+        put("clockOffsetMs", fakeNowMs - reqTs)
+        put("refreshNonce", rNonce)
+        put("serverNonce", serverNonce)
+        put("serverEphemeralPublicKey", newServerEphB64)
+        put("serverSignature", serverSig)
       }.toString()
       writeEncryptedReply(sock, sKeysRef.get(), env.sessionId, env.deviceId, bizId, path, 1L, resp)
     }
@@ -885,12 +920,15 @@ class KJOwnerV2P0CompatRemediationTest {
       sKeysRef.set(serverKeys)
       assertTrue(oldSession.shouldRefresh(fakeNowMs))
       val idStore = buildIdentityStore("127.0.0.1", server.localPort, ownerPkB64)
+      idStoreRef.set(idStore)
       val client = OwnerV2LanClient(idStore, clockMs = { fakeNowMs })
       val res = client.refreshSession(oldSession)
       assertTrue("Expected Success, got $res", res is OwnerV2CallResult.Success)
       val rotated = (res as OwnerV2CallResult.Success).value
-      assertEquals("sess_rotated_2", rotated.sessionId)
+      assertEquals("sess_v2_rotated_2", rotated.sessionId)
       assertEquals(expectedNewExp, rotated.expiresAtEpochMs)
+      assertEquals(1L, rotated.nextC2sSeq)
+      assertEquals(1L, rotated.expectedS2cSeq)
       assertFalse(rotated.refreshRecommended)
       assertTrue("Old session must be closed and wiped", oldSession.isClosed)
       assertEquals(OwnerV2DeviceStatus.APPROVED, idStore.loadConfig().deviceStatus)

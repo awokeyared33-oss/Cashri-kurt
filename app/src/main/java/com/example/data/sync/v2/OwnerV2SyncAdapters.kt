@@ -326,6 +326,7 @@ class LanV2OwnerSyncTransport(
   override val unavailableReason: String? = null
 
   private val scopedLock = Any()
+  private val refreshLock = Any()
   @Volatile
   private var inScopedSync: Boolean = false
   private var scopedSession: OwnerV2Session? = null
@@ -377,36 +378,47 @@ class LanV2OwnerSyncTransport(
     } ?: return null
 
     // Proactively refresh before expiry or when Owner recommended rotation.
+    // Serialize refreshes under refreshLock so concurrent callers never race on the same session.
     if (candidate.shouldRefresh(now)) {
-      return when (val refreshed = client.refreshSession(candidate)) {
-        is OwnerV2CallResult.Success -> {
-          diagnostics.record(
-            SyncDiagnosticStage.DEVICE_SESSION_STATE,
-            true,
-            "Proactively rotated LAN v2 session before expiry.",
-          )
-          synchronized(scopedLock) {
-            if (inScopedSync) {
-              scopedSession = refreshed.value
-              refreshed.value
-            } else {
-              refreshed.value.close()
-              null
+      return synchronized(refreshLock) {
+        val latest = synchronized(scopedLock) {
+          if (!inScopedSync) null else scopedSession
+        }
+        if (latest != null && latest !== candidate && !latest.isClosed && !latest.shouldRefresh(client.adjustedClockMs())) {
+          return@synchronized latest
+        }
+        val toRefresh = latest?.takeIf { !it.isClosed } ?: candidate
+        if (toRefresh.isClosed) return@synchronized null
+        when (val refreshed = client.refreshSession(toRefresh)) {
+          is OwnerV2CallResult.Success -> {
+            diagnostics.record(
+              SyncDiagnosticStage.DEVICE_SESSION_STATE,
+              true,
+              "Proactively rotated LAN v2 session with fresh ECDH keys before expiry.",
+            )
+            synchronized(scopedLock) {
+              if (inScopedSync) {
+                scopedSession = refreshed.value
+                refreshed.value
+              } else {
+                refreshed.value.close()
+                null
+              }
             }
           }
-        }
-        else -> {
-          // Close old session safely; caller falls back to fresh handshake without clearing pairing.
-          diagnostics.record(
-            SyncDiagnosticStage.DEVICE_SESSION_STATE,
-            false,
-            "Session refresh failed; falling back to fresh LAN v2 handshake.",
-          )
-          synchronized(scopedLock) {
-            if (scopedSession === candidate) scopedSession = null
+          else -> {
+            // Close old session safely; caller falls back to fresh handshake without clearing pairing.
+            diagnostics.record(
+              SyncDiagnosticStage.DEVICE_SESSION_STATE,
+              false,
+              "Session refresh failed; falling back to fresh LAN v2 handshake.",
+            )
+            synchronized(scopedLock) {
+              if (scopedSession === toRefresh) scopedSession = null
+            }
+            toRefresh.close()
+            null
           }
-          candidate.close()
-          null
         }
       }
     }
@@ -664,9 +676,13 @@ class LanV2OwnerSyncTransport(
   )
 
   private fun isRetryableSessionExpired(err: OwnerV2CallResult.AuthOrApprovalError): Boolean =
-    err.httpCode == 401 &&
-      err.status == null &&
-      (err.errorCode == null || err.errorCode == OwnerV2ErrorCodes.SESSION_EXPIRED)
+    err.status == null && (
+      err.rehandshakeRequired ||
+        err.errorCode == OwnerV2ErrorCodes.REAUTH_REQUIRED ||
+        err.errorCode == OwnerV2ErrorCodes.REFRESH_REPLAY_DETECTED ||
+        (err.httpCode == 401 &&
+          (err.errorCode == null || err.errorCode == OwnerV2ErrorCodes.SESSION_EXPIRED))
+      )
 
   private sealed class SplitOutcome {
     data object Continue : SplitOutcome()
@@ -974,15 +990,22 @@ class LanV2OwnerSyncTransport(
           }
           // Proactively rotate session if sync/state recommended refresh.
           if (session.shouldRefresh(client.adjustedClockMs())) {
-            val rotated = client.refreshSession(session)
+            val rotated = synchronized(refreshLock) {
+              if (session.isClosed) null else client.refreshSession(session)
+            }
             if (rotated is OwnerV2CallResult.Success) {
               session = rotated.value
-              synchronized(scopedLock) {
-                if (inScopedSync) scopedSession = rotated.value
+              val stored = synchronized(scopedLock) {
+                if (inScopedSync) {
+                  scopedSession = rotated.value
+                  true
+                } else {
+                  false
+                }
               }
-              ownsSession = synchronized(scopedLock) { scopedSession !== session }
+              ownsSession = !stored
             } else {
-              // Refresh failed (e.g. missing/invalid ephemeral key); never reuse old session.
+              // Refresh failed; never reuse old session. Fall back to fresh authenticated handshake.
               if (!ownsSession) closeScopedSession() else session.close()
               val (fresh, freshErr) = acquireSessionWithDiscovery(cfg)
               if (fresh == null) {

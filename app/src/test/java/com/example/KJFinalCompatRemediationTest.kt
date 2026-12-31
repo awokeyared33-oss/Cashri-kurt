@@ -471,18 +471,53 @@ class KJFinalCompatRemediationTest {
 
     val (server, thread) = startMockServer { path, body, sock ->
       val keys = serverKeysRef.get()
-      val (env, _) = decryptIncoming(body, keys, path)
+      val (env, plain) = decryptIncoming(body, keys, path)
+      val req = JSONObject(plain)
+      val oldSid = req.optString("oldSessionId", env.sessionId)
+      val rNonce = req.optString("refreshNonce", "")
+      val clientEph = req.optString("clientEphemeralPublicKey", "")
+      val clientTs = req.optLong("clientTimestamp", fakeNowMs)
+      val newSid = "sess_v2_new_${s2cSeq.incrementAndGet()}"
+      val serverNonce = LanV2SecureChannel.generateRefreshNonce()
+      val expMs = fakeNowMs + LanV2SecureChannel.SESSION_TTL_MS
+      val serverEph = when (replyEphMode.get()) {
+        "BLANK" -> "   "
+        "INVALID" -> "not-a-valid-ec-key"
+        "VALID" -> LanV2SecureChannel.encodePublicKey(LanV2SecureChannel.generateEphemeralEcKeyPair().public)
+        else -> ""
+      }
+      val sig = if (replyEphMode.get() == "VALID") {
+        LanV2SecureChannel.signWithKey(
+          ownerKp.private,
+          LanV2SecureChannel.buildServerRefreshSignaturePayload(
+            oldSessionId = oldSid,
+            newSessionId = newSid,
+            refreshNonce = rNonce,
+            serverNonce = serverNonce,
+            deviceId = deviceId,
+            businessId = bizId,
+            serverTimestamp = fakeNowMs,
+            sessionExpiresAtMs = expMs,
+            clientEphemeralPublicKey = clientEph,
+            serverEphemeralPublicKey = serverEph,
+          ),
+        )
+      } else {
+        ""
+      }
       val resp = JSONObject().apply {
-        put("sessionId", "sess_new_${s2cSeq.get()}")
-        put("businessId", bizId)
-        put("deviceId", deviceId)
-        put("sessionExpiresAtMs", fakeNowMs + 600_000L)
-        put("refreshRecommended", false)
-        when (replyEphMode.get()) {
-          "BLANK" -> put("serverEphemeralPublicKey", "   ")
-          "INVALID" -> put("serverEphemeralPublicKey", "not-a-valid-ec-key")
-          "VALID" -> put("serverEphemeralPublicKey", LanV2SecureChannel.encodePublicKey(LanV2SecureChannel.generateEphemeralEcKeyPair().public))
+        put("authorized", true)
+        put("authToken", newSid)
+        put("message", "Encrypted LAN v2 session refreshed with fresh ECDH traffic keys")
+        put("serverTimestamp", fakeNowMs)
+        put("sessionExpiresAtMs", expMs)
+        put("clockOffsetMs", fakeNowMs - clientTs)
+        put("refreshNonce", rNonce)
+        put("serverNonce", serverNonce)
+        if (replyEphMode.get() != "MISSING") {
+          put("serverEphemeralPublicKey", serverEph)
         }
+        put("serverSignature", sig)
       }.toString()
       writeEncryptedReply(sock, keys, env.sessionId, env.deviceId, bizId, path, 1L, resp)
     }

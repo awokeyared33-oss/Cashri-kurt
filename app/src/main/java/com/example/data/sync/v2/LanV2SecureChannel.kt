@@ -52,6 +52,9 @@ object LanV2SecureChannel {
   const val CHALLENGE_TTL_MS = 60_000L
   const val SESSION_TTL_MS = 15L * 60L * 1000L
   const val SESSION_REFRESH_BUFFER_MS = 2L * 60L * 1000L
+  const val SESSION_REFRESH_RECOMMEND_WINDOW_MS = 3L * 60L * 1000L
+  const val REFRESH_NONCE_MIN_LEN = 16
+  const val REFRESH_NONCE_MAX_LEN = 128
   const val MAX_TIMESTAMP_SKEW_MS = 5L * 60L * 1000L
   const val MAX_CLOCK_OFFSET_MS = 365L * 24L * 60L * 60L * 1000L
 
@@ -204,6 +207,7 @@ object LanV2SecureChannel {
 
   fun verifySignature(data: ByteArray, signatureBase64: String, publicKeyBase64: String): Boolean =
     try {
+      if (signatureBase64.isBlank()) return false
       val publicKey = decodeEcPublicKey(publicKeyBase64)
       val sigBytes = Base64.decode(signatureBase64, Base64.NO_WRAP)
       val verifier = Signature.getInstance(SIGN_ALGORITHM)
@@ -220,6 +224,18 @@ object LanV2SecureChannel {
     return Base64.encodeToString(bytes, Base64.NO_WRAP)
   }
 
+  /** Generates a fresh 24-byte SecureRandom nonce encoded with standard Base64.NO_WRAP (matches Owner). */
+  fun generateRefreshNonce(): String {
+    val bytes = ByteArray(24)
+    secureRandom.nextBytes(bytes)
+    return Base64.encodeToString(bytes, Base64.NO_WRAP)
+  }
+
+  /** Exact Owner `isValidRefreshNonce` format validation: len 16..128, ASCII 0x21..0x7E, no '|'. */
+  fun isValidRefreshNonce(nonce: String): Boolean =
+    nonce.length in REFRESH_NONCE_MIN_LEN..REFRESH_NONCE_MAX_LEN &&
+      nonce.all { it.code in 0x21..0x7E && it != '|' }
+
   fun computeChallengeSalt(
     challengeNonce: String,
     ownerEphemeralPublicKeyB64: String,
@@ -229,6 +245,30 @@ object LanV2SecureChannel {
       .toByteArray(Charsets.UTF_8)
     return MessageDigest.getInstance("SHA-256").digest(input)
   }
+
+  /**
+   * Derives a domain-separated HKDF-SHA256 salt for LAN v2 session refresh key rotation,
+   * binding the previous session ID, both fresh nonces, and both fresh P-256 ephemeral keys.
+   * Exact Owner order: Owner ephemeral public key FIRST, Cashier ephemeral public key SECOND.
+   */
+  fun computeRefreshSalt(
+    oldSessionId: String,
+    refreshNonce: String,
+    serverNonce: String,
+    ownerEphemeralPublicKeyB64: String,
+    cashierEphemeralPublicKeyB64: String,
+  ): ByteArray {
+    val input = "V2_REFRESH|$oldSessionId|$refreshNonce|$serverNonce|$ownerEphemeralPublicKeyB64|$cashierEphemeralPublicKeyB64"
+      .toByteArray(Charsets.UTF_8)
+    return MessageDigest.getInstance("SHA-256").digest(input)
+  }
+
+  /** Exact Owner disjointness check: all four AES key / IV prefix slices must differ (constant-time). */
+  fun areTrafficKeysDisjoint(oldKeys: SessionKeys, newKeys: SessionKeys): Boolean =
+    !MessageDigest.isEqual(oldKeys.c2sKeyBytes, newKeys.c2sKeyBytes) &&
+      !MessageDigest.isEqual(oldKeys.s2cKeyBytes, newKeys.s2cKeyBytes) &&
+      !MessageDigest.isEqual(oldKeys.c2sIvPrefix4, newKeys.c2sIvPrefix4) &&
+      !MessageDigest.isEqual(oldKeys.s2cIvPrefix4, newKeys.s2cIvPrefix4)
 
   fun computeEcdhSharedSecret(localPrivate: PrivateKey, remotePublicBase64: String): ByteArray {
     val remotePub = decodeEcPublicKey(remotePublicBase64)
@@ -421,6 +461,34 @@ object LanV2SecureChannel {
     businessId: String,
     cashierName: String,
   ): ByteArray = "$deviceId|$businessId|$cashierName".toByteArray(Charsets.UTF_8)
+
+  fun buildClientRefreshSignaturePayload(
+    oldSessionId: String,
+    refreshNonce: String,
+    deviceId: String,
+    businessId: String,
+    clientTimestamp: Long,
+    clientEphemeralPublicKey: String,
+  ): ByteArray =
+    "V2_REFRESH_REQ|$oldSessionId|$refreshNonce|$deviceId|$businessId|$clientTimestamp|$clientEphemeralPublicKey"
+      .toByteArray(Charsets.UTF_8)
+
+  fun buildServerRefreshSignaturePayload(
+    oldSessionId: String,
+    newSessionId: String,
+    refreshNonce: String,
+    serverNonce: String,
+    deviceId: String,
+    businessId: String,
+    serverTimestamp: Long,
+    sessionExpiresAtMs: Long,
+    clientEphemeralPublicKey: String,
+    serverEphemeralPublicKey: String,
+  ): ByteArray = (
+    "V2_REFRESH_RES|$oldSessionId|$newSessionId|$refreshNonce|$serverNonce|" +
+      "$deviceId|$businessId|$serverTimestamp|$sessionExpiresAtMs|" +
+      "$clientEphemeralPublicKey|$serverEphemeralPublicKey"
+    ).toByteArray(Charsets.UTF_8)
 
   fun buildPushBatchSignaturePayload(
     deviceId: String,

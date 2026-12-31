@@ -30,6 +30,7 @@ class OwnerV2CashierAuthRepository(
 ) : CashierAuthRepository {
 
   private val sessionLock = Any()
+  private val refreshLock = Any()
   private var activeSession: OwnerV2Session? = null
 
   override fun currentConnectionState(): LoginConnectionState {
@@ -74,9 +75,13 @@ class OwnerV2CashierAuthRepository(
 
         var verifyRes = client.verifyCashierCredentials(session, cashierId, pin)
         if (verifyRes is OwnerV2CallResult.AuthOrApprovalError &&
-          verifyRes.httpCode == 401 &&
-          verifyRes.status == null &&
-          (verifyRes.errorCode == null || verifyRes.errorCode == OwnerV2ErrorCodes.SESSION_EXPIRED)
+          verifyRes.status == null && (
+            verifyRes.rehandshakeRequired ||
+              verifyRes.errorCode == OwnerV2ErrorCodes.REAUTH_REQUIRED ||
+              verifyRes.errorCode == OwnerV2ErrorCodes.REFRESH_REPLAY_DETECTED ||
+              (verifyRes.httpCode == 401 &&
+                (verifyRes.errorCode == null || verifyRes.errorCode == OwnerV2ErrorCodes.SESSION_EXPIRED))
+            )
         ) {
           // Owner evicted/expired the cached session; retry once with a fresh handshake.
           clearCachedSession()
@@ -124,12 +129,28 @@ class OwnerV2CashierAuthRepository(
     }
     if (reusable != null) {
       if (reusable.shouldRefresh(now)) {
-        val rotated = client.refreshSession(reusable)
-        if (rotated is OwnerV2CallResult.Success) {
-          synchronized(sessionLock) { activeSession = rotated.value }
-          return rotated
+        val refreshedOrReuse = synchronized(refreshLock) {
+          val latest = synchronized(sessionLock) { activeSession }
+          if (latest != null && latest !== reusable && !latest.isClosed && !latest.shouldRefresh(client.adjustedClockMs())) {
+            return@synchronized OwnerV2CallResult.Success(latest)
+          }
+          val toRefresh = latest?.takeIf { !it.isClosed } ?: reusable
+          if (toRefresh.isClosed) return@synchronized null
+          val rotated = client.refreshSession(toRefresh)
+          if (rotated is OwnerV2CallResult.Success) {
+            synchronized(sessionLock) { activeSession = rotated.value }
+            rotated
+          } else {
+            synchronized(sessionLock) {
+              if (activeSession === toRefresh) activeSession = null
+            }
+            toRefresh.close()
+            null
+          }
         }
-        clearCachedSession()
+        if (refreshedOrReuse != null) {
+          return refreshedOrReuse
+        }
       } else {
         return OwnerV2CallResult.Success(reusable)
       }
@@ -233,12 +254,16 @@ class OwnerV2CashierAuthRepository(
   ) {
     val definitive = err.status ?: return
     if (err.httpCode == 403 && definitive != cfg.deviceStatus) {
-      identityStore.saveConfig(
-        cfg.copy(
-          deviceStatus = definitive,
-          lastStatusMessage = err.message.take(200),
-        ),
-      )
+      identityStore.updateConfig { latest ->
+        if (definitive == latest.deviceStatus) {
+          latest
+        } else {
+          latest.copy(
+            deviceStatus = definitive,
+            lastStatusMessage = err.message.take(200),
+          )
+        }
+      }
     }
   }
 }
