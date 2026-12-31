@@ -515,6 +515,32 @@ interface SaleDao {
     limit: Int,
   ): List<LocalSyncOutboxEntity>
 
+  /**
+   * Returns Owner-authenticated `PENDING_OWNER_SYNC` sales whose outbox row is in `FAILED`
+   * due to transient connectivity/recovery errors, without cutting them off after `maxAttempts`.
+   * Excludes permanent rejections (`REJECTED_BY_OWNER`, `LOCAL_INTEGRITY_FAILED`), synced rows,
+   * and `BLOCKED_DEBUG_PREVIEW` records.
+   */
+  @Query(
+    """
+    SELECT o.* FROM sync_outbox o
+    INNER JOIN sales s ON s.saleId = o.entityId AND s.businessId = o.businessId
+    WHERE o.businessId = :businessId
+      AND o.entityType = 'SALE'
+      AND o.status = 'FAILED'
+      AND s.saleStatus = 'PENDING_OWNER_SYNC'
+      AND s.sessionSource = 'OWNER_AUTHENTICATED'
+      AND s.syncStatus != 'BLOCKED_DEBUG_PREVIEW'
+      AND (o.lastRejectionCode IS NULL OR o.lastRejectionCode = 'TRANSIENT_FAILURE')
+    ORDER BY o.updatedAtEpochMs ASC, o.createdAtEpochMs ASC, o.outboxId ASC
+    LIMIT :limit
+    """,
+  )
+  suspend fun getRetryableTransientFailedOutboxEntries(
+    businessId: String,
+    limit: Int,
+  ): List<LocalSyncOutboxEntity>
+
   @Query(
     """
     SELECT * FROM sync_outbox

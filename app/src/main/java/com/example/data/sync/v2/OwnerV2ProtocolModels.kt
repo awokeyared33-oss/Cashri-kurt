@@ -298,6 +298,7 @@ data class CategorySyncWireDto(
   val englishName: String,
   val emojiIcon: String,
   val displayOrder: Int,
+  val isActive: Boolean = true,
 )
 
 data class CatalogSyncResponseWireDto(
@@ -326,6 +327,7 @@ data class CatalogSyncResponseWireDto(
   val imagesVersion: Long = 0L,
   val settingsVersion: Long = 0L,
   val deletedProductIds: List<String> = emptyList(),
+  val deletedCategoryIds: List<String> = emptyList(),
   val upToDate: Boolean = false,
   val recoveryInProgress: Boolean = false,
   val refreshRecommended: Boolean = false,
@@ -665,6 +667,7 @@ object OwnerV2JsonCodec {
           englishName = c.optString("englishName", ""),
           emojiIcon = c.optString("emojiIcon", ""),
           displayOrder = c.optInt("displayOrder", i),
+          isActive = if (c.has("isActive") && !c.isNull("isActive")) c.optBoolean("isActive", true) else true,
         ),
       )
     }
@@ -808,6 +811,14 @@ object OwnerV2JsonCodec {
         if (id.isNotEmpty()) deletedProductIds.add(id)
       }
     }
+    val deletedCatArr = o.optJSONArray("deletedCategoryIds")
+    val deletedCategoryIds = ArrayList<String>(deletedCatArr?.length() ?: 0)
+    if (deletedCatArr != null) {
+      for (i in 0 until deletedCatArr.length()) {
+        val id = deletedCatArr.optString(i, "").trim()
+        if (id.isNotEmpty()) deletedCategoryIds.add(id)
+      }
+    }
     val sessionExpiresAtMs = if (o.has("sessionExpiresAtMs") && !o.isNull("sessionExpiresAtMs")) {
       o.optLong("sessionExpiresAtMs", 0L).takeIf { it > 0L }
     } else {
@@ -840,6 +851,7 @@ object OwnerV2JsonCodec {
       imagesVersion = o.optLong("imagesVersion", 0L).coerceAtLeast(0L),
       settingsVersion = o.optLong("settingsVersion", 0L).coerceAtLeast(0L),
       deletedProductIds = deletedProductIds,
+      deletedCategoryIds = deletedCategoryIds,
       upToDate = upToDate,
       recoveryInProgress = recoveryInProgress,
       refreshRecommended = o.optBoolean("refreshRecommended", false),

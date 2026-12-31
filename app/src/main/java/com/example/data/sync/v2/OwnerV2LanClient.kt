@@ -666,35 +666,57 @@ class OwnerV2LanClient(
       )
     }
     val serverEph = dto.serverEphemeralPublicKey?.takeIf { it.isNotBlank() }
-    val newKeys = if (serverEph != null && LanV2SecureChannel.isValidEcPublicKeyBase64(serverEph)) {
-      val sharedSecret = try {
-        LanV2SecureChannel.computeEcdhSharedSecret(ephKp.private, serverEph)
-      } catch (_: Exception) {
-        return OwnerV2CallResult.IdentityMismatch("Invalid Owner ephemeral key in session refresh.")
-      }
-      try {
-        val salt = LanV2SecureChannel.computeChallengeSalt(
-          challengeNonce = session.sessionId,
-          ownerEphemeralPublicKeyB64 = serverEph,
-          cashierEphemeralPublicKeyB64 = ephPubB64,
-        )
-        LanV2SecureChannel.deriveSessionKeys(
-          sharedSecret = sharedSecret,
-          salt = salt,
-          domain = "TRAFFIC",
-          sessionId = dto.sessionId,
-          deviceId = session.deviceId,
-          businessId = session.businessId,
-        )
-      } finally {
-        sharedSecret.fill(0)
-      }
-    } else {
-      LanV2SecureChannel.SessionKeys(
-        c2sKeyBytes = session.trafficKeys.c2sKeyBytes.copyOf(),
-        s2cKeyBytes = session.trafficKeys.s2cKeyBytes.copyOf(),
-        c2sIvPrefix4 = session.trafficKeys.c2sIvPrefix4.copyOf(),
-        s2cIvPrefix4 = session.trafficKeys.s2cIvPrefix4.copyOf(),
+    if (serverEph == null || !LanV2SecureChannel.isValidEcPublicKeyBase64(serverEph)) {
+      // Never copy old AES-256-GCM keys or IV prefixes while resetting sequence numbers.
+      session.close()
+      diagnostics.record(
+        SyncDiagnosticStage.DEVICE_SESSION_STATE,
+        false,
+        "Session refresh rejected: missing or invalid server ephemeral key; fresh ECDH handshake required.",
+      )
+      return OwnerV2CallResult.AuthOrApprovalError(
+        status = null,
+        httpCode = 401,
+        message = "Owner session refresh did not provide a valid fresh ephemeral key. Re-establishing session required.",
+        errorCode = OwnerV2ErrorCodes.SESSION_EXPIRED,
+      )
+    }
+    val sharedSecret = try {
+      LanV2SecureChannel.computeEcdhSharedSecret(ephKp.private, serverEph)
+    } catch (_: Exception) {
+      session.close()
+      return OwnerV2CallResult.IdentityMismatch("Invalid Owner ephemeral key in session refresh.")
+    }
+    val newKeys = try {
+      val salt = LanV2SecureChannel.computeChallengeSalt(
+        challengeNonce = session.sessionId,
+        ownerEphemeralPublicKeyB64 = serverEph,
+        cashierEphemeralPublicKeyB64 = ephPubB64,
+      )
+      LanV2SecureChannel.deriveSessionKeys(
+        sharedSecret = sharedSecret,
+        salt = salt,
+        domain = "TRAFFIC",
+        sessionId = dto.sessionId,
+        deviceId = session.deviceId,
+        businessId = session.businessId,
+      )
+    } finally {
+      sharedSecret.fill(0)
+    }
+    // Fail closed if derived key or IV prefix material ever matches the previous session.
+    if (newKeys.c2sKeyBytes.contentEquals(session.trafficKeys.c2sKeyBytes) ||
+      newKeys.s2cKeyBytes.contentEquals(session.trafficKeys.s2cKeyBytes) ||
+      newKeys.c2sIvPrefix4.contentEquals(session.trafficKeys.c2sIvPrefix4) ||
+      newKeys.s2cIvPrefix4.contentEquals(session.trafficKeys.s2cIvPrefix4)
+    ) {
+      newKeys.wipe()
+      session.close()
+      return OwnerV2CallResult.AuthOrApprovalError(
+        status = null,
+        httpCode = 401,
+        message = "Session refresh failed to rotate cryptographic keys. Re-establishing session required.",
+        errorCode = OwnerV2ErrorCodes.SESSION_EXPIRED,
       )
     }
     val refreshedSession = OwnerV2Session(
@@ -949,7 +971,7 @@ class OwnerV2LanClient(
         ),
       )
     }
-    if (session.isClosed || session.isExpired(clockMs())) {
+    if (session.isClosed || session.isExpired(adjustedClockMs())) {
       return OwnerV2CallResult.AuthOrApprovalError(
         status = null,
         httpCode = 401,
@@ -1262,19 +1284,13 @@ class OwnerV2LanClient(
           retryAfterSeconds = retryAfter,
           serverTimestamp = apiErr?.serverTimestamp,
         )
-        404 -> {
-          if (apiErr?.code == OwnerV2ErrorCodes.IMAGE_REMOVED) {
-            OwnerV2CallResult.HttpApiError(
-              httpCode = 404,
-              errorCode = OwnerV2ErrorCodes.IMAGE_REMOVED,
-              message = "HTTP 404: $msg",
-              retryAfterSeconds = retryAfter,
-              serverTimestamp = apiErr.serverTimestamp,
-            )
-          } else {
-            OwnerV2CallResult.NetworkError("HTTP 404: $msg")
-          }
-        }
+        404, 405, 501 -> OwnerV2CallResult.HttpApiError(
+          httpCode = httpRes.code,
+          errorCode = apiErr?.code,
+          message = "HTTP ${httpRes.code}: $msg",
+          retryAfterSeconds = retryAfter,
+          serverTimestamp = apiErr?.serverTimestamp,
+        )
         409, 413, 416, 429, 503 -> {
           val defaultCode = when (httpRes.code) {
             409 -> OwnerV2ErrorCodes.IMAGE_REPLACED
@@ -1292,7 +1308,6 @@ class OwnerV2LanClient(
             serverTimestamp = apiErr?.serverTimestamp,
           )
         }
-        405, 501 -> OwnerV2CallResult.NetworkError("HTTP ${httpRes.code}: $msg")
         else -> OwnerV2CallResult.NetworkError("HTTP ${httpRes.code}: $msg", retryAfterSeconds = retryAfter)
       }
     }

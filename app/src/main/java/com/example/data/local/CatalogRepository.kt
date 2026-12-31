@@ -47,10 +47,16 @@ interface CatalogRepository {
     categories: List<CatalogCategory>,
     products: List<CatalogProduct>,
     deletedProductIds: List<String>,
+    deletedCategoryIds: List<String> = emptyList(),
     updatedAtEpochMs: Long = System.currentTimeMillis(),
   ) = saveCatalog(categories, products, updatedAtEpochMs)
 
   suspend fun getProductImagePaths(businessId: String): Map<String, String> = emptyMap()
+
+  suspend fun getProductCategoryIds(
+    businessId: String,
+    productIds: Collection<String>,
+  ): Map<String, String> = emptyMap()
 
   suspend fun updateProductImageLocalPath(
     businessId: String,
@@ -154,6 +160,14 @@ class RoomCatalogRepository(
         .toMap()
     }
 
+  override suspend fun getProductCategoryIds(
+    businessId: String,
+    productIds: Collection<String>,
+  ): Map<String, String> = withContext(ioDispatcher) {
+    if (businessId.isBlank() || productIds.isEmpty()) return@withContext emptyMap()
+    dao.getProductCategoryIds(businessId, productIds)
+  }
+
   override suspend fun updateProductImageLocalPath(
     businessId: String,
     productId: String,
@@ -216,10 +230,13 @@ class RoomCatalogRepository(
     categories: List<CatalogCategory>,
     products: List<CatalogProduct>,
     deletedProductIds: List<String>,
+    deletedCategoryIds: List<String>,
     updatedAtEpochMs: Long,
   ) = withContext(ioDispatcher) {
     if (businessId.isBlank()) return@withContext
-    if (categories.isEmpty() && products.isEmpty() && deletedProductIds.isEmpty()) return@withContext
+    if (categories.isEmpty() && products.isEmpty() && deletedProductIds.isEmpty() && deletedCategoryIds.isEmpty()) {
+      return@withContext
+    }
     val completed = recoveryGate.runWithWriteAccess {
       ensureStorageForSnapshot(categories.size, products.size)
       try {
@@ -237,22 +254,14 @@ class RoomCatalogRepository(
             product
           }
         }
-        dao.saveCatalogAtomically(
+        dao.applyIncrementalCatalogDeltaAtomically(
+          businessId = businessId,
           categories = categories.map { it.toEntity(updatedAtEpochMs) },
           products = preservedProducts.map { it.toEntity(it.updatedAtEpochMs ?: updatedAtEpochMs) },
-          reconcileBusinessId = null,
+          deletedProductIds = deletedProductIds,
+          deletedCategoryIds = deletedCategoryIds,
           updatedAtEpochMs = updatedAtEpochMs,
         )
-        val cleanDeleted = deletedProductIds.map { it.trim() }.filter { it.isNotEmpty() }.distinct()
-        if (cleanDeleted.isNotEmpty()) {
-          for (chunk in cleanDeleted.chunked(CatalogDao.SQL_IN_BATCH_SIZE)) {
-            dao.deactivateProductsByIds(
-              businessId = businessId,
-              ids = chunk,
-              updatedAtEpochMs = updatedAtEpochMs,
-            )
-          }
-        }
       } catch (e: Exception) {
         throw wrapStorageException(e, "Unable to apply incremental catalog update. Previous catalog kept.")
       }

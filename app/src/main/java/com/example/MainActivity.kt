@@ -118,6 +118,9 @@ class MainActivity : ComponentActivity() {
       endpointResolver = endpointResolver,
       diagnostics = syncDiagnostics,
       catalogVersionStore = catalogVersionStore,
+      productCategoryIdLookup = { businessId, productIds ->
+        catalogRepository.getProductCategoryIds(businessId, productIds)
+      },
     )
     val networkHelper = AndroidOwnerV2NetworkHelper(applicationContext)
     val preAuthPairingController = OwnerV2PreAuthPairingController(

@@ -377,15 +377,15 @@ class RoomOwnerSyncCoordinator(
           limit = retryPolicy.batchSize.coerceAtLeast(1) * 2,
         )
 
-        // Optionally re-queue retryable FAILED entries respecting bounded exponential backoff
+        // Optionally re-queue retryable transient FAILED entries respecting capped exponential backoff
+        // without permanently stranding valid unsynced sales after maxAttempts transient failures.
         if (includeFailedRetry) {
-          val retryCandidates = saleDao.getRetryableFailedOutboxEntries(
+          val retryCandidates = saleDao.getRetryableTransientFailedOutboxEntries(
             businessId = verifiedBusinessId,
-            maxAttempts = retryPolicy.maxAttempts,
             limit = retryPolicy.batchSize,
           )
           for (entry in retryCandidates) {
-            if (retryPolicy.isEligibleForRetryNow(
+            if (retryPolicy.isEligibleForEventualRetryNow(
                 attemptCount = entry.attemptCount,
                 lastUpdatedAtEpochMs = entry.updatedAtEpochMs,
                 nowEpochMs = now,
@@ -707,6 +707,7 @@ class RoomOwnerSyncCoordinator(
                     categories = payload.categories,
                     products = payload.products,
                     deletedProductIds = payload.deletedProductIds,
+                    deletedCategoryIds = payload.deletedCategoryIds,
                     updatedAtEpochMs = payload.serverTimestampEpochMs,
                   )
                 } else {
@@ -755,12 +756,12 @@ class RoomOwnerSyncCoordinator(
                   )
                 }
                 com.example.data.cache.CacheHygieneManager.shared.onProductOrCategoryChanged()
-                catalogUpdatedCount = payload.products.size + payload.deletedProductIds.size
+                catalogUpdatedCount = payload.products.size + payload.deletedProductIds.size + payload.deletedCategoryIds.size
                 catalogSyncEpochMs = clockMs()
                 diagnostics.record(
                   com.example.data.sync.v2.SyncDiagnosticStage.ROOM_TRANSACTION,
                   true,
-                  "Committed catalog ${if (payload.isIncremental) "delta" else "snapshot"}: products=${payload.products.size}, deleted=${payload.deletedProductIds.size}, categories=${payload.categories.size}, ver=${payload.catalogVersion}, finComplete=${financialConfig?.isCompleteForCheckout}",
+                  "Committed catalog ${if (payload.isIncremental) "delta" else "snapshot"}: products=${payload.products.size}, deleted=${payload.deletedProductIds.size}, deletedCats=${payload.deletedCategoryIds.size}, categories=${payload.categories.size}, ver=${payload.catalogVersion}, finComplete=${financialConfig?.isCompleteForCheckout}",
                 )
                 // Best-effort product image sync: never rolls back or fails the catalog commit.
                 if (productImageStorage != null && payload.productImageDescriptors.isNotEmpty()) {
@@ -1074,10 +1075,9 @@ class RoomOwnerSyncCoordinator(
     // At most one bounded catalog refresh + image retry when Owner returned 409 IMAGE_REPLACED.
     if (allowReplacedRefresh && replacedProductIds.isNotEmpty() && !unsupported) {
       val refreshedCatalog = runCatching {
-        syncTransport.fetchCatalog(
+        syncTransport.forceRefreshCatalog(
           businessId = businessId,
           connectionToken = connectionToken,
-          sinceEpochMs = null,
         )
       }.getOrNull()
       if (refreshedCatalog is CatalogSyncResult.Updated) {

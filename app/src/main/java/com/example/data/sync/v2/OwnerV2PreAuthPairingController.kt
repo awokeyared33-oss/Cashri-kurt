@@ -193,6 +193,7 @@ class OwnerV2PreAuthPairingController(
       val existing = identityStore.loadConfig()
       val deviceId = identityStore.getOrCreateDeviceId()
       val nextSeq = existing.nextTxSequenceNumber.coerceAtLeast(1L)
+      val preservedPendingSequences = existing.pendingSaleSequences
 
       identityStore.saveConfig(
         OwnerV2ConnectionConfig(
@@ -207,6 +208,7 @@ class OwnerV2PreAuthPairingController(
           lastStatusMessage = "",
           lastPairedAtEpochMs = existing.lastPairedAtEpochMs,
           nextTxSequenceNumber = nextSeq,
+          pendingSaleSequences = preservedPendingSequences,
         ),
       )
 
@@ -243,6 +245,7 @@ class OwnerV2PreAuthPairingController(
                 existing.lastPairedAtEpochMs
               },
               nextTxSequenceNumber = nextSeq,
+              pendingSaleSequences = preservedPendingSequences,
             ),
           )
 

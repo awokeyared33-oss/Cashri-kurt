@@ -18,6 +18,11 @@ data class LocalProductImagePathRef(
   val imageLocalPath: String?,
 )
 
+data class LocalProductCategoryIdRef(
+  val id: String,
+  val categoryId: String,
+)
+
 @Dao
 interface CatalogDao {
 
@@ -174,6 +179,35 @@ interface CatalogDao {
     """,
   )
   suspend fun getProductImagePaths(businessId: String): List<LocalProductImagePathRef>
+
+  @Query(
+    """
+    SELECT id, categoryId FROM products
+    WHERE businessId = :businessId AND id IN (:ids)
+    """,
+  )
+  suspend fun getProductCategoryIdsByIds(
+    businessId: String,
+    ids: List<String>,
+  ): List<LocalProductCategoryIdRef>
+
+  suspend fun getProductCategoryIds(
+    businessId: String,
+    ids: Collection<String>,
+  ): Map<String, String> {
+    val cleanIds = ids.map { it.trim() }.filter { it.isNotEmpty() }.distinct()
+    if (businessId.isBlank() || cleanIds.isEmpty()) return emptyMap()
+    val result = LinkedHashMap<String, String>(cleanIds.size)
+    for (chunk in cleanIds.chunked(SQL_IN_BATCH_SIZE)) {
+      for (ref in getProductCategoryIdsByIds(businessId, chunk)) {
+        val catId = ref.categoryId.trim()
+        if (catId.isNotEmpty()) {
+          result[ref.id] = catId
+        }
+      }
+    }
+    return result
+  }
 
   @Query(
     """
@@ -335,6 +369,52 @@ interface CatalogDao {
         deactivateAllProductsForBusiness(reconcileBusinessId, updatedAtEpochMs)
       } else {
         deactivateProductsNotIn(reconcileBusinessId, productIds, updatedAtEpochMs)
+      }
+    }
+  }
+
+  /**
+   * Atomically applies an incremental catalog delta (category/product upserts plus soft
+   * deactivation of deleted products and categories) in a single SQLite transaction.
+   * Any failure rolls back the entire delta so upserts and deletions never diverge.
+   */
+  @Transaction
+  suspend fun applyIncrementalCatalogDeltaAtomically(
+    businessId: String,
+    categories: List<LocalProductCategoryEntity>,
+    products: List<LocalProductEntity>,
+    deletedProductIds: List<String>,
+    deletedCategoryIds: List<String> = emptyList(),
+    updatedAtEpochMs: Long,
+  ) {
+    if (categories.isNotEmpty()) {
+      for (chunk in categories.chunked(UPSERT_BATCH_SIZE)) {
+        upsertCategories(chunk)
+      }
+    }
+    if (products.isNotEmpty()) {
+      for (chunk in products.chunked(UPSERT_BATCH_SIZE)) {
+        upsertProducts(chunk)
+      }
+    }
+    val cleanDeletedProducts = deletedProductIds.map { it.trim() }.filter { it.isNotEmpty() }.distinct()
+    if (cleanDeletedProducts.isNotEmpty()) {
+      for (chunk in cleanDeletedProducts.chunked(SQL_IN_BATCH_SIZE)) {
+        deactivateProductsByIds(
+          businessId = businessId,
+          ids = chunk,
+          updatedAtEpochMs = updatedAtEpochMs,
+        )
+      }
+    }
+    val cleanDeletedCategories = deletedCategoryIds.map { it.trim() }.filter { it.isNotEmpty() }.distinct()
+    if (cleanDeletedCategories.isNotEmpty()) {
+      for (chunk in cleanDeletedCategories.chunked(SQL_IN_BATCH_SIZE)) {
+        deactivateCategoriesByIds(
+          businessId = businessId,
+          ids = chunk,
+          updatedAtEpochMs = updatedAtEpochMs,
+        )
       }
     }
   }

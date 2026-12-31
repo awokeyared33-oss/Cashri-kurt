@@ -197,6 +197,7 @@ data class CatalogSyncPayload(
   val imagesVersion: Long = 0L,
   val settingsVersion: Long = 0L,
   val deletedProductIds: List<String> = emptyList(),
+  val deletedCategoryIds: List<String> = emptyList(),
   val isIncremental: Boolean = false,
 )
 
@@ -272,6 +273,20 @@ interface OwnerSyncTransport {
   ): CatalogSyncResult
 
   /**
+   * Forces a full catalog pull bypassing incremental version short-circuits.
+   * Used after `409 IMAGE_REPLACED` when Owner may have replaced image metadata without bumping
+   * catalog version counters yet.
+   */
+  suspend fun forceRefreshCatalog(
+    businessId: String,
+    connectionToken: String?,
+  ): CatalogSyncResult = fetchCatalog(
+    businessId = businessId,
+    connectionToken = connectionToken,
+    sinceEpochMs = null,
+  )
+
+  /**
    * Optional product image download endpoint over the active verified LAN v2 session.
    * Defaults to [ProductImageDownloadResult.UnsupportedByOwner] for transports/servers
    * that do not yet implement image transfer.
@@ -345,6 +360,21 @@ data class SyncRetryPolicy(
     nowEpochMs: Long,
   ): Boolean {
     if (!isRetryAllowed(attemptCount)) return false
+    if (nowEpochMs < lastUpdatedAtEpochMs) return true
+    val elapsed = nowEpochMs - lastUpdatedAtEpochMs
+    return elapsed >= backoffDelayMs(attemptCount)
+  }
+
+  /**
+   * Durable eventual retry gate for transient network/recovery failures.
+   * Applies the same capped exponential backoff (`baseBackoffMs .. maxBackoffMs`) without
+   * permanently stranding valid unsynced sales after [maxAttempts] transient failures.
+   */
+  fun isEligibleForEventualRetryNow(
+    attemptCount: Int,
+    lastUpdatedAtEpochMs: Long,
+    nowEpochMs: Long,
+  ): Boolean {
     if (nowEpochMs < lastUpdatedAtEpochMs) return true
     val elapsed = nowEpochMs - lastUpdatedAtEpochMs
     return elapsed >= backoffDelayMs(attemptCount)

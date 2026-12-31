@@ -18,6 +18,7 @@ import com.example.domain.sync.ProductImageDescriptor
 import com.example.domain.sync.ProductImageDownloadResult
 import com.example.domain.sync.SaleSyncAck
 import com.example.domain.sync.SaleSyncPayload
+import java.math.BigDecimal
 import java.util.Locale
 
 /**
@@ -313,6 +314,7 @@ class LanV2OwnerSyncTransport(
   private val endpointResolver: OwnerV2EndpointResolver? = null,
   private val diagnostics: OwnerV2SyncDiagnostics = OwnerV2SyncDiagnostics.default,
   private val catalogVersionStore: OwnerV2CatalogVersionStore = InMemoryOwnerV2CatalogVersionStore(),
+  private val productCategoryIdLookup: suspend (businessId: String, productIds: Collection<String>) -> Map<String, String> = { _, _ -> emptyMap() },
 ) : OwnerSyncTransport {
 
   override val isConfigured: Boolean = true
@@ -535,9 +537,19 @@ class LanV2OwnerSyncTransport(
       return payloads.associate { it.saleId to ack }
     }
 
+    // Look up authoritative local category IDs (not category name snapshots) for wire DTOs.
+    val distinctProductIds = payloads.flatMap { p -> p.items.map { it.productId } }
+      .filter { it.isNotBlank() }
+      .distinct()
+    val categoryIdByProductId = if (distinctProductIds.isNotEmpty()) {
+      runCatching { productCategoryIdLookup(businessId, distinctProductIds) }.getOrDefault(emptyMap())
+    } else {
+      emptyMap()
+    }
+
     // Step 1: Validate and build unsigned DTO drafts WITHOUT consuming sequence numbers.
     for (payload in payloads) {
-      val converted = convertPayloadToDraftWireDto(payload, deviceId)
+      val converted = convertPayloadToDraftWireDto(payload, deviceId, categoryIdByProductId)
       if (converted is WireConversionResult.Ok) {
         preparedDrafts.add(converted.dto)
       } else if (converted is WireConversionResult.Rejected) {
@@ -651,14 +663,61 @@ class LanV2OwnerSyncTransport(
       err.status == null &&
       (err.errorCode == null || err.errorCode == OwnerV2ErrorCodes.SESSION_EXPIRED)
 
+  private sealed class SplitOutcome {
+    data object Continue : SplitOutcome()
+    data class StopBatch(val ack: SaleSyncAck) : SplitOutcome()
+  }
+
+  private fun mapSessionAcquireFailureToAck(
+    cfg: OwnerV2ConnectionConfig,
+    sessionErr: OwnerV2CallResult<OwnerV2Session>?,
+  ): SaleSyncAck = when (sessionErr) {
+    is OwnerV2CallResult.AuthOrApprovalError -> {
+      handleSessionAuthFailure(cfg, sessionErr)
+      SaleSyncAck.AuthFailed(
+        sessionErr.message,
+        isPermanent = sessionErr.status == OwnerV2DeviceStatus.REVOKED,
+      )
+    }
+    is OwnerV2CallResult.IdentityMismatch -> SaleSyncAck.BusinessMismatch(sessionErr.message)
+    is OwnerV2CallResult.ProtocolDowngradeBlocked ->
+      SaleSyncAck.Rejected(sessionErr.message, code = "PROTOCOL_DOWNGRADE_BLOCKED")
+    is OwnerV2CallResult.HttpApiError -> {
+      val isRecovery = sessionErr.httpCode == 503 || sessionErr.errorCode == OwnerV2ErrorCodes.RECOVERY_IN_PROGRESS
+      SaleSyncAck.TransientFailure(
+        reason = sessionErr.message,
+        retryAfterSeconds = sessionErr.retryAfterSeconds,
+        isRecoveryInProgress = isRecovery,
+      )
+    }
+    is OwnerV2CallResult.NetworkError -> SaleSyncAck.TransientFailure(
+      reason = sessionErr.message,
+      retryAfterSeconds = sessionErr.retryAfterSeconds,
+    )
+    else -> SaleSyncAck.TransientFailure("Unable to establish LAN v2 session.")
+  }
+
   private suspend fun uploadChunkWith413Split(
     cfg: OwnerV2ConnectionConfig,
     holder: SessionHolder,
     batchCashierName: String,
     chunk: List<CashierTransactionPushWireDto>,
     results: MutableMap<String, SaleSyncAck>,
-  ) {
-    if (chunk.isEmpty()) return
+  ): SplitOutcome {
+    if (chunk.isEmpty()) return SplitOutcome.Continue
+
+    // Never transmit over a closed session (e.g., after a sibling split chunk encountered a network error).
+    if (holder.session.isClosed) {
+      val (fresh, freshErr) = acquireSessionWithDiscovery(cfg)
+      if (fresh == null) {
+        val ack = mapSessionAcquireFailureToAck(cfg, freshErr)
+        for (tx in chunk) results[tx.id] = ack
+        return SplitOutcome.StopBatch(ack)
+      }
+      holder.session = fresh
+      holder.ownsSession = synchronized(scopedLock) { scopedSession !== fresh }
+    }
+
     var pushRes = client.pushTransactions(
       session = holder.session,
       cashierName = batchCashierName,
@@ -667,6 +726,7 @@ class LanV2OwnerSyncTransport(
     // Retry once with a fresh handshake strictly on expired/stale session 401 (never on clock skew or revocation).
     if (pushRes is OwnerV2CallResult.AuthOrApprovalError && isRetryableSessionExpired(pushRes)) {
       if (!holder.ownsSession) closeScopedSession() else holder.session.close()
+      holder.ownsSession = false
       val (refreshed, _) = acquireSessionWithDiscovery(cfg)
       if (refreshed != null) {
         holder.session = refreshed
@@ -678,7 +738,7 @@ class LanV2OwnerSyncTransport(
         )
       }
     }
-    when (pushRes) {
+    return when (pushRes) {
       is OwnerV2CallResult.Success -> {
         val resp = pushRes.value
         val ackTime = if (resp.serverTimestamp > 0L) resp.serverTimestamp else clockMs()
@@ -718,6 +778,7 @@ class LanV2OwnerSyncTransport(
         if (terminalIds.isNotEmpty()) {
           runCatching { identityStore.releaseSequenceForSales(terminalIds) }
         }
+        SplitOutcome.Continue
       }
 
       is OwnerV2CallResult.HttpApiError -> {
@@ -729,16 +790,21 @@ class LanV2OwnerSyncTransport(
             true,
             "HTTP 413 received for batch of ${chunk.size}; splitting into $mid + ${chunk.size - mid}.",
           )
-          uploadChunkWith413Split(cfg, holder, batchCashierName, chunk.subList(0, mid), results)
-          uploadChunkWith413Split(cfg, holder, batchCashierName, chunk.subList(mid, chunk.size), results)
-          return
+          val left = chunk.subList(0, mid)
+          val right = chunk.subList(mid, chunk.size)
+          val leftOutcome = uploadChunkWith413Split(cfg, holder, batchCashierName, left, results)
+          if (leftOutcome is SplitOutcome.StopBatch) {
+            for (tx in right) results[tx.id] = leftOutcome.ack
+            return leftOutcome
+          }
+          return uploadChunkWith413Split(cfg, holder, batchCashierName, right, results)
         }
         if (pushRes.httpCode == 413) {
           val ack = SaleSyncAck.TransientFailure(
             reason = "Single sale payload exceeds Owner 1 MiB limit. Saved locally for review.",
           )
           for (tx in chunk) results[tx.id] = ack
-          return
+          return SplitOutcome.Continue
         }
         val isRecovery = pushRes.httpCode == 503 || pushRes.errorCode == OwnerV2ErrorCodes.RECOVERY_IN_PROGRESS
         val ack = SaleSyncAck.TransientFailure(
@@ -747,35 +813,48 @@ class LanV2OwnerSyncTransport(
           isRecoveryInProgress = isRecovery,
         )
         for (tx in chunk) results[tx.id] = ack
+        if (isRecovery || pushRes.httpCode == 429) {
+          SplitOutcome.StopBatch(ack)
+        } else {
+          SplitOutcome.Continue
+        }
       }
 
       is OwnerV2CallResult.AuthOrApprovalError -> {
         if (!holder.ownsSession) closeScopedSession() else holder.session.close()
+        holder.ownsSession = false
         handleSessionAuthFailure(cfg, pushRes)
         val isPerm = pushRes.status == OwnerV2DeviceStatus.REVOKED
         val ack = SaleSyncAck.AuthFailed(pushRes.message, isPermanent = isPerm)
         for (tx in chunk) results[tx.id] = ack
+        SplitOutcome.StopBatch(ack)
       }
 
       is OwnerV2CallResult.IdentityMismatch -> {
         if (!holder.ownsSession) closeScopedSession() else holder.session.close()
+        holder.ownsSession = false
         val ack = SaleSyncAck.BusinessMismatch(pushRes.message)
         for (tx in chunk) results[tx.id] = ack
+        SplitOutcome.StopBatch(ack)
       }
 
       is OwnerV2CallResult.ProtocolDowngradeBlocked -> {
         if (!holder.ownsSession) closeScopedSession() else holder.session.close()
+        holder.ownsSession = false
         val ack = SaleSyncAck.Rejected(pushRes.message, code = "PROTOCOL_DOWNGRADE_BLOCKED")
         for (tx in chunk) results[tx.id] = ack
+        SplitOutcome.StopBatch(ack)
       }
 
       is OwnerV2CallResult.NetworkError -> {
         if (!holder.ownsSession) closeScopedSession() else holder.session.close()
+        holder.ownsSession = false
         val ack = SaleSyncAck.TransientFailure(
           reason = pushRes.message,
           retryAfterSeconds = pushRes.retryAfterSeconds,
         )
         for (tx in chunk) results[tx.id] = ack
+        SplitOutcome.Continue
       }
     }
   }
@@ -784,6 +863,25 @@ class LanV2OwnerSyncTransport(
     businessId: String,
     connectionToken: String?,
     sinceEpochMs: Long?,
+  ): CatalogSyncResult = fetchCatalogInternal(
+    businessId = businessId,
+    connectionToken = connectionToken,
+    forceFullSnapshot = false,
+  )
+
+  override suspend fun forceRefreshCatalog(
+    businessId: String,
+    connectionToken: String?,
+  ): CatalogSyncResult = fetchCatalogInternal(
+    businessId = businessId,
+    connectionToken = connectionToken,
+    forceFullSnapshot = true,
+  )
+
+  private suspend fun fetchCatalogInternal(
+    businessId: String,
+    connectionToken: String?,
+    forceFullSnapshot: Boolean,
   ): CatalogSyncResult {
     val cfg = when (val loadState = identityStore.loadConfigResult()) {
       is IdentityLoadState.Ready -> loadState.config
@@ -866,7 +964,7 @@ class LanV2OwnerSyncTransport(
             settingsVersion = state.settingsVersion,
             updatedAtEpochMs = state.serverTimestamp,
           )
-          if (storedVersions.matches(remoteSnapshot)) {
+          if (!forceFullSnapshot && storedVersions.matches(remoteSnapshot)) {
             return CatalogSyncResult.NoChanges
           }
           // Proactively rotate session if sync/state recommended refresh.
@@ -877,6 +975,29 @@ class LanV2OwnerSyncTransport(
               synchronized(scopedLock) {
                 if (inScopedSync) scopedSession = rotated.value
               }
+              ownsSession = synchronized(scopedLock) { scopedSession !== session }
+            } else {
+              // Refresh failed (e.g. missing/invalid ephemeral key); never reuse old session.
+              if (!ownsSession) closeScopedSession() else session.close()
+              val (fresh, freshErr) = acquireSessionWithDiscovery(cfg)
+              if (fresh == null) {
+                return when (freshErr) {
+                  is OwnerV2CallResult.AuthOrApprovalError -> {
+                    handleSessionAuthFailure(cfg, freshErr)
+                    CatalogSyncResult.AuthFailed(
+                      reason = freshErr.message,
+                      isPermanent = freshErr.status == OwnerV2DeviceStatus.REVOKED,
+                    )
+                  }
+                  is OwnerV2CallResult.IdentityMismatch -> CatalogSyncResult.BusinessMismatch(freshErr.message)
+                  is OwnerV2CallResult.ProtocolDowngradeBlocked -> CatalogSyncResult.Failed(freshErr.message)
+                  is OwnerV2CallResult.HttpApiError -> CatalogSyncResult.Unavailable(freshErr.message, retryAfterSeconds = freshErr.retryAfterSeconds)
+                  is OwnerV2CallResult.NetworkError -> CatalogSyncResult.Unavailable(freshErr.message, retryAfterSeconds = freshErr.retryAfterSeconds)
+                  else -> CatalogSyncResult.Unavailable("Session refresh failed and re-handshake was unavailable.")
+                }
+              }
+              session = fresh
+              ownsSession = synchronized(scopedLock) { scopedSession !== fresh }
             }
           }
         }
@@ -920,29 +1041,19 @@ class LanV2OwnerSyncTransport(
           return CatalogSyncResult.Failed(stateRes.message)
         }
         is OwnerV2CallResult.NetworkError -> {
-          // Graceful fallback to /api/v2/catalog when /api/v2/sync/state returns 404/405/501.
-          val msg = stateRes.message
-          val isMissingEndpoint = msg.contains("HTTP 404") || msg.contains("HTTP 405") || msg.contains("HTTP 501")
-          if (!isMissingEndpoint) {
-            if (!ownsSession) closeScopedSession()
-            return CatalogSyncResult.Unavailable(msg, retryAfterSeconds = stateRes.retryAfterSeconds)
-          }
-          if (!ownsSession) closeScopedSession() else session.close()
-          val (fresh, _) = acquireSessionWithDiscovery(cfg)
-          if (fresh == null) {
-            return CatalogSyncResult.Unavailable(msg, retryAfterSeconds = stateRes.retryAfterSeconds)
-          }
-          session = fresh
-          ownsSession = synchronized(scopedLock) { scopedSession !== fresh }
+          // HTTP 404/405/501 are returned as typed HttpApiError; NetworkError indicates transport failure.
+          if (!ownsSession) closeScopedSession()
+          return CatalogSyncResult.Unavailable(stateRes.message, retryAfterSeconds = stateRes.retryAfterSeconds)
         }
       }
 
-      // Step 2: Pull catalog delta using sinceCatalogVersion and includeUnchanged=false.
-      val sinceVersion = storedVersions.catalogVersion.takeIf { it > 0L }
+      // Step 2: Pull catalog delta (or full snapshot when forceFullSnapshot=true, e.g. after 409 IMAGE_REPLACED).
+      val sinceVersion = if (forceFullSnapshot) null else storedVersions.catalogVersion.takeIf { it > 0L }
+      val includeUnchanged = forceFullSnapshot
       var res = client.fetchCatalog(
         session = session,
         sinceCatalogVersion = sinceVersion,
-        includeUnchanged = false,
+        includeUnchanged = includeUnchanged,
       )
       if (res is OwnerV2CallResult.AuthOrApprovalError && isRetryableSessionExpired(res)) {
         if (!ownsSession) closeScopedSession() else session.close()
@@ -953,7 +1064,7 @@ class LanV2OwnerSyncTransport(
           res = client.fetchCatalog(
             session = session,
             sinceCatalogVersion = sinceVersion,
-            includeUnchanged = false,
+            includeUnchanged = includeUnchanged,
           )
         }
       }
@@ -961,7 +1072,7 @@ class LanV2OwnerSyncTransport(
         is OwnerV2CallResult.Success -> mapCatalogResponse(
           dto = res.value,
           expectedBusinessId = businessId,
-          isIncremental = sinceVersion != null,
+          isIncremental = !forceFullSnapshot && sinceVersion != null,
         )
         is OwnerV2CallResult.HttpApiError -> {
           if (res.httpCode == 503 || res.errorCode == OwnerV2ErrorCodes.RECOVERY_IN_PROGRESS) {
@@ -1065,6 +1176,10 @@ class LanV2OwnerSyncTransport(
         is OwnerV2CallResult.HttpApiError -> when {
           res.httpCode == 404 && res.errorCode == OwnerV2ErrorCodes.IMAGE_REMOVED ->
             ProductImageDownloadResult.Removed(res.message)
+          res.httpCode == 404 && !res.errorCode.isNullOrBlank() ->
+            ProductImageDownloadResult.NotFound(res.message)
+          res.httpCode == 404 || res.httpCode == 405 || res.httpCode == 501 ->
+            ProductImageDownloadResult.UnsupportedByOwner(res.message)
           res.httpCode == 409 && res.errorCode == OwnerV2ErrorCodes.IMAGE_REPLACED ->
             ProductImageDownloadResult.Replaced(res.message)
           res.httpCode == 409 ->
@@ -1089,14 +1204,7 @@ class LanV2OwnerSyncTransport(
         }
         is OwnerV2CallResult.NetworkError -> {
           if (!ownsSession) closeScopedSession()
-          val msg = res.message
-          when {
-            msg.contains("HTTP 404") && msg.contains("image", ignoreCase = true) && !msg.contains("endpoint", ignoreCase = true) ->
-              ProductImageDownloadResult.NotFound(msg)
-            msg.contains("HTTP 404") || msg.contains("HTTP 405") || msg.contains("HTTP 501") ->
-              ProductImageDownloadResult.UnsupportedByOwner(msg)
-            else -> ProductImageDownloadResult.TransientFailure(msg, res.retryAfterSeconds)
-          }
+          ProductImageDownloadResult.TransientFailure(res.message, res.retryAfterSeconds)
         }
       }
     } finally {
@@ -1181,7 +1289,7 @@ class LanV2OwnerSyncTransport(
           businessId = dto.businessId,
           name = displayName,
           sortOrder = if (cat.displayOrder >= 0) cat.displayOrder else idx,
-          isActive = true,
+          isActive = cat.isActive,
         ),
       )
     }
@@ -1263,6 +1371,7 @@ class LanV2OwnerSyncTransport(
         imagesVersion = dto.imagesVersion,
         settingsVersion = dto.settingsVersion,
         deletedProductIds = dto.deletedProductIds,
+        deletedCategoryIds = dto.deletedCategoryIds,
         isIncremental = isIncremental,
       ),
     )
@@ -1271,6 +1380,7 @@ class LanV2OwnerSyncTransport(
   private fun convertPayloadToDraftWireDto(
     payload: SaleSyncPayload,
     deviceId: String,
+    categoryIdByProductId: Map<String, String> = emptyMap(),
   ): WireConversionResult {
     if (payload.items.isEmpty()) {
       return WireConversionResult.Rejected(
@@ -1278,12 +1388,11 @@ class LanV2OwnerSyncTransport(
         reason = "Sale has no line items and cannot be uploaded.",
       )
     }
-    val localMethod = PaymentMethod.entries.firstOrNull {
-      it.code.equals(payload.paymentMethodCode, ignoreCase = true)
-    } ?: return WireConversionResult.Rejected(
-      code = "UNMAPPED_PAYMENT_METHOD",
-      reason = "Unsupported local payment method '${payload.paymentMethodCode}' for Owner v2.",
-    )
+    val localMethod = PaymentMethod.fromCodeOrNull(payload.paymentMethodCode)
+      ?: return WireConversionResult.Rejected(
+        code = "UNMAPPED_PAYMENT_METHOD",
+        reason = "Unsupported local payment method '${payload.paymentMethodCode}' for Owner v2.",
+      )
     val ownerWireMethod = OwnerPaymentMethodCodec.toOwnerWireCodeOrNull(localMethod)
       ?: return WireConversionResult.Rejected(
         code = "UNMAPPED_PAYMENT_METHOD",
@@ -1303,12 +1412,14 @@ class LanV2OwnerSyncTransport(
     val wireItems = payload.items.map { item ->
       val unitPrice = LanV2SecureChannel.minorUnitsToWireDouble(item.unitPriceSnapshotMinor, fd)
       val lineTotal = LanV2SecureChannel.minorUnitsToWireDouble(item.finalLineTotalMinor, fd)
+      val resolvedCategoryId = categoryIdByProductId[item.productId]?.takeIf { it.isNotBlank() }
+        ?: item.categoryNameSnapshot
       SyncCartItemWireDto(
         id = item.saleItemId,
         productId = item.productId,
         productNameAmharic = "",
         productNameEnglish = item.productNameSnapshot,
-        productCategoryId = item.categoryNameSnapshot,
+        productCategoryId = resolvedCategoryId,
         unitPrice = unitPrice,
         costPrice = 0.0,
         unit = "PIECE",
@@ -1323,7 +1434,7 @@ class LanV2OwnerSyncTransport(
     }
 
     val expectedTaxRate = payload.taxRateBasisPoints?.let { bps ->
-      bps.toDouble() / 10_000.0
+      BigDecimal.valueOf(bps.toLong(), 4).toDouble()
     }
 
     // OwnerSyncServer strictly requires tx.cashierId == req.deviceId (otherwise SPOOFED_IDENTITY).
@@ -1361,14 +1472,19 @@ class LanV2OwnerSyncTransport(
     cfg: OwnerV2ConnectionConfig,
     err: OwnerV2CallResult.AuthOrApprovalError,
   ) {
+    // Reload latest config so reserved pendingSaleSequences / nextTxSequenceNumber are never overwritten by a stale snapshot.
+    val latest = when (val loadState = identityStore.loadConfigResult()) {
+      is IdentityLoadState.Ready -> loadState.config
+      else -> cfg
+    }
     val nextStatus = when (err.status) {
       OwnerV2DeviceStatus.REVOKED -> OwnerV2DeviceStatus.REVOKED
       OwnerV2DeviceStatus.PENDING_APPROVAL -> OwnerV2DeviceStatus.PENDING_APPROVAL
-      else -> cfg.deviceStatus
+      else -> latest.deviceStatus
     }
-    if (nextStatus != cfg.deviceStatus || err.message != cfg.lastStatusMessage) {
+    if (nextStatus != latest.deviceStatus || err.message != latest.lastStatusMessage) {
       identityStore.saveConfig(
-        cfg.copy(
+        latest.copy(
           deviceStatus = nextStatus,
           lastStatusMessage = err.message.take(200),
         ),
