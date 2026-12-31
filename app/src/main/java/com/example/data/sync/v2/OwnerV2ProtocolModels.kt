@@ -24,6 +24,25 @@ object OwnerV2RejectionReasons {
   const val INGESTION_ERROR = "INGESTION_ERROR"
 }
 
+object OwnerV2ErrorCodes {
+  const val CLOCK_SKEW_EXCEEDED = "CLOCK_SKEW_EXCEEDED"
+  const val SESSION_EXPIRED = "SESSION_EXPIRED"
+  const val CHALLENGE_INVALID = "CHALLENGE_INVALID"
+  const val CHALLENGE_EXPIRED = "CHALLENGE_EXPIRED"
+  const val RECOVERY_IN_PROGRESS = "RECOVERY_IN_PROGRESS"
+  const val IMAGE_REPLACED = "IMAGE_REPLACED"
+  const val IMAGE_REMOVED = "IMAGE_REMOVED"
+  const val PAYLOAD_TOO_LARGE = "PAYLOAD_TOO_LARGE"
+  const val RATE_LIMITED = "RATE_LIMITED"
+}
+
+data class OwnerV2ApiError(
+  val code: String?,
+  val message: String?,
+  val serverTimestamp: Long? = null,
+  val retryAfterSeconds: Int? = null,
+)
+
 enum class OwnerV2DeviceStatus {
   NOT_PAIRED,
   PENDING_APPROVAL,
@@ -110,6 +129,45 @@ data class AuthChallengeVerifyResponseDto(
   val authorized: Boolean,
   val authToken: String,
   val message: String,
+  val refreshRecommended: Boolean = false,
+  val sessionExpiresAtMs: Long? = null,
+)
+
+data class SessionRefreshRequestWireDto(
+  val sessionId: String,
+  val deviceId: String,
+  val businessId: String,
+  val clientTimestamp: Long,
+  val clientEphemeralPublicKey: String? = null,
+)
+
+data class SessionRefreshResponseWireDto(
+  val sessionId: String,
+  val deviceId: String,
+  val businessId: String,
+  val sessionExpiresAtMs: Long,
+  val refreshRecommended: Boolean = false,
+  val serverTimestamp: Long = 0L,
+  val serverEphemeralPublicKey: String? = null,
+)
+
+data class SyncStateRequestWireDto(
+  val deviceId: String,
+  val businessId: String,
+  val clientTimestamp: Long,
+)
+
+data class SyncStateResponseWireDto(
+  val businessId: String,
+  val catalogVersion: Long,
+  val productsVersion: Long,
+  val categoriesVersion: Long,
+  val imagesVersion: Long,
+  val settingsVersion: Long,
+  val recoveryInProgress: Boolean = false,
+  val serverTimestamp: Long = 0L,
+  val refreshRecommended: Boolean = false,
+  val sessionExpiresAtMs: Long? = null,
 )
 
 data class SecureFrameEnvelopeDto(
@@ -169,6 +227,8 @@ data class CatalogSyncRequestWireDto(
   val businessId: String,
   val timestamp: Long,
   val clientTimestamp: Long = timestamp,
+  val sinceCatalogVersion: Long? = null,
+  val includeUnchanged: Boolean = false,
 )
 
 data class ProductSyncWireDto(
@@ -177,7 +237,7 @@ data class ProductSyncWireDto(
   val nameEnglish: String,
   val categoryId: String,
   val price: Double,
-  val costPrice: Double,
+  val costPrice: Double = 0.0,
   val unit: String,
   val isWeightBased: Boolean,
   val stockQty: Double,
@@ -196,6 +256,10 @@ data class ProductSyncWireDto(
   val imageVersion: String? = null,
   val imageEndpoint: String? = null,
   val imageRemoved: Boolean = false,
+  val imageUpdatedAtMs: Long? = null,
+  val isAvailable: Boolean = true,
+  val isActive: Boolean = true,
+  val updatedAtEpochMs: Long? = null,
 )
 
 data class ProductImageSyncRequestWireDto(
@@ -203,25 +267,29 @@ data class ProductImageSyncRequestWireDto(
   val businessId: String,
   val productId: String,
   val imageId: String,
-  val offset: Long = 0L,
+  val offsetBytes: Long = 0L,
   val maxChunkBytes: Int = DEFAULT_IMAGE_CHUNK_BYTES,
   val clientTimestamp: Long,
 ) {
   companion object {
-    const val DEFAULT_IMAGE_CHUNK_BYTES = 256 * 1024
+    const val DEFAULT_IMAGE_CHUNK_BYTES = 128 * 1024
   }
 }
 
 data class ProductImageSyncResponseWireDto(
+  val businessId: String,
   val productId: String,
   val imageId: String,
   val mimeType: String?,
   val totalSizeBytes: Long,
   val sha256: String?,
   val version: String?,
-  val offset: Long,
-  val chunkBase64: String,
-  val eof: Boolean,
+  val offsetBytes: Long,
+  val chunkSizeBytes: Int,
+  val hasMore: Boolean,
+  val nextOffsetBytes: Long,
+  val dataB64: String,
+  val serverTimestamp: Long,
 )
 
 data class CategorySyncWireDto(
@@ -252,6 +320,16 @@ data class CatalogSyncResponseWireDto(
   val taxRateBasisPoints: Int? = null,
   val taxCalculationMode: String? = null,
   val financialConfigComplete: Boolean? = null,
+  val catalogVersion: Long = 0L,
+  val productsVersion: Long = 0L,
+  val categoriesVersion: Long = 0L,
+  val imagesVersion: Long = 0L,
+  val settingsVersion: Long = 0L,
+  val deletedProductIds: List<String> = emptyList(),
+  val upToDate: Boolean = false,
+  val recoveryInProgress: Boolean = false,
+  val refreshRecommended: Boolean = false,
+  val sessionExpiresAtMs: Long? = null,
 )
 
 data class SyncCartItemWireDto(
@@ -406,10 +484,81 @@ object OwnerV2JsonCodec {
 
   fun decodeHandshakeVerifyResponse(json: String): AuthChallengeVerifyResponseDto? = runCatching {
     val o = JSONObject(json)
+    val expiresAt = if (o.has("sessionExpiresAtMs") && !o.isNull("sessionExpiresAtMs")) {
+      o.optLong("sessionExpiresAtMs", 0L).takeIf { it > 0L }
+    } else if (o.has("expiresAtMs") && !o.isNull("expiresAtMs")) {
+      o.optLong("expiresAtMs", 0L).takeIf { it > 0L }
+    } else {
+      null
+    }
     AuthChallengeVerifyResponseDto(
       authorized = o.optBoolean("authorized", false),
       authToken = o.optString("authToken", ""),
       message = o.optString("message", ""),
+      refreshRecommended = o.optBoolean("refreshRecommended", false),
+      sessionExpiresAtMs = expiresAt,
+    )
+  }.getOrNull()
+
+  fun encodeSessionRefreshRequest(req: SessionRefreshRequestWireDto): String = JSONObject().apply {
+    put("sessionId", req.sessionId)
+    put("deviceId", req.deviceId)
+    put("businessId", req.businessId)
+    put("clientTimestamp", req.clientTimestamp)
+    if (!req.clientEphemeralPublicKey.isNullOrBlank()) {
+      put("clientEphemeralPublicKey", req.clientEphemeralPublicKey)
+    }
+  }.toString()
+
+  fun decodeSessionRefreshResponse(json: String): SessionRefreshResponseWireDto? = runCatching {
+    val o = JSONObject(json)
+    val sessionId = o.optString("sessionId", "").trim()
+      .ifBlank { o.optString("authToken", "").trim() }
+    val businessId = o.optString("businessId", "").trim()
+    val deviceId = o.optString("deviceId", "").trim()
+    if (sessionId.isEmpty() || businessId.isEmpty() || deviceId.isEmpty()) return@runCatching null
+    val expiresAt = if (o.has("sessionExpiresAtMs") && !o.isNull("sessionExpiresAtMs")) {
+      o.optLong("sessionExpiresAtMs", 0L)
+    } else {
+      o.optLong("expiresAtMs", 0L)
+    }
+    SessionRefreshResponseWireDto(
+      sessionId = sessionId,
+      deviceId = deviceId,
+      businessId = businessId,
+      sessionExpiresAtMs = expiresAt.coerceAtLeast(0L),
+      refreshRecommended = o.optBoolean("refreshRecommended", false),
+      serverTimestamp = o.optLong("serverTimestamp", 0L).coerceAtLeast(0L),
+      serverEphemeralPublicKey = o.optNullableString("serverEphemeralPublicKey"),
+    )
+  }.getOrNull()
+
+  fun encodeSyncStateRequest(req: SyncStateRequestWireDto): String = JSONObject().apply {
+    put("deviceId", req.deviceId)
+    put("businessId", req.businessId)
+    put("clientTimestamp", req.clientTimestamp)
+  }.toString()
+
+  fun decodeSyncStateResponse(json: String): SyncStateResponseWireDto? = runCatching {
+    val o = JSONObject(json)
+    val businessId = o.optString("businessId", "").trim()
+    if (businessId.isEmpty()) return@runCatching null
+    val expiresAt = if (o.has("sessionExpiresAtMs") && !o.isNull("sessionExpiresAtMs")) {
+      o.optLong("sessionExpiresAtMs", 0L).takeIf { it > 0L }
+    } else {
+      null
+    }
+    SyncStateResponseWireDto(
+      businessId = businessId,
+      catalogVersion = o.optLong("catalogVersion", 0L).coerceAtLeast(0L),
+      productsVersion = o.optLong("productsVersion", 0L).coerceAtLeast(0L),
+      categoriesVersion = o.optLong("categoriesVersion", 0L).coerceAtLeast(0L),
+      imagesVersion = o.optLong("imagesVersion", 0L).coerceAtLeast(0L),
+      settingsVersion = o.optLong("settingsVersion", 0L).coerceAtLeast(0L),
+      recoveryInProgress = o.optBoolean("recoveryInProgress", false),
+      serverTimestamp = o.optLong("serverTimestamp", 0L).coerceAtLeast(0L),
+      refreshRecommended = o.optBoolean("refreshRecommended", false),
+      sessionExpiresAtMs = expiresAt,
     )
   }.getOrNull()
 
@@ -477,6 +626,10 @@ object OwnerV2JsonCodec {
     // for ±5 min skew validation. Sending both keeps compatibility with Moshi default adapters.
     put("timestamp", req.timestamp)
     put("clientTimestamp", req.clientTimestamp)
+    if (req.sinceCatalogVersion != null && req.sinceCatalogVersion > 0L) {
+      put("sinceCatalogVersion", req.sinceCatalogVersion)
+    }
+    put("includeUnchanged", req.includeUnchanged)
   }.toString()
 
   private val VALID_UNIT_REGEX = Regex("^[A-Za-z][A-Za-z0-9_]{0,31}$")
@@ -495,7 +648,10 @@ object OwnerV2JsonCodec {
       0.0
     }
 
-    val categoriesJson = o.optJSONArray("categories") ?: return@runCatching null
+    val upToDate = o.optBoolean("upToDate", false)
+    val recoveryInProgress = o.optBoolean("recoveryInProgress", false)
+
+    val categoriesJson = o.optJSONArray("categories") ?: if (upToDate || recoveryInProgress) JSONArray() else return@runCatching null
     val categories = ArrayList<CategorySyncWireDto>(categoriesJson.length())
     val seenCategoryIds = HashSet<String>(categoriesJson.length())
     for (i in 0 until categoriesJson.length()) {
@@ -513,7 +669,7 @@ object OwnerV2JsonCodec {
       )
     }
 
-    val productsJson = o.optJSONArray("products") ?: return@runCatching null
+    val productsJson = o.optJSONArray("products") ?: if (upToDate || recoveryInProgress) JSONArray() else return@runCatching null
     val products = ArrayList<ProductSyncWireDto>(productsJson.length())
     val seenProductIds = HashSet<String>(productsJson.length())
     for (i in 0 until productsJson.length()) {
@@ -580,6 +736,18 @@ object OwnerV2JsonCodec {
           imageVersion = p.optNullableString("imageVersion"),
           imageEndpoint = p.optNullableString("imageEndpoint"),
           imageRemoved = p.optBoolean("imageRemoved", false),
+          imageUpdatedAtMs = if (p.has("imageUpdatedAtMs") && !p.isNull("imageUpdatedAtMs")) {
+            p.optLong("imageUpdatedAtMs", 0L).takeIf { it > 0L }
+          } else {
+            null
+          },
+          isAvailable = if (p.has("isAvailable") && !p.isNull("isAvailable")) p.optBoolean("isAvailable", true) else true,
+          isActive = if (p.has("isActive") && !p.isNull("isActive")) p.optBoolean("isActive", true) else true,
+          updatedAtEpochMs = if (p.has("updatedAtEpochMs") && !p.isNull("updatedAtEpochMs")) {
+            p.optLong("updatedAtEpochMs", 0L).takeIf { it > 0L }
+          } else {
+            null
+          },
         ),
       )
     }
@@ -632,6 +800,20 @@ object OwnerV2JsonCodec {
       null
     }
 
+    val deletedArr = o.optJSONArray("deletedProductIds")
+    val deletedProductIds = ArrayList<String>(deletedArr?.length() ?: 0)
+    if (deletedArr != null) {
+      for (i in 0 until deletedArr.length()) {
+        val id = deletedArr.optString(i, "").trim()
+        if (id.isNotEmpty()) deletedProductIds.add(id)
+      }
+    }
+    val sessionExpiresAtMs = if (o.has("sessionExpiresAtMs") && !o.isNull("sessionExpiresAtMs")) {
+      o.optLong("sessionExpiresAtMs", 0L).takeIf { it > 0L }
+    } else {
+      null
+    }
+
     CatalogSyncResponseWireDto(
       businessId = businessId,
       businessNameEnglish = o.optString("businessNameEnglish", ""),
@@ -652,6 +834,16 @@ object OwnerV2JsonCodec {
       taxRateBasisPoints = taxRateBasisPoints,
       taxCalculationMode = o.optNullableString("taxCalculationMode"),
       financialConfigComplete = financialConfigComplete,
+      catalogVersion = o.optLong("catalogVersion", 0L).coerceAtLeast(0L),
+      productsVersion = o.optLong("productsVersion", 0L).coerceAtLeast(0L),
+      categoriesVersion = o.optLong("categoriesVersion", 0L).coerceAtLeast(0L),
+      imagesVersion = o.optLong("imagesVersion", 0L).coerceAtLeast(0L),
+      settingsVersion = o.optLong("settingsVersion", 0L).coerceAtLeast(0L),
+      deletedProductIds = deletedProductIds,
+      upToDate = upToDate,
+      recoveryInProgress = recoveryInProgress,
+      refreshRecommended = o.optBoolean("refreshRecommended", false),
+      sessionExpiresAtMs = sessionExpiresAtMs,
     )
   }.getOrNull()
 
@@ -770,38 +962,75 @@ object OwnerV2JsonCodec {
     put("businessId", req.businessId)
     put("productId", req.productId)
     put("imageId", req.imageId)
-    put("offset", req.offset)
+    put("offsetBytes", req.offsetBytes)
     put("maxChunkBytes", req.maxChunkBytes)
     put("clientTimestamp", req.clientTimestamp)
   }.toString()
 
   fun decodeProductImageResponse(json: String): ProductImageSyncResponseWireDto? = runCatching {
     val o = JSONObject(json)
+    val businessId = o.optString("businessId", "").trim()
     val productId = o.optString("productId", "").trim()
     val imageId = o.optString("imageId", "").trim()
-    val chunkB64 = o.optString("chunkBase64", o.optString("dataBase64", ""))
-    if (productId.isEmpty() || imageId.isEmpty()) return@runCatching null
+    if (businessId.isEmpty() || productId.isEmpty() || imageId.isEmpty()) return@runCatching null
+    if (!o.has("dataB64") || o.isNull("dataB64")) return@runCatching null
+    if (!o.has("hasMore") || o.isNull("hasMore")) return@runCatching null
+    if (!o.has("offsetBytes") || o.isNull("offsetBytes")) return@runCatching null
+    if (!o.has("nextOffsetBytes") || o.isNull("nextOffsetBytes")) return@runCatching null
     val totalSize = o.optLong("totalSizeBytes", -1L)
     if (totalSize < 0L) return@runCatching null
-    val offset = o.optLong("offset", 0L).coerceAtLeast(0L)
+    val offsetBytes = o.optLong("offsetBytes", -1L)
+    val chunkSizeBytes = o.optInt("chunkSizeBytes", -1)
+    val nextOffsetBytes = o.optLong("nextOffsetBytes", -1L)
+    if (offsetBytes < 0L || chunkSizeBytes < 0 || nextOffsetBytes < offsetBytes) return@runCatching null
+    val hasMore = o.optBoolean("hasMore", false)
+    val dataB64 = o.optString("dataB64", "")
+    val serverTimestamp = o.optLong("serverTimestamp", 0L).coerceAtLeast(0L)
     ProductImageSyncResponseWireDto(
+      businessId = businessId,
       productId = productId,
       imageId = imageId,
       mimeType = o.optNullableString("mimeType"),
       totalSizeBytes = totalSize,
       sha256 = o.optNullableString("sha256")?.lowercase(),
       version = o.optNullableString("version"),
-      offset = offset,
-      chunkBase64 = chunkB64,
-      eof = o.optBoolean("eof", true),
+      offsetBytes = offsetBytes,
+      chunkSizeBytes = chunkSizeBytes,
+      hasMore = hasMore,
+      nextOffsetBytes = nextOffsetBytes,
+      dataB64 = dataB64,
+      serverTimestamp = serverTimestamp,
     )
   }.getOrNull()
 
-  fun decodeErrorMessage(json: String): String? = runCatching {
+  fun decodeApiError(json: String): OwnerV2ApiError? = runCatching {
     val o = JSONObject(json)
-    val msg = o.optString("message", "").ifBlank { o.optString("error", "") }
-    msg.trim().takeIf { it.isNotEmpty() }
+    val rawCode = o.optString("code", "").ifBlank { o.optString("errorCode", "") }.trim()
+    val code = rawCode.takeIf { it.isNotEmpty() }?.uppercase(java.util.Locale.ROOT)
+    val msg = o.optString("message", "").ifBlank { o.optString("error", "") }.trim()
+      .takeIf { it.isNotEmpty() }
+    val serverTimestamp = if (o.has("serverTimestamp") && !o.isNull("serverTimestamp")) {
+      o.optLong("serverTimestamp", 0L).takeIf { it > 0L }
+    } else {
+      null
+    }
+    val retryAfterSeconds = if (o.has("retryAfterSeconds") && !o.isNull("retryAfterSeconds")) {
+      o.optInt("retryAfterSeconds", -1).takeIf { it >= 0 }
+    } else {
+      null
+    }
+    if (code == null && msg == null && serverTimestamp == null && retryAfterSeconds == null) {
+      return@runCatching null
+    }
+    OwnerV2ApiError(
+      code = code,
+      message = msg,
+      serverTimestamp = serverTimestamp,
+      retryAfterSeconds = retryAfterSeconds,
+    )
   }.getOrNull()
+
+  fun decodeErrorMessage(json: String): String? = decodeApiError(json)?.message
 
   private fun JSONObject.optNullableString(key: String): String? =
     if (!has(key) || isNull(key)) null else optString(key).takeIf { it.isNotBlank() }

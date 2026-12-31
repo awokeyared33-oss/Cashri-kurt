@@ -123,7 +123,11 @@ sealed class SaleSyncAck {
   ) : SaleSyncAck()
 
   /** Temporary network/server failure; local sale stays safely queued for bounded retry. */
-  data class TransientFailure(val reason: String) : SaleSyncAck()
+  data class TransientFailure(
+    val reason: String,
+    val retryAfterSeconds: Int? = null,
+    val isRecoveryInProgress: Boolean = false,
+  ) : SaleSyncAck()
 
   /** Owner rejected authentication token or session expired. Stop batch immediately. */
   data class AuthFailed(
@@ -149,6 +153,7 @@ data class ProductImageDescriptor(
   val version: String? = null,
   val endpoint: String? = null,
   val removed: Boolean = false,
+  val imageUpdatedAtMs: Long? = null,
 ) {
   val hasDownloadableImage: Boolean
     get() = !removed &&
@@ -169,8 +174,10 @@ sealed class ProductImageDownloadResult {
 
   data class UnsupportedByOwner(val reason: String) : ProductImageDownloadResult()
   data class NotFound(val reason: String) : ProductImageDownloadResult()
+  data class Removed(val reason: String) : ProductImageDownloadResult()
+  data class Replaced(val reason: String) : ProductImageDownloadResult()
   data class Rejected(val reason: String) : ProductImageDownloadResult()
-  data class TransientFailure(val reason: String) : ProductImageDownloadResult()
+  data class TransientFailure(val reason: String, val retryAfterSeconds: Int? = null) : ProductImageDownloadResult()
   data class AuthFailed(val reason: String, val isPermanent: Boolean = false) : ProductImageDownloadResult()
 }
 
@@ -184,18 +191,35 @@ data class CatalogSyncPayload(
   val serverTimestampEpochMs: Long,
   val financialConfig: AuthoritativeFinancialConfig? = null,
   val productImageDescriptors: List<ProductImageDescriptor> = emptyList(),
+  val catalogVersion: Long = 0L,
+  val productsVersion: Long = 0L,
+  val categoriesVersion: Long = 0L,
+  val imagesVersion: Long = 0L,
+  val settingsVersion: Long = 0L,
+  val deletedProductIds: List<String> = emptyList(),
+  val isIncremental: Boolean = false,
 )
 
 sealed class CatalogSyncResult {
   data class Updated(val payload: CatalogSyncPayload) : CatalogSyncResult()
   data object NoChanges : CatalogSyncResult()
+  data class RecoveryInProgress(
+    val reason: String,
+    val retryAfterSeconds: Int = 5,
+  ) : CatalogSyncResult()
   data class AuthFailed(
     val reason: String,
     val isPermanent: Boolean = false,
   ) : CatalogSyncResult()
   data class BusinessMismatch(val reason: String) : CatalogSyncResult()
-  data class Unavailable(val reason: String) : CatalogSyncResult()
-  data class Failed(val reason: String) : CatalogSyncResult()
+  data class Unavailable(
+    val reason: String,
+    val retryAfterSeconds: Int? = null,
+  ) : CatalogSyncResult()
+  data class Failed(
+    val reason: String,
+    val retryAfterSeconds: Int? = null,
+  ) : CatalogSyncResult()
 }
 
 /**
@@ -376,9 +400,15 @@ sealed class SyncRunResult {
     val failedCount: Int,
     val rejectedCount: Int,
     val message: String,
+    val retryAfterSeconds: Int? = null,
+    val isRecoveryInProgress: Boolean = false,
   ) : SyncRunResult()
 
-  data class Unavailable(val reason: String) : SyncRunResult()
+  data class Unavailable(
+    val reason: String,
+    val retryAfterSeconds: Int? = null,
+    val isRecoveryInProgress: Boolean = false,
+  ) : SyncRunResult()
 
   data class AuthRequired(val reason: String) : SyncRunResult()
 

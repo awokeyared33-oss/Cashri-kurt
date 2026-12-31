@@ -42,6 +42,7 @@ import com.example.data.sync.v2.OwnerV2LanClient
 import com.example.data.sync.v2.OwnerV2NetworkMonitor
 import com.example.data.sync.v2.OwnerV2PreAuthPairingController
 import com.example.data.sync.v2.OwnerV2SyncDiagnostics
+import com.example.data.sync.v2.SharedPreferencesOwnerV2CatalogVersionStore
 import com.example.domain.auth.SessionState
 import com.example.ui.navigation.KJAppRoot
 import com.example.ui.theme.KurtJamboCashierTheme
@@ -110,11 +111,13 @@ class MainActivity : ComponentActivity() {
       identityStore = ownerV2IdentityStore,
       client = ownerV2Client,
     )
+    val catalogVersionStore = SharedPreferencesOwnerV2CatalogVersionStore(applicationContext)
     val ownerV2SyncTransport = LanV2OwnerSyncTransport(
       identityStore = ownerV2IdentityStore,
       client = ownerV2Client,
       endpointResolver = endpointResolver,
       diagnostics = syncDiagnostics,
+      catalogVersionStore = catalogVersionStore,
     )
     val networkHelper = AndroidOwnerV2NetworkHelper(applicationContext)
     val preAuthPairingController = OwnerV2PreAuthPairingController(
@@ -147,6 +150,7 @@ class MainActivity : ComponentActivity() {
         )
       },
       productImageStorage = productImageStorage,
+      catalogVersionStore = catalogVersionStore,
     )
     val staffAndShiftRepository = RoomStaffAndShiftRepository(database.staffShiftDao())
 

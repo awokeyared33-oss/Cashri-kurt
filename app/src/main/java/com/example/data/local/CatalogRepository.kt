@@ -42,6 +42,14 @@ interface CatalogRepository {
     updatedAtEpochMs: Long = System.currentTimeMillis(),
   ) = saveCatalog(categories, products, updatedAtEpochMs)
 
+  suspend fun saveIncrementalCatalogDelta(
+    businessId: String,
+    categories: List<CatalogCategory>,
+    products: List<CatalogProduct>,
+    deletedProductIds: List<String>,
+    updatedAtEpochMs: Long = System.currentTimeMillis(),
+  ) = saveCatalog(categories, products, updatedAtEpochMs)
+
   suspend fun getProductImagePaths(businessId: String): Map<String, String> = emptyMap()
 
   suspend fun updateProductImageLocalPath(
@@ -190,7 +198,7 @@ class RoomCatalogRepository(
         }
         dao.saveCatalogAtomically(
           categories = categories.map { it.toEntity(updatedAtEpochMs) },
-          products = preservedProducts.map { it.toEntity(updatedAtEpochMs) },
+          products = preservedProducts.map { it.toEntity(it.updatedAtEpochMs ?: updatedAtEpochMs) },
           reconcileBusinessId = businessId,
           updatedAtEpochMs = updatedAtEpochMs,
         )
@@ -200,6 +208,57 @@ class RoomCatalogRepository(
     }
     if (completed == null) {
       throw IllegalStateException("Catalog snapshot deferred while database maintenance or recovery is active.")
+    }
+  }
+
+  override suspend fun saveIncrementalCatalogDelta(
+    businessId: String,
+    categories: List<CatalogCategory>,
+    products: List<CatalogProduct>,
+    deletedProductIds: List<String>,
+    updatedAtEpochMs: Long,
+  ) = withContext(ioDispatcher) {
+    if (businessId.isBlank()) return@withContext
+    if (categories.isEmpty() && products.isEmpty() && deletedProductIds.isEmpty()) return@withContext
+    val completed = recoveryGate.runWithWriteAccess {
+      ensureStorageForSnapshot(categories.size, products.size)
+      try {
+        val existingImagePaths = dao.getProductImagePaths(businessId)
+          .mapNotNull { ref ->
+            val p = ref.imageLocalPath?.takeIf { it.isNotBlank() } ?: return@mapNotNull null
+            ref.id to p
+          }
+          .toMap()
+        val preservedProducts = products.map { product ->
+          if (product.imageLocalPath.isNullOrBlank()) {
+            val existing = existingImagePaths[product.id]
+            if (existing != null) product.copy(imageLocalPath = existing) else product
+          } else {
+            product
+          }
+        }
+        dao.saveCatalogAtomically(
+          categories = categories.map { it.toEntity(updatedAtEpochMs) },
+          products = preservedProducts.map { it.toEntity(it.updatedAtEpochMs ?: updatedAtEpochMs) },
+          reconcileBusinessId = null,
+          updatedAtEpochMs = updatedAtEpochMs,
+        )
+        val cleanDeleted = deletedProductIds.map { it.trim() }.filter { it.isNotEmpty() }.distinct()
+        if (cleanDeleted.isNotEmpty()) {
+          for (chunk in cleanDeleted.chunked(CatalogDao.SQL_IN_BATCH_SIZE)) {
+            dao.deactivateProductsByIds(
+              businessId = businessId,
+              ids = chunk,
+              updatedAtEpochMs = updatedAtEpochMs,
+            )
+          }
+        }
+      } catch (e: Exception) {
+        throw wrapStorageException(e, "Unable to apply incremental catalog update. Previous catalog kept.")
+      }
+    }
+    if (completed == null) {
+      throw IllegalStateException("Incremental catalog update deferred while database maintenance or recovery is active.")
     }
   }
 
@@ -341,6 +400,7 @@ private fun LocalProductEntity.toDomain() = CatalogProduct(
   trackStock = trackStock,
   stockQuantity = stockQuantity,
   isTaxable = isTaxable,
+  updatedAtEpochMs = updatedAtEpochMs,
 )
 
 private fun CatalogProduct.toEntity(updatedAtEpochMs: Long) = LocalProductEntity(

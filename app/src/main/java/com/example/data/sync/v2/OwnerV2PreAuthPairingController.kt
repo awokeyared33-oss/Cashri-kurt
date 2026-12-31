@@ -160,6 +160,16 @@ class OwnerV2PreAuthPairingController(
           return@withContext mapAuthError(statusRes)
         }
 
+        is OwnerV2CallResult.HttpApiError -> {
+          return@withContext PreAuthPairingOutcome.NetworkUnavailable(
+            data = data,
+            host = data.host,
+            port = data.port,
+            localNetworkState = localNet,
+            message = statusRes.message,
+          )
+        }
+
         is OwnerV2CallResult.Success -> {
           val statusDto = statusRes.value
           if (statusDto.businessId.isNotBlank() &&
@@ -303,6 +313,17 @@ class OwnerV2PreAuthPairingController(
           mapAuthError(regRes)
         }
 
+        is OwnerV2CallResult.HttpApiError -> {
+          saveStatus(OwnerV2DeviceStatus.NOT_PAIRED, regRes.message)
+          PreAuthPairingOutcome.NetworkUnavailable(
+            data = data,
+            host = data.host,
+            port = data.port,
+            localNetworkState = localNet,
+            message = regRes.message,
+          )
+        }
+
         is OwnerV2CallResult.NetworkError -> {
           saveStatus(OwnerV2DeviceStatus.NOT_PAIRED, regRes.message)
           PreAuthPairingOutcome.NetworkUnavailable(
@@ -428,6 +449,14 @@ class OwnerV2PreAuthPairingController(
         saveStatus(OwnerV2DeviceStatus.REJECTED, sessionRes.message)
         PreAuthPairingOutcome.InvalidQr(sessionRes.message)
       }
+
+      is OwnerV2CallResult.HttpApiError -> PreAuthPairingOutcome.NetworkUnavailable(
+        data = null,
+        host = host,
+        port = port,
+        localNetworkState = networkHelper?.currentLocalNetworkState() ?: LocalNetworkState.UNKNOWN,
+        message = sessionRes.message,
+      )
 
       is OwnerV2CallResult.NetworkError -> PreAuthPairingOutcome.NetworkUnavailable(
         data = null,

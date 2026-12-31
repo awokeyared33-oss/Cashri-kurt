@@ -92,6 +92,7 @@ class RoomOwnerSyncCoordinator(
   private val financialConfigStorage: FinancialConfigStorage? = null,
   private val onFinancialConfigUpdated: (suspend (AuthoritativeFinancialConfig) -> Unit)? = null,
   private val productImageStorage: ProductImageStorage? = null,
+  private val catalogVersionStore: com.example.data.sync.v2.OwnerV2CatalogVersionStore? = null,
 ) : OwnerSyncCoordinator {
 
   private val syncMutex = Mutex()
@@ -422,6 +423,8 @@ class RoomOwnerSyncCoordinator(
         var failedCount = 0
         var rejectedCount = 0
         var lastError: String? = null
+        var lastRetryAfterSeconds: Int? = null
+        var isRecoveryInProgress = false
         var authFailedReason: String? = null
         var authFailedPermanent = false
         var mismatchReason: String? = null
@@ -560,6 +563,12 @@ class RoomOwnerSyncCoordinator(
                   )
                   failedCount++
                   lastError = safeReason
+                  if (ack.retryAfterSeconds != null) {
+                    lastRetryAfterSeconds = maxOf(lastRetryAfterSeconds ?: 0, ack.retryAfterSeconds)
+                  }
+                  if (ack.isRecoveryInProgress) {
+                    isRecoveryInProgress = true
+                  }
                 }
 
                 is SaleSyncAck.AuthFailed -> {
@@ -692,22 +701,66 @@ class RoomOwnerSyncCoordinator(
                   financialConfigStorage.save(financialConfig)
                   savedNewFinancialConfig = true
                 }
-                catalogRepository.saveFullCatalogSnapshot(
-                  businessId = verifiedBusinessId,
-                  categories = payload.categories,
-                  products = payload.products,
-                  updatedAtEpochMs = payload.serverTimestampEpochMs,
-                )
+                if (payload.isIncremental) {
+                  catalogRepository.saveIncrementalCatalogDelta(
+                    businessId = verifiedBusinessId,
+                    categories = payload.categories,
+                    products = payload.products,
+                    deletedProductIds = payload.deletedProductIds,
+                    updatedAtEpochMs = payload.serverTimestampEpochMs,
+                  )
+                } else {
+                  catalogRepository.saveFullCatalogSnapshot(
+                    businessId = verifiedBusinessId,
+                    categories = payload.categories,
+                    products = payload.products,
+                    updatedAtEpochMs = payload.serverTimestampEpochMs,
+                  )
+                }
+                if (payload.deletedProductIds.isNotEmpty()) {
+                  val existingPaths = runCatching { catalogRepository.getProductImagePaths(verifiedBusinessId) }
+                    .getOrDefault(emptyMap())
+                  for (deletedId in payload.deletedProductIds) {
+                    val cleanId = deletedId.trim()
+                    if (cleanId.isEmpty()) continue
+                    val oldPath = existingPaths[cleanId]
+                    if (!oldPath.isNullOrBlank() && productImageStorage != null) {
+                      runCatching { productImageStorage.removeImageFile(oldPath) }
+                    }
+                    runCatching {
+                      catalogRepository.updateProductImageLocalPath(
+                        businessId = verifiedBusinessId,
+                        productId = cleanId,
+                        imageLocalPath = null,
+                        updatedAtEpochMs = payload.serverTimestampEpochMs,
+                      )
+                    }
+                    catalogVersionStore?.clearImageUpdatedAtMs(verifiedBusinessId, cleanId)
+                  }
+                }
                 if (financialConfig != null) {
                   onFinancialConfigUpdated?.invoke(financialConfig)
                 }
+                if (payload.catalogVersion > 0L) {
+                  catalogVersionStore?.save(
+                    businessId = verifiedBusinessId,
+                    snapshot = com.example.data.sync.v2.CatalogVersionSnapshot(
+                      catalogVersion = payload.catalogVersion,
+                      productsVersion = payload.productsVersion,
+                      categoriesVersion = payload.categoriesVersion,
+                      imagesVersion = payload.imagesVersion,
+                      settingsVersion = payload.settingsVersion,
+                      updatedAtEpochMs = payload.serverTimestampEpochMs,
+                    ),
+                  )
+                }
                 com.example.data.cache.CacheHygieneManager.shared.onProductOrCategoryChanged()
-                catalogUpdatedCount = payload.products.size
+                catalogUpdatedCount = payload.products.size + payload.deletedProductIds.size
                 catalogSyncEpochMs = clockMs()
                 diagnostics.record(
                   com.example.data.sync.v2.SyncDiagnosticStage.ROOM_TRANSACTION,
                   true,
-                  "Committed catalog snapshot: products=${payload.products.size}, categories=${payload.categories.size}, finComplete=${financialConfig?.isCompleteForCheckout}",
+                  "Committed catalog ${if (payload.isIncremental) "delta" else "snapshot"}: products=${payload.products.size}, deleted=${payload.deletedProductIds.size}, categories=${payload.categories.size}, ver=${payload.catalogVersion}, finComplete=${financialConfig?.isCompleteForCheckout}",
                 )
                 // Best-effort product image sync: never rolls back or fails the catalog commit.
                 if (productImageStorage != null && payload.productImageDescriptors.isNotEmpty()) {
@@ -716,6 +769,8 @@ class RoomOwnerSyncCoordinator(
                     descriptors = payload.productImageDescriptors,
                     storage = productImageStorage,
                     serverTimestampEpochMs = payload.serverTimestampEpochMs,
+                    connectionToken = currentSnapshot.connectionToken,
+                    allowReplacedRefresh = true,
                   )
                 }
               } catch (dbErr: Exception) {
@@ -740,6 +795,21 @@ class RoomOwnerSyncCoordinator(
                   msg,
                 )
               }
+            }
+
+            is CatalogSyncResult.RecoveryInProgress -> {
+              failedCount++
+              isRecoveryInProgress = true
+              lastRetryAfterSeconds = maxOf(lastRetryAfterSeconds ?: 0, catalogResult.retryAfterSeconds.coerceAtLeast(1))
+              lastError = sanitizeErrorSummary(
+                catalogResult.reason,
+                "Owner database recovery in progress. Sync will retry shortly.",
+              )
+              diagnostics.record(
+                com.example.data.sync.v2.SyncDiagnosticStage.HTTP_STATUS,
+                false,
+                "Owner recovery in progress; retryAfter=${catalogResult.retryAfterSeconds}s",
+              )
             }
 
             CatalogSyncResult.NoChanges -> {
@@ -791,6 +861,9 @@ class RoomOwnerSyncCoordinator(
 
             is CatalogSyncResult.Unavailable -> {
               failedCount++
+              if (catalogResult.retryAfterSeconds != null) {
+                lastRetryAfterSeconds = maxOf(lastRetryAfterSeconds ?: 0, catalogResult.retryAfterSeconds)
+              }
               lastError = sanitizeErrorSummary(
                 catalogResult.reason,
                 "Owner is unreachable on the local network.",
@@ -804,6 +877,9 @@ class RoomOwnerSyncCoordinator(
 
             is CatalogSyncResult.Failed -> {
               failedCount++
+              if (catalogResult.retryAfterSeconds != null) {
+                lastRetryAfterSeconds = maxOf(lastRetryAfterSeconds ?: 0, catalogResult.retryAfterSeconds)
+              }
               lastError = sanitizeErrorSummary(catalogResult.reason, "Catalog refresh failed.")
               diagnostics.record(
                 com.example.data.sync.v2.SyncDiagnosticStage.CATALOG_PARSE,
@@ -839,6 +915,8 @@ class RoomOwnerSyncCoordinator(
               failedCount = failedCount,
               rejectedCount = rejectedCount,
               message = lastError ?: "Some items could not be synchronized. Saved sales remain safe.",
+              retryAfterSeconds = lastRetryAfterSeconds,
+              isRecoveryInProgress = isRecoveryInProgress,
             )
           } else {
             diagnostics.record(
@@ -882,6 +960,8 @@ class RoomOwnerSyncCoordinator(
     descriptors: List<ProductImageDescriptor>,
     storage: ProductImageStorage,
     serverTimestampEpochMs: Long,
+    connectionToken: String? = null,
+    allowReplacedRefresh: Boolean = true,
   ) {
     val existingPaths = runCatching { catalogRepository.getProductImagePaths(businessId) }
       .getOrDefault(emptyMap())
@@ -889,6 +969,7 @@ class RoomOwnerSyncCoordinator(
     var removed = 0
     var failed = 0
     var unsupported = false
+    val replacedProductIds = LinkedHashSet<String>()
 
     for (descriptor in descriptors) {
       if (!BusinessIdentityVerifier.verifyRecordBelongsToBusiness(businessId, descriptor.businessId)) {
@@ -907,11 +988,17 @@ class RoomOwnerSyncCoordinator(
             updatedAtEpochMs = serverTimestampEpochMs,
           )
         }
+        catalogVersionStore?.clearImageUpdatedAtMs(businessId, descriptor.productId)
         removed++
         continue
       }
       if (!descriptor.hasDownloadableImage || unsupported) continue
-      if (storage.isLocalImageCurrent(previousPath, descriptor.sha256, descriptor.sizeBytes)) {
+      val storedUpdatedAt = catalogVersionStore?.getImageUpdatedAtMs(businessId, descriptor.productId)
+      val timestampChanged = descriptor.imageUpdatedAtMs != null &&
+        descriptor.imageUpdatedAtMs > 0L &&
+        storedUpdatedAt != null &&
+        descriptor.imageUpdatedAtMs != storedUpdatedAt
+      if (!timestampChanged && storage.isLocalImageCurrent(previousPath, descriptor.sha256, descriptor.sizeBytes)) {
         continue
       }
       when (val result = runCatching { syncTransport.downloadProductImage(businessId, descriptor) }.getOrNull()) {
@@ -934,7 +1021,36 @@ class RoomOwnerSyncCoordinator(
                 updatedAtEpochMs = serverTimestampEpochMs,
               )
             }
+            if (descriptor.imageUpdatedAtMs != null && descriptor.imageUpdatedAtMs > 0L) {
+              catalogVersionStore?.saveImageUpdatedAtMs(
+                businessId = businessId,
+                productId = descriptor.productId,
+                imageUpdatedAtMs = descriptor.imageUpdatedAtMs,
+              )
+            }
             downloaded++
+          } else {
+            failed++
+          }
+        }
+        is ProductImageDownloadResult.Removed -> {
+          if (!previousPath.isNullOrBlank()) {
+            storage.removeImageFile(previousPath)
+          }
+          runCatching {
+            catalogRepository.updateProductImageLocalPath(
+              businessId = businessId,
+              productId = descriptor.productId,
+              imageLocalPath = null,
+              updatedAtEpochMs = serverTimestampEpochMs,
+            )
+          }
+          catalogVersionStore?.clearImageUpdatedAtMs(businessId, descriptor.productId)
+          removed++
+        }
+        is ProductImageDownloadResult.Replaced -> {
+          if (allowReplacedRefresh) {
+            replacedProductIds.add(descriptor.productId)
           } else {
             failed++
           }
@@ -951,6 +1067,31 @@ class RoomOwnerSyncCoordinator(
         null,
         -> {
           failed++
+        }
+      }
+    }
+
+    // At most one bounded catalog refresh + image retry when Owner returned 409 IMAGE_REPLACED.
+    if (allowReplacedRefresh && replacedProductIds.isNotEmpty() && !unsupported) {
+      val refreshedCatalog = runCatching {
+        syncTransport.fetchCatalog(
+          businessId = businessId,
+          connectionToken = connectionToken,
+          sinceEpochMs = null,
+        )
+      }.getOrNull()
+      if (refreshedCatalog is CatalogSyncResult.Updated) {
+        val refreshedDescriptors = refreshedCatalog.payload.productImageDescriptors
+          .filter { it.productId in replacedProductIds }
+        if (refreshedDescriptors.isNotEmpty()) {
+          syncProductImagesBestEffort(
+            businessId = businessId,
+            descriptors = refreshedDescriptors,
+            storage = storage,
+            serverTimestampEpochMs = refreshedCatalog.payload.serverTimestampEpochMs,
+            connectionToken = connectionToken,
+            allowReplacedRefresh = false,
+          )
         }
       }
     }

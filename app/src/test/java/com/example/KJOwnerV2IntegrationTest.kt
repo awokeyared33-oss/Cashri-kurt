@@ -1105,15 +1105,16 @@ class KJOwnerV2IntegrationTest {
   @Test
   fun executeRequest_rejectsOutboundBodyExceedingMaxHttpBodyBytes() {
     val client = OwnerV2LanClient(identityStore = InMemoryOwnerV2IdentityStore(), clockMs = { fixedNow })
-    val oversized = "x".repeat(LanV2SecureChannel.MAX_HTTP_BODY_BYTES + 1)
-    assertNull(
-      client.executeRequest(
-        host = "127.0.0.1",
-        port = 8089,
-        method = "POST",
-        path = "/api/v2/transactions/push",
-        body = oversized,
-      ),
+    val oversized = "x".repeat(LanV2SecureChannel.MAX_OWNER_HTTP_BODY_BYTES + 1)
+    val resp = client.executeRequest(
+      host = "127.0.0.1",
+      port = 8089,
+      method = "POST",
+      path = "/api/v2/transactions/push",
+      body = oversized,
     )
+    assertNotNull(resp)
+    assertEquals(413, resp!!.code)
+    assertTrue(resp.body.contains("PAYLOAD_TOO_LARGE"))
   }
 }

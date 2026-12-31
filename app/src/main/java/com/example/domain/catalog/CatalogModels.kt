@@ -143,6 +143,7 @@ data class CatalogProduct(
   val stockQuantity: Int? = null,
   val isTaxable: Boolean = true,
   val modifierGroups: List<ProductModifierGroup> = emptyList(),
+  val updatedAtEpochMs: Long? = null,
 ) {
   val formattedPrice: String
     get() = MoneyFormatter.formatMinorUnits(unitPriceMinor)

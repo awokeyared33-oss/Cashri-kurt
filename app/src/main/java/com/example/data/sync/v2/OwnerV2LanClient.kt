@@ -23,7 +23,8 @@ class OwnerV2Session internal constructor(
   internal val trafficKeys: LanV2SecureChannel.SessionKeys,
   var nextC2sSeq: Long = 1L,
   var expectedS2cSeq: Long = 1L,
-  val expiresAtEpochMs: Long? = null,
+  @Volatile var expiresAtEpochMs: Long? = null,
+  @Volatile var refreshRecommended: Boolean = false,
 ) : AutoCloseable {
   @Volatile
   var isClosed: Boolean = false
@@ -42,7 +43,28 @@ class OwnerV2Session internal constructor(
   }
 
   fun isExpired(nowEpochMs: Long): Boolean =
-    expiresAtEpochMs != null && nowEpochMs >= expiresAtEpochMs
+    expiresAtEpochMs?.let { nowEpochMs >= it } ?: false
+
+  fun shouldRefresh(
+    nowEpochMs: Long,
+    bufferMs: Long = LanV2SecureChannel.SESSION_REFRESH_BUFFER_MS,
+  ): Boolean {
+    if (refreshRecommended) return true
+    val exp = expiresAtEpochMs ?: return false
+    return nowEpochMs + bufferMs >= exp
+  }
+
+  fun updateExpiryMetadata(
+    sessionExpiresAtMs: Long?,
+    refreshRecommended: Boolean,
+  ) {
+    if (sessionExpiresAtMs != null && sessionExpiresAtMs > 0L) {
+      this.expiresAtEpochMs = sessionExpiresAtMs
+    }
+    if (refreshRecommended) {
+      this.refreshRecommended = true
+    }
+  }
 
   override fun close() {
     synchronized(this) {
@@ -63,10 +85,23 @@ sealed class OwnerV2CallResult<out T> {
     val status: OwnerV2DeviceStatus?,
     val httpCode: Int,
     val message: String,
+    val errorCode: String? = null,
+    val retryAfterSeconds: Int? = null,
+    val serverTimestamp: Long? = null,
+  ) : OwnerV2CallResult<Nothing>()
+  data class HttpApiError(
+    val httpCode: Int,
+    val errorCode: String?,
+    val message: String,
+    val retryAfterSeconds: Int? = null,
+    val serverTimestamp: Long? = null,
   ) : OwnerV2CallResult<Nothing>()
   data class IdentityMismatch(val message: String) : OwnerV2CallResult<Nothing>()
   data class ProtocolDowngradeBlocked(val message: String) : OwnerV2CallResult<Nothing>()
-  data class NetworkError(val message: String) : OwnerV2CallResult<Nothing>()
+  data class NetworkError(
+    val message: String,
+    val retryAfterSeconds: Int? = null,
+  ) : OwnerV2CallResult<Nothing>()
 }
 
 data class OwnerV2RegistrationOutcome(
@@ -98,9 +133,33 @@ class OwnerV2LanClient(
   private val diagnostics: OwnerV2SyncDiagnostics = OwnerV2SyncDiagnostics.default,
 ) {
 
+  @Volatile
+  private var clockOffsetMs: Long = 0L
+
+  fun adjustedClockMs(): Long = clockMs() + clockOffsetMs
+
+  fun currentClockOffsetMs(): Long = clockOffsetMs
+
+  fun resetClockOffset() {
+    clockOffsetMs = 0L
+  }
+
+  /**
+   * Computes and applies a bounded clock offset from an authoritative Owner `serverTimestamp`.
+   * Returns `true` when the offset is valid and applied, `false` if rejected as out of bounds.
+   */
+  fun applyClockOffsetFromServerTimestamp(serverTimestamp: Long?): Boolean {
+    if (serverTimestamp == null || serverTimestamp <= 0L) return false
+    val delta = serverTimestamp - clockMs()
+    if (abs(delta) > LanV2SecureChannel.MAX_CLOCK_OFFSET_MS) return false
+    clockOffsetMs = delta
+    return true
+  }
+
   data class RawHttpResponse(
     val code: Int,
     val body: String,
+    val retryAfterSeconds: Int? = null,
   ) {
     val isSuccessful: Boolean get() = code in 200..299
   }
@@ -169,7 +228,7 @@ class OwnerV2LanClient(
         "Owner business ID (${dto.businessId}) does not match expected business ($expectedBusinessId).",
       )
     }
-    val skewMs = abs(clockMs() - dto.serverTimestamp)
+    val skewMs = abs(adjustedClockMs() - dto.serverTimestamp)
     if (skewMs > LanV2SecureChannel.MAX_TIMESTAMP_SKEW_MS) {
       val skewMinutes = (skewMs / 60_000L).coerceAtLeast(5L)
       diagnostics.record(
@@ -181,6 +240,8 @@ class OwnerV2LanClient(
         status = null,
         httpCode = 401,
         message = "Device clock differs from Owner clock by ~${skewMinutes} min (limit: 5 min). Sync date & time on both phones.",
+        errorCode = OwnerV2ErrorCodes.CLOCK_SKEW_EXCEEDED,
+        serverTimestamp = dto.serverTimestamp,
       )
     }
     val sigToVerify = dto.serverEphemeralSignature.ifBlank { dto.serverSignature }
@@ -227,6 +288,7 @@ class OwnerV2LanClient(
     val challenge = when (challengeRes) {
       is OwnerV2CallResult.Success -> challengeRes.value
       is OwnerV2CallResult.AuthOrApprovalError -> return challengeRes
+      is OwnerV2CallResult.HttpApiError -> return challengeRes
       is OwnerV2CallResult.IdentityMismatch -> return challengeRes
       is OwnerV2CallResult.ProtocolDowngradeBlocked -> return challengeRes
       is OwnerV2CallResult.NetworkError -> return challengeRes
@@ -401,11 +463,22 @@ class OwnerV2LanClient(
     val challenge = when (challengeRes) {
       is OwnerV2CallResult.Success -> challengeRes.value
       is OwnerV2CallResult.AuthOrApprovalError -> return challengeRes
+      is OwnerV2CallResult.HttpApiError -> return challengeRes
       is OwnerV2CallResult.IdentityMismatch -> return challengeRes
       is OwnerV2CallResult.ProtocolDowngradeBlocked -> return challengeRes
       is OwnerV2CallResult.NetworkError -> return challengeRes
     }
-    return completeHandshake(host, port, businessId, trustedOwnerPublicKey, challenge)
+    val res = completeHandshake(host, port, businessId, trustedOwnerPublicKey, challenge)
+    if (res is OwnerV2CallResult.AuthOrApprovalError &&
+      res.errorCode == OwnerV2ErrorCodes.CLOCK_SKEW_EXCEEDED &&
+      applyClockOffsetFromServerTimestamp(res.serverTimestamp)
+    ) {
+      val retryChallenge = fetchVerifiedChallenge(host, port, businessId, trustedOwnerPublicKey)
+      if (retryChallenge is OwnerV2CallResult.Success) {
+        return completeHandshake(host, port, businessId, trustedOwnerPublicKey, retryChallenge.value)
+      }
+    }
+    return res
   }
 
   private fun completeHandshake(
@@ -437,7 +510,7 @@ class OwnerV2LanClient(
       clientPublicKey = clientPubKey,
       clientEphemeralPublicKey = ephPubB64,
       clientSignature = sig,
-      clientTimestamp = clockMs(),
+      clientTimestamp = adjustedClockMs(),
     )
     val httpRes = executeRequest(
       host = host,
@@ -451,13 +524,31 @@ class OwnerV2LanClient(
       return OwnerV2CallResult.ProtocolDowngradeBlocked("Protocol downgrade blocked during handshake.")
     }
     if (!httpRes.isSuccessful) {
-      val msg = OwnerV2JsonCodec.decodeErrorMessage(httpRes.body)
-        ?: "Handshake denied (${httpRes.code})."
+      val apiErr = OwnerV2JsonCodec.decodeApiError(httpRes.body)
+      val msg = apiErr?.message ?: "Handshake denied (${httpRes.code})."
       val status = classifyHandshakeOrSessionAuthStatus(msg)
       if (httpRes.code == 403 && msg.contains("business", ignoreCase = true)) {
         return OwnerV2CallResult.IdentityMismatch(msg)
       }
-      return OwnerV2CallResult.AuthOrApprovalError(status, httpRes.code, msg)
+      if (httpRes.code == 429 || httpRes.code == 503) {
+        val retryAfter = httpRes.retryAfterSeconds ?: apiErr?.retryAfterSeconds
+          ?: if (httpRes.code == 503) DEFAULT_RECOVERY_RETRY_SECONDS else null
+        return OwnerV2CallResult.HttpApiError(
+          httpCode = httpRes.code,
+          errorCode = apiErr?.code ?: if (httpRes.code == 503) OwnerV2ErrorCodes.RECOVERY_IN_PROGRESS else OwnerV2ErrorCodes.RATE_LIMITED,
+          message = msg,
+          retryAfterSeconds = retryAfter,
+          serverTimestamp = apiErr?.serverTimestamp,
+        )
+      }
+      return OwnerV2CallResult.AuthOrApprovalError(
+        status = status,
+        httpCode = httpRes.code,
+        message = msg,
+        errorCode = apiErr?.code,
+        retryAfterSeconds = httpRes.retryAfterSeconds ?: apiErr?.retryAfterSeconds,
+        serverTimestamp = apiErr?.serverTimestamp,
+      )
     }
 
     val replyEnv = OwnerV2JsonCodec.decodeSecureFrame(httpRes.body)
@@ -518,7 +609,8 @@ class OwnerV2LanClient(
           port = port,
           trustedOwnerPublicKey = trustedOwnerPublicKey,
           trafficKeys = trafficKeys,
-          expiresAtEpochMs = clockMs() + LanV2SecureChannel.SESSION_TTL_MS,
+          expiresAtEpochMs = verifyDto.sessionExpiresAtMs ?: (adjustedClockMs() + LanV2SecureChannel.SESSION_TTL_MS),
+          refreshRecommended = verifyDto.refreshRecommended,
         ),
       )
     } catch (_: Exception) {
@@ -530,22 +622,158 @@ class OwnerV2LanClient(
   }
 
   /**
-   * Fetches encrypted catalog from `POST /api/v2/catalog` and verifies businessId + pinned Owner PK.
+   * Proactively rotates an active encrypted session using `POST /api/v2/handshake/refresh`.
+   * Preserves pairing keys and device identity. On success, returns the rotated [OwnerV2Session]
+   * and wipes the old session's key material when replaced.
    */
-  fun fetchCatalog(session: OwnerV2Session): OwnerV2CallResult<CatalogSyncResponseWireDto> {
-    val now = clockMs()
-    val reqJson = OwnerV2JsonCodec.encodeCatalogRequest(
-      CatalogSyncRequestWireDto(
-        deviceId = session.deviceId,
-        businessId = session.businessId,
-        timestamp = now,
-        clientTimestamp = now,
-      ),
-    )
-    val replyPlain = sendEncryptedFrame(session, "/api/v2/catalog", reqJson)
+  fun refreshSession(session: OwnerV2Session): OwnerV2CallResult<OwnerV2Session> {
+    if (session.isClosed) {
+      return OwnerV2CallResult.AuthOrApprovalError(
+        status = null,
+        httpCode = 401,
+        message = "LAN v2 session is closed.",
+        errorCode = OwnerV2ErrorCodes.SESSION_EXPIRED,
+      )
+    }
+    val ephKp = LanV2SecureChannel.generateEphemeralEcKeyPair()
+    val ephPubB64 = LanV2SecureChannel.encodePublicKey(ephKp.public)
+    val replyPlain = sendEncryptedFrameWithClockSkewRetry(session, ENDPOINT_HANDSHAKE_REFRESH) {
+      OwnerV2JsonCodec.encodeSessionRefreshRequest(
+        SessionRefreshRequestWireDto(
+          sessionId = session.sessionId,
+          deviceId = session.deviceId,
+          businessId = session.businessId,
+          clientTimestamp = adjustedClockMs(),
+          clientEphemeralPublicKey = ephPubB64,
+        ),
+      )
+    }
     val plain = when (replyPlain) {
       is OwnerV2CallResult.Success -> replyPlain.value
       is OwnerV2CallResult.AuthOrApprovalError -> return replyPlain
+      is OwnerV2CallResult.HttpApiError -> return replyPlain
+      is OwnerV2CallResult.IdentityMismatch -> return replyPlain
+      is OwnerV2CallResult.ProtocolDowngradeBlocked -> return replyPlain
+      is OwnerV2CallResult.NetworkError -> return replyPlain
+    }
+    val dto = OwnerV2JsonCodec.decodeSessionRefreshResponse(plain)
+      ?: return OwnerV2CallResult.NetworkError("Malformed decrypted session refresh response.")
+    if (!LanV2SecureChannel.areBusinessIdsEqual(session.businessId, dto.businessId) ||
+      dto.deviceId != session.deviceId
+    ) {
+      return OwnerV2CallResult.IdentityMismatch(
+        "Session refresh response identity mismatch with active Owner session.",
+      )
+    }
+    val serverEph = dto.serverEphemeralPublicKey?.takeIf { it.isNotBlank() }
+    val newKeys = if (serverEph != null && LanV2SecureChannel.isValidEcPublicKeyBase64(serverEph)) {
+      val sharedSecret = try {
+        LanV2SecureChannel.computeEcdhSharedSecret(ephKp.private, serverEph)
+      } catch (_: Exception) {
+        return OwnerV2CallResult.IdentityMismatch("Invalid Owner ephemeral key in session refresh.")
+      }
+      try {
+        val salt = LanV2SecureChannel.computeChallengeSalt(
+          challengeNonce = session.sessionId,
+          ownerEphemeralPublicKeyB64 = serverEph,
+          cashierEphemeralPublicKeyB64 = ephPubB64,
+        )
+        LanV2SecureChannel.deriveSessionKeys(
+          sharedSecret = sharedSecret,
+          salt = salt,
+          domain = "TRAFFIC",
+          sessionId = dto.sessionId,
+          deviceId = session.deviceId,
+          businessId = session.businessId,
+        )
+      } finally {
+        sharedSecret.fill(0)
+      }
+    } else {
+      LanV2SecureChannel.SessionKeys(
+        c2sKeyBytes = session.trafficKeys.c2sKeyBytes.copyOf(),
+        s2cKeyBytes = session.trafficKeys.s2cKeyBytes.copyOf(),
+        c2sIvPrefix4 = session.trafficKeys.c2sIvPrefix4.copyOf(),
+        s2cIvPrefix4 = session.trafficKeys.s2cIvPrefix4.copyOf(),
+      )
+    }
+    val refreshedSession = OwnerV2Session(
+      sessionId = dto.sessionId,
+      deviceId = session.deviceId,
+      businessId = session.businessId,
+      host = session.host,
+      port = session.port,
+      trustedOwnerPublicKey = session.trustedOwnerPublicKey,
+      trafficKeys = newKeys,
+      nextC2sSeq = 1L,
+      expectedS2cSeq = 1L,
+      expiresAtEpochMs = dto.sessionExpiresAtMs.takeIf { it > 0L }
+        ?: (adjustedClockMs() + LanV2SecureChannel.SESSION_TTL_MS),
+      refreshRecommended = dto.refreshRecommended,
+    )
+    // Wipe old session material securely once replacement session is built.
+    session.close()
+    return OwnerV2CallResult.Success(refreshedSession)
+  }
+
+  /**
+   * Polls `POST /api/v2/sync/state` to obtain authoritative catalog version counters,
+   * recovery status, and session refresh hints without pulling unchanged catalog payloads.
+   */
+  fun fetchSyncState(session: OwnerV2Session): OwnerV2CallResult<SyncStateResponseWireDto> {
+    val replyPlain = sendEncryptedFrameWithClockSkewRetry(session, ENDPOINT_SYNC_STATE) {
+      OwnerV2JsonCodec.encodeSyncStateRequest(
+        SyncStateRequestWireDto(
+          deviceId = session.deviceId,
+          businessId = session.businessId,
+          clientTimestamp = adjustedClockMs(),
+        ),
+      )
+    }
+    val plain = when (replyPlain) {
+      is OwnerV2CallResult.Success -> replyPlain.value
+      is OwnerV2CallResult.AuthOrApprovalError -> return replyPlain
+      is OwnerV2CallResult.HttpApiError -> return replyPlain
+      is OwnerV2CallResult.IdentityMismatch -> return replyPlain
+      is OwnerV2CallResult.ProtocolDowngradeBlocked -> return replyPlain
+      is OwnerV2CallResult.NetworkError -> return replyPlain
+    }
+    val dto = OwnerV2JsonCodec.decodeSyncStateResponse(plain)
+      ?: return OwnerV2CallResult.NetworkError("Malformed decrypted sync state response.")
+    if (!LanV2SecureChannel.areBusinessIdsEqual(session.businessId, dto.businessId)) {
+      return OwnerV2CallResult.IdentityMismatch(
+        "Sync state business ID mismatch with paired Owner.",
+      )
+    }
+    session.updateExpiryMetadata(dto.sessionExpiresAtMs, dto.refreshRecommended)
+    return OwnerV2CallResult.Success(dto)
+  }
+
+  /**
+   * Fetches encrypted catalog from `POST /api/v2/catalog` and verifies businessId + pinned Owner PK.
+   */
+  fun fetchCatalog(
+    session: OwnerV2Session,
+    sinceCatalogVersion: Long? = null,
+    includeUnchanged: Boolean = false,
+  ): OwnerV2CallResult<CatalogSyncResponseWireDto> {
+    val replyPlain = sendEncryptedFrameWithClockSkewRetry(session, "/api/v2/catalog") {
+      val now = adjustedClockMs()
+      OwnerV2JsonCodec.encodeCatalogRequest(
+        CatalogSyncRequestWireDto(
+          deviceId = session.deviceId,
+          businessId = session.businessId,
+          timestamp = now,
+          clientTimestamp = now,
+          sinceCatalogVersion = sinceCatalogVersion,
+          includeUnchanged = includeUnchanged,
+        ),
+      )
+    }
+    val plain = when (replyPlain) {
+      is OwnerV2CallResult.Success -> replyPlain.value
+      is OwnerV2CallResult.AuthOrApprovalError -> return replyPlain
+      is OwnerV2CallResult.HttpApiError -> return replyPlain
       is OwnerV2CallResult.IdentityMismatch -> return replyPlain
       is OwnerV2CallResult.ProtocolDowngradeBlocked -> return replyPlain
       is OwnerV2CallResult.NetworkError -> return replyPlain
@@ -562,7 +790,7 @@ class OwnerV2LanClient(
     diagnostics.record(
       SyncDiagnosticStage.CATALOG_PARSE,
       true,
-      "Parsed catalog: products=${dto.products.size}, categories=${dto.categories.size}",
+      "Parsed catalog: products=${dto.products.size}, categories=${dto.categories.size}, v=${dto.catalogVersion}, upToDate=${dto.upToDate}",
     )
     val businessMatches = LanV2SecureChannel.areBusinessIdsEqual(session.businessId, dto.businessId)
     val keyMatches = dto.serverPublicKey.isNotBlank() &&
@@ -577,6 +805,7 @@ class OwnerV2LanClient(
         "Catalog response failed pinned Owner identity verification.",
       )
     }
+    session.updateExpiryMetadata(dto.sessionExpiresAtMs, dto.refreshRecommended)
     diagnostics.record(
       SyncDiagnosticStage.IDENTITY_VERIFICATION,
       true,
@@ -615,34 +844,56 @@ class OwnerV2LanClient(
     val withChecksums = transactions.map { tx ->
       if (tx.checksum.isBlank()) tx.copy(checksum = LanV2SecureChannel.computeTransactionChecksum(tx)) else tx
     }
-    val pushTimestamp = clockMs()
     val batchDigest = LanV2SecureChannel.computePushBatchDigest(withChecksums)
-    val signature = identityStore.sign(
-      LanV2SecureChannel.buildPushBatchSignaturePayload(
+    val cleanCashierName = cashierName.trim().ifBlank { "Cashier" }
+
+    // Pre-check plaintext size against Owner limits so multi-sale batches split cleanly before sending.
+    val probeJson = OwnerV2JsonCodec.encodePushRequest(
+      PushTransactionsRequestWireDto(
         deviceId = session.deviceId,
+        cashierName = cleanCashierName,
+        authToken = session.sessionId,
         businessId = session.businessId,
-        clientTimestamp = pushTimestamp,
+        signature = "",
+        transactions = withChecksums,
+        clientTimestamp = adjustedClockMs(),
         batchDigest = batchDigest,
       ),
     )
-    val pushReq = PushTransactionsRequestWireDto(
-      deviceId = session.deviceId,
-      cashierName = cashierName.trim().ifBlank { "Cashier" },
-      authToken = session.sessionId,
-      businessId = session.businessId,
-      signature = signature,
-      transactions = withChecksums,
-      clientTimestamp = pushTimestamp,
-      batchDigest = batchDigest,
-    )
-    val replyPlain = sendEncryptedFrame(
-      session = session,
-      endpoint = "/api/v2/transactions/push",
-      plaintextJson = OwnerV2JsonCodec.encodePushRequest(pushReq),
-    )
+    if (probeJson.toByteArray(Charsets.UTF_8).size > LanV2SecureChannel.MAX_PLAINTEXT_JSON_BYTES - 1_024) {
+      return OwnerV2CallResult.HttpApiError(
+        httpCode = 413,
+        errorCode = OwnerV2ErrorCodes.PAYLOAD_TOO_LARGE,
+        message = "Transaction batch exceeds Owner frame payload limit.",
+      )
+    }
+
+    val replyPlain = sendEncryptedFrameWithClockSkewRetry(session, "/api/v2/transactions/push") {
+      val pushTimestamp = adjustedClockMs()
+      val signature = identityStore.sign(
+        LanV2SecureChannel.buildPushBatchSignaturePayload(
+          deviceId = session.deviceId,
+          businessId = session.businessId,
+          clientTimestamp = pushTimestamp,
+          batchDigest = batchDigest,
+        ),
+      )
+      val pushReq = PushTransactionsRequestWireDto(
+        deviceId = session.deviceId,
+        cashierName = cleanCashierName,
+        authToken = session.sessionId,
+        businessId = session.businessId,
+        signature = signature,
+        transactions = withChecksums,
+        clientTimestamp = pushTimestamp,
+        batchDigest = batchDigest,
+      )
+      OwnerV2JsonCodec.encodePushRequest(pushReq)
+    }
     val plain = when (replyPlain) {
       is OwnerV2CallResult.Success -> replyPlain.value
       is OwnerV2CallResult.AuthOrApprovalError -> return replyPlain
+      is OwnerV2CallResult.HttpApiError -> return replyPlain
       is OwnerV2CallResult.IdentityMismatch -> return replyPlain
       is OwnerV2CallResult.ProtocolDowngradeBlocked -> return replyPlain
       is OwnerV2CallResult.NetworkError -> return replyPlain
@@ -707,23 +958,21 @@ class OwnerV2LanClient(
     }
 
     val pinString = String(pin)
-    val reqJson = OwnerV2JsonCodec.encodeCashierCredentialVerifyRequest(
-      CashierCredentialVerifyRequestDto(
-        deviceId = session.deviceId,
-        businessId = session.businessId,
-        clientTimestamp = clockMs(),
-        cashierId = normalizedId,
-        pin = pinString,
-      ),
-    )
-    val replyPlain = sendEncryptedFrame(
-      session = session,
-      endpoint = ENDPOINT_CASHIER_AUTH_VERIFY,
-      plaintextJson = reqJson,
-    )
+    val replyPlain = sendEncryptedFrameWithClockSkewRetry(session, ENDPOINT_CASHIER_AUTH_VERIFY) {
+      OwnerV2JsonCodec.encodeCashierCredentialVerifyRequest(
+        CashierCredentialVerifyRequestDto(
+          deviceId = session.deviceId,
+          businessId = session.businessId,
+          clientTimestamp = adjustedClockMs(),
+          cashierId = normalizedId,
+          pin = pinString,
+        ),
+      )
+    }
     val plain = when (replyPlain) {
       is OwnerV2CallResult.Success -> replyPlain.value
       is OwnerV2CallResult.AuthOrApprovalError -> return replyPlain
+      is OwnerV2CallResult.HttpApiError -> return replyPlain
       is OwnerV2CallResult.IdentityMismatch -> return replyPlain
       is OwnerV2CallResult.ProtocolDowngradeBlocked -> return replyPlain
       is OwnerV2CallResult.NetworkError -> return replyPlain
@@ -789,29 +1038,61 @@ class OwnerV2LanClient(
       it.startsWith("/api/v2/") && !it.contains("..") && !it.contains('\\')
     } ?: ENDPOINT_PRODUCT_IMAGE
     val out = ByteArrayOutputStream()
-    var offset = 0L
+    var offsetBytes = 0L
     var expectedTotal = -1L
     var mimeType: String? = null
     var sha256: String? = null
     var version: String? = null
     var chunkCount = 0
+    var restartedForRange = false
+    var restartedForReplace = false
 
     while (chunkCount < MAX_IMAGE_CHUNKS) {
       chunkCount++
-      val reqJson = OwnerV2JsonCodec.encodeProductImageRequest(
-        ProductImageSyncRequestWireDto(
-          deviceId = session.deviceId,
-          businessId = session.businessId,
-          productId = productId,
-          imageId = imageId,
-          offset = offset,
-          maxChunkBytes = ProductImageSyncRequestWireDto.DEFAULT_IMAGE_CHUNK_BYTES,
-          clientTimestamp = clockMs(),
-        ),
-      )
-      val replyPlain = sendEncryptedFrame(session, safeEndpoint, reqJson)
+      val reqOffset = offsetBytes
+      val replyPlain = sendEncryptedFrameWithClockSkewRetry(session, safeEndpoint) {
+        OwnerV2JsonCodec.encodeProductImageRequest(
+          ProductImageSyncRequestWireDto(
+            deviceId = session.deviceId,
+            businessId = session.businessId,
+            productId = productId,
+            imageId = imageId,
+            offsetBytes = reqOffset,
+            maxChunkBytes = ProductImageSyncRequestWireDto.DEFAULT_IMAGE_CHUNK_BYTES,
+            clientTimestamp = adjustedClockMs(),
+          ),
+        )
+      }
       val plain = when (replyPlain) {
         is OwnerV2CallResult.Success -> replyPlain.value
+        is OwnerV2CallResult.HttpApiError -> {
+          // HTTP 416: restart download once from offset zero.
+          if (replyPlain.httpCode == 416 && !restartedForRange) {
+            restartedForRange = true
+            out.reset()
+            offsetBytes = 0L
+            expectedTotal = -1L
+            mimeType = null
+            sha256 = null
+            version = null
+            continue
+          }
+          // HTTP 409 IMAGE_REPLACED: restart transfer once from offset zero; if it persists, bubble up so caller refreshes catalog.
+          if (replyPlain.httpCode == 409 &&
+            (replyPlain.errorCode == OwnerV2ErrorCodes.IMAGE_REPLACED || replyPlain.errorCode == null) &&
+            !restartedForReplace
+          ) {
+            restartedForReplace = true
+            out.reset()
+            offsetBytes = 0L
+            expectedTotal = -1L
+            mimeType = null
+            sha256 = null
+            version = null
+            continue
+          }
+          return replyPlain
+        }
         is OwnerV2CallResult.AuthOrApprovalError -> return replyPlain
         is OwnerV2CallResult.IdentityMismatch -> return replyPlain
         is OwnerV2CallResult.ProtocolDowngradeBlocked -> return replyPlain
@@ -819,6 +1100,11 @@ class OwnerV2LanClient(
       }
       val dto = OwnerV2JsonCodec.decodeProductImageResponse(plain)
         ?: return OwnerV2CallResult.NetworkError("Malformed product image response.")
+      if (!LanV2SecureChannel.areBusinessIdsEqual(session.businessId, dto.businessId)) {
+        return OwnerV2CallResult.IdentityMismatch(
+          "Product image response businessId did not match active session.",
+        )
+      }
       if (dto.productId != productId || dto.imageId != imageId) {
         return OwnerV2CallResult.IdentityMismatch("Product image response did not match requested item.")
       }
@@ -828,25 +1114,46 @@ class OwnerV2LanClient(
       if (expectedTotal < 0L) {
         expectedTotal = dto.totalSizeBytes
       } else if (expectedTotal != dto.totalSizeBytes) {
-        return OwnerV2CallResult.NetworkError("Product image changed mid-transfer. Retry later.")
+        if (!restartedForReplace) {
+          restartedForReplace = true
+          out.reset()
+          offsetBytes = 0L
+          expectedTotal = -1L
+          mimeType = null
+          sha256 = null
+          version = null
+          continue
+        }
+        return OwnerV2CallResult.HttpApiError(
+          httpCode = 409,
+          errorCode = OwnerV2ErrorCodes.IMAGE_REPLACED,
+          message = "Product image changed mid-transfer.",
+        )
       }
-      if (dto.offset != offset) {
+      if (dto.offsetBytes != reqOffset) {
         return OwnerV2CallResult.NetworkError("Product image chunk offset mismatch.")
       }
       val chunkBytes = try {
-        android.util.Base64.decode(dto.chunkBase64, android.util.Base64.DEFAULT)
+        android.util.Base64.decode(dto.dataB64, android.util.Base64.DEFAULT)
       } catch (_: Exception) {
         return OwnerV2CallResult.NetworkError("Malformed base64 product image chunk.")
+      }
+      if (chunkBytes.size != dto.chunkSizeBytes) {
+        return OwnerV2CallResult.NetworkError("Product image chunk size mismatch.")
       }
       if (out.size() + chunkBytes.size > maxTotalBytes) {
         return OwnerV2CallResult.NetworkError("Product image exceeded maximum allowed size.")
       }
       out.write(chunkBytes)
-      offset += chunkBytes.size
+      val expectedNextOffset = reqOffset + chunkBytes.size
+      if (dto.nextOffsetBytes != expectedNextOffset) {
+        return OwnerV2CallResult.NetworkError("Product image nextOffsetBytes mismatch.")
+      }
+      offsetBytes = dto.nextOffsetBytes
       if (mimeType == null) mimeType = dto.mimeType
       if (sha256 == null) sha256 = dto.sha256
       if (version == null) version = dto.version
-      if (dto.eof || offset >= expectedTotal) {
+      if (!dto.hasMore || offsetBytes >= expectedTotal) {
         val bytes = out.toByteArray()
         if (bytes.size.toLong() != expectedTotal) {
           return OwnerV2CallResult.NetworkError("Incomplete product image transfer.")
@@ -867,6 +1174,27 @@ class OwnerV2LanClient(
     return OwnerV2CallResult.NetworkError("Product image transfer exceeded chunk limit.")
   }
 
+  private inline fun sendEncryptedFrameWithClockSkewRetry(
+    session: OwnerV2Session,
+    endpoint: String,
+    plaintextBuilder: () -> String,
+  ): OwnerV2CallResult<String> {
+    val first = sendEncryptedFrame(session, endpoint, plaintextBuilder())
+    if (first is OwnerV2CallResult.AuthOrApprovalError &&
+      first.httpCode == 401 &&
+      first.errorCode == OwnerV2ErrorCodes.CLOCK_SKEW_EXCEEDED &&
+      applyClockOffsetFromServerTimestamp(first.serverTimestamp)
+    ) {
+      diagnostics.record(
+        SyncDiagnosticStage.IDENTITY_VERIFICATION,
+        true,
+        "Adjusted clock offset by ${clockOffsetMs}ms after CLOCK_SKEW_EXCEEDED; retrying $endpoint once.",
+      )
+      return sendEncryptedFrame(session, endpoint, plaintextBuilder())
+    }
+    return first
+  }
+
   private fun sendEncryptedFrame(
     session: OwnerV2Session,
     endpoint: String,
@@ -878,6 +1206,7 @@ class OwnerV2LanClient(
           status = null,
           httpCode = 401,
           message = "LAN v2 session is closed.",
+          errorCode = OwnerV2ErrorCodes.SESSION_EXPIRED,
         )
       }
       val seq = session.nextC2sSeq
@@ -891,6 +1220,12 @@ class OwnerV2LanClient(
           endpoint = endpoint,
           seq = seq,
           plaintextJson = plaintextJson,
+        )
+      } catch (_: IllegalArgumentException) {
+        return OwnerV2CallResult.HttpApiError(
+          httpCode = 413,
+          errorCode = OwnerV2ErrorCodes.PAYLOAD_TOO_LARGE,
+          message = "Encrypted request for $endpoint exceeds Owner frame payload limit.",
         )
       } catch (_: Exception) {
         return OwnerV2CallResult.NetworkError("Failed to encrypt request for $endpoint.")
@@ -915,18 +1250,50 @@ class OwnerV2LanClient(
       return OwnerV2CallResult.ProtocolDowngradeBlocked("Owner requires encrypted LAN v2.")
     }
     if (!httpRes.isSuccessful) {
-      val msg = OwnerV2JsonCodec.decodeErrorMessage(httpRes.body)
-        ?: "Encrypted request to $endpoint failed (${httpRes.code})."
+      val apiErr = OwnerV2JsonCodec.decodeApiError(httpRes.body)
+      val msg = apiErr?.message ?: "Encrypted request to $endpoint failed (${httpRes.code})."
+      val retryAfter = httpRes.retryAfterSeconds ?: apiErr?.retryAfterSeconds
       return when (httpRes.code) {
         401, 403 -> OwnerV2CallResult.AuthOrApprovalError(
           status = classifyHandshakeOrSessionAuthStatus(msg),
           httpCode = httpRes.code,
           message = "HTTP ${httpRes.code}: $msg",
+          errorCode = apiErr?.code,
+          retryAfterSeconds = retryAfter,
+          serverTimestamp = apiErr?.serverTimestamp,
         )
-        404, 405, 501 -> OwnerV2CallResult.NetworkError(
-          "HTTP ${httpRes.code}: $msg",
-        )
-        else -> OwnerV2CallResult.NetworkError("HTTP ${httpRes.code}: $msg")
+        404 -> {
+          if (apiErr?.code == OwnerV2ErrorCodes.IMAGE_REMOVED) {
+            OwnerV2CallResult.HttpApiError(
+              httpCode = 404,
+              errorCode = OwnerV2ErrorCodes.IMAGE_REMOVED,
+              message = "HTTP 404: $msg",
+              retryAfterSeconds = retryAfter,
+              serverTimestamp = apiErr.serverTimestamp,
+            )
+          } else {
+            OwnerV2CallResult.NetworkError("HTTP 404: $msg")
+          }
+        }
+        409, 413, 416, 429, 503 -> {
+          val defaultCode = when (httpRes.code) {
+            409 -> OwnerV2ErrorCodes.IMAGE_REPLACED
+            413 -> OwnerV2ErrorCodes.PAYLOAD_TOO_LARGE
+            429 -> OwnerV2ErrorCodes.RATE_LIMITED
+            503 -> OwnerV2ErrorCodes.RECOVERY_IN_PROGRESS
+            else -> null
+          }
+          val effectiveRetry = retryAfter ?: if (httpRes.code == 503) DEFAULT_RECOVERY_RETRY_SECONDS else null
+          OwnerV2CallResult.HttpApiError(
+            httpCode = httpRes.code,
+            errorCode = apiErr?.code ?: defaultCode,
+            message = "HTTP ${httpRes.code}: $msg",
+            retryAfterSeconds = effectiveRetry,
+            serverTimestamp = apiErr?.serverTimestamp,
+          )
+        }
+        405, 501 -> OwnerV2CallResult.NetworkError("HTTP ${httpRes.code}: $msg")
+        else -> OwnerV2CallResult.NetworkError("HTTP ${httpRes.code}: $msg", retryAfterSeconds = retryAfter)
       }
     }
     val replyEnv = OwnerV2JsonCodec.decodeSecureFrame(httpRes.body)
@@ -1005,8 +1372,11 @@ class OwnerV2LanClient(
       throw IllegalArgumentException("Invalid Owner port: $port")
     }
     val bodyBytes = body?.toByteArray(Charsets.UTF_8) ?: ByteArray(0)
-    if (bodyBytes.size > LanV2SecureChannel.MAX_HTTP_BODY_BYTES) {
-      return null
+    if (bodyBytes.size > LanV2SecureChannel.MAX_OWNER_HTTP_BODY_BYTES) {
+      return RawHttpResponse(
+        code = 413,
+        body = """{"code":"PAYLOAD_TOO_LARGE","message":"Request body exceeds Owner 1 MiB limit."}""",
+      )
     }
     return try {
       Socket().use { socket ->
@@ -1034,6 +1404,7 @@ class OwnerV2LanClient(
         var hasContentLength = false
         var invalidContentLength = false
         var isChunked = false
+        var retryAfterSeconds: Int? = null
         var headerCount = 0
         while (true) {
           val line = readLineCrLf(rawIn) ?: break
@@ -1058,6 +1429,11 @@ class OwnerV2LanClient(
               if (v.lowercase(Locale.ROOT).contains("chunked")) {
                 isChunked = true
               }
+            } else if (k == "retry-after") {
+              val parsed = v.toIntOrNull()
+              if (parsed != null && parsed >= 0) {
+                retryAfterSeconds = parsed.coerceAtMost(MAX_RETRY_AFTER_SECONDS)
+              }
             }
           }
         }
@@ -1077,7 +1453,7 @@ class OwnerV2LanClient(
           true,
           "$method $path to $host:$port -> HTTP $statusCode",
         )
-        RawHttpResponse(statusCode, responseBody)
+        RawHttpResponse(statusCode, responseBody, retryAfterSeconds)
       }
     } catch (e: Exception) {
       diagnostics.record(
@@ -1216,12 +1592,16 @@ class OwnerV2LanClient(
   }
 
   companion object {
+    const val ENDPOINT_HANDSHAKE_REFRESH = "/api/v2/handshake/refresh"
+    const val ENDPOINT_SYNC_STATE = "/api/v2/sync/state"
     const val ENDPOINT_CASHIER_AUTH_VERIFY = "/api/v2/auth/cashier/verify"
     const val ENDPOINT_PRODUCT_IMAGE = "/api/v2/products/image"
     val CASHIER_ID_REGEX = Regex("^[A-Z0-9_-]{3,32}$")
     const val DEFAULT_CONNECT_TIMEOUT_MS = 6_000
     const val DEFAULT_READ_TIMEOUT_MS = 15_000
     const val MAX_PRODUCT_IMAGE_BYTES = 2 * 1024 * 1024
+    const val DEFAULT_RECOVERY_RETRY_SECONDS = 5
+    const val MAX_RETRY_AFTER_SECONDS = 3_600
     private const val MAX_IMAGE_CHUNKS = 32
     private const val MAX_HEADER_LINE_BYTES = 16 * 1024
     private const val STREAM_BUFFER_BYTES = 8 * 1024

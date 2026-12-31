@@ -408,12 +408,31 @@ class OwnerV2AutoSyncManager(
               )
               break
             }
-            val delayMs = computeBackoffWithJitterMs(attempt)
+            val retryAfterSeconds = when (result) {
+              is SyncRunResult.Unavailable -> result.retryAfterSeconds
+              is SyncRunResult.PartialFailure -> result.retryAfterSeconds
+              else -> null
+            }
+            val isRecovery = when (result) {
+              is SyncRunResult.Unavailable -> result.isRecoveryInProgress
+              is SyncRunResult.PartialFailure -> result.isRecoveryInProgress
+              else -> false
+            }
+            val baseDelayMs = computeBackoffWithJitterMs(attempt)
+            val delayMs = if (retryAfterSeconds != null && retryAfterSeconds > 0) {
+              maxOf(baseDelayMs, retryAfterSeconds * 1_000L).coerceAtMost(maxBackoffMs)
+            } else {
+              baseDelayMs
+            }
             _liveState.value = OwnerLiveConnectionState.RECONNECTING
             diagnostics.record(
               SyncDiagnosticStage.TCP_HTTP_CONNECT,
               false,
-              "Transient sync failure; retry $attempt/$maxRetryAttempts in ${delayMs}ms",
+              if (isRecovery) {
+                "Owner recovery in progress (503); retry $attempt/$maxRetryAttempts in ${delayMs}ms"
+              } else {
+                "Transient sync failure; retry $attempt/$maxRetryAttempts in ${delayMs}ms"
+              },
             )
             delayFn(delayMs)
           }

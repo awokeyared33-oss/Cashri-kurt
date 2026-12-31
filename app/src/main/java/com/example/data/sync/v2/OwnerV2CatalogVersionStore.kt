@@ -1,0 +1,192 @@
+package com.example.data.sync.v2
+
+import android.content.Context
+import android.content.SharedPreferences
+import org.json.JSONObject
+
+/**
+ * Persisted Owner catalog version counters for incremental LAN v2 synchronization.
+ * Stored outside Room so Room v7 schema, identityHash, and migrations remain untouched.
+ */
+data class CatalogVersionSnapshot(
+  val catalogVersion: Long = 0L,
+  val productsVersion: Long = 0L,
+  val categoriesVersion: Long = 0L,
+  val imagesVersion: Long = 0L,
+  val settingsVersion: Long = 0L,
+  val updatedAtEpochMs: Long = 0L,
+) {
+  fun matches(other: CatalogVersionSnapshot): Boolean =
+    catalogVersion > 0L &&
+      catalogVersion == other.catalogVersion &&
+      productsVersion == other.productsVersion &&
+      categoriesVersion == other.categoriesVersion &&
+      imagesVersion == other.imagesVersion &&
+      settingsVersion == other.settingsVersion
+}
+
+interface OwnerV2CatalogVersionStore {
+  fun load(businessId: String): CatalogVersionSnapshot
+  fun save(businessId: String, snapshot: CatalogVersionSnapshot)
+  fun getImageUpdatedAtMs(businessId: String, productId: String): Long?
+  fun saveImageUpdatedAtMs(businessId: String, productId: String, imageUpdatedAtMs: Long)
+  fun clearImageUpdatedAtMs(businessId: String, productId: String)
+  fun clear(businessId: String)
+}
+
+class InMemoryOwnerV2CatalogVersionStore : OwnerV2CatalogVersionStore {
+  private val versionsByBusiness = LinkedHashMap<String, CatalogVersionSnapshot>()
+  private val imageTimestampsByBusiness = LinkedHashMap<String, MutableMap<String, Long>>()
+
+  @Synchronized
+  override fun load(businessId: String): CatalogVersionSnapshot =
+    versionsByBusiness[businessId.trim()] ?: CatalogVersionSnapshot()
+
+  @Synchronized
+  override fun save(businessId: String, snapshot: CatalogVersionSnapshot) {
+    val key = businessId.trim()
+    if (key.isEmpty()) return
+    versionsByBusiness[key] = snapshot
+  }
+
+  @Synchronized
+  override fun getImageUpdatedAtMs(businessId: String, productId: String): Long? =
+    imageTimestampsByBusiness[businessId.trim()]?.get(productId.trim())
+
+  @Synchronized
+  override fun saveImageUpdatedAtMs(businessId: String, productId: String, imageUpdatedAtMs: Long) {
+    val biz = businessId.trim()
+    val pid = productId.trim()
+    if (biz.isEmpty() || pid.isEmpty() || imageUpdatedAtMs <= 0L) return
+    imageTimestampsByBusiness.getOrPut(biz) { LinkedHashMap() }[pid] = imageUpdatedAtMs
+  }
+
+  @Synchronized
+  override fun clearImageUpdatedAtMs(businessId: String, productId: String) {
+    imageTimestampsByBusiness[businessId.trim()]?.remove(productId.trim())
+  }
+
+  @Synchronized
+  override fun clear(businessId: String) {
+    val key = businessId.trim()
+    versionsByBusiness.remove(key)
+    imageTimestampsByBusiness.remove(key)
+  }
+}
+
+/**
+ * SharedPreferences-backed per-business catalog version & image timestamp store.
+ * Preserves Room v7 schema identity while persisting incremental sync state across restarts.
+ */
+class SharedPreferencesOwnerV2CatalogVersionStore(
+  private val prefs: SharedPreferences,
+) : OwnerV2CatalogVersionStore {
+
+  constructor(context: Context) : this(
+    context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE),
+  )
+
+  @Synchronized
+  override fun load(businessId: String): CatalogVersionSnapshot {
+    val key = businessId.trim()
+    if (key.isEmpty()) return CatalogVersionSnapshot()
+    val raw = prefs.getString(versionsKey(key), null) ?: return CatalogVersionSnapshot()
+    return runCatching {
+      val o = JSONObject(raw)
+      CatalogVersionSnapshot(
+        catalogVersion = o.optLong("catalogVersion", 0L).coerceAtLeast(0L),
+        productsVersion = o.optLong("productsVersion", 0L).coerceAtLeast(0L),
+        categoriesVersion = o.optLong("categoriesVersion", 0L).coerceAtLeast(0L),
+        imagesVersion = o.optLong("imagesVersion", 0L).coerceAtLeast(0L),
+        settingsVersion = o.optLong("settingsVersion", 0L).coerceAtLeast(0L),
+        updatedAtEpochMs = o.optLong("updatedAtEpochMs", 0L).coerceAtLeast(0L),
+      )
+    }.getOrDefault(CatalogVersionSnapshot())
+  }
+
+  @Synchronized
+  override fun save(businessId: String, snapshot: CatalogVersionSnapshot) {
+    val key = businessId.trim()
+    if (key.isEmpty()) return
+    val json = JSONObject().apply {
+      put("catalogVersion", snapshot.catalogVersion.coerceAtLeast(0L))
+      put("productsVersion", snapshot.productsVersion.coerceAtLeast(0L))
+      put("categoriesVersion", snapshot.categoriesVersion.coerceAtLeast(0L))
+      put("imagesVersion", snapshot.imagesVersion.coerceAtLeast(0L))
+      put("settingsVersion", snapshot.settingsVersion.coerceAtLeast(0L))
+      put("updatedAtEpochMs", snapshot.updatedAtEpochMs.coerceAtLeast(0L))
+    }.toString()
+    prefs.edit().putString(versionsKey(key), json).apply()
+  }
+
+  @Synchronized
+  override fun getImageUpdatedAtMs(businessId: String, productId: String): Long? {
+    val biz = businessId.trim()
+    val pid = productId.trim()
+    if (biz.isEmpty() || pid.isEmpty()) return null
+    val map = loadImageTimestampMap(biz)
+    return map[pid]
+  }
+
+  @Synchronized
+  override fun saveImageUpdatedAtMs(businessId: String, productId: String, imageUpdatedAtMs: Long) {
+    val biz = businessId.trim()
+    val pid = productId.trim()
+    if (biz.isEmpty() || pid.isEmpty() || imageUpdatedAtMs <= 0L) return
+    val map = loadImageTimestampMap(biz)
+    if (map[pid] == imageUpdatedAtMs) return
+    map[pid] = imageUpdatedAtMs
+    saveImageTimestampMap(biz, map)
+  }
+
+  @Synchronized
+  override fun clearImageUpdatedAtMs(businessId: String, productId: String) {
+    val biz = businessId.trim()
+    val pid = productId.trim()
+    if (biz.isEmpty() || pid.isEmpty()) return
+    val map = loadImageTimestampMap(biz)
+    if (map.remove(pid) != null) {
+      saveImageTimestampMap(biz, map)
+    }
+  }
+
+  @Synchronized
+  override fun clear(businessId: String) {
+    val key = businessId.trim()
+    if (key.isEmpty()) return
+    prefs.edit()
+      .remove(versionsKey(key))
+      .remove(imageTsKey(key))
+      .apply()
+  }
+
+  private fun loadImageTimestampMap(businessId: String): MutableMap<String, Long> {
+    val raw = prefs.getString(imageTsKey(businessId), null) ?: return LinkedHashMap()
+    return runCatching {
+      val o = JSONObject(raw)
+      val out = LinkedHashMap<String, Long>()
+      val keys = o.keys()
+      while (keys.hasNext()) {
+        val k = keys.next()
+        val v = o.optLong(k, 0L)
+        if (k.isNotBlank() && v > 0L) out[k] = v
+      }
+      out
+    }.getOrDefault(LinkedHashMap())
+  }
+
+  private fun saveImageTimestampMap(businessId: String, map: Map<String, Long>) {
+    val o = JSONObject()
+    for ((k, v) in map) {
+      if (k.isNotBlank() && v > 0L) o.put(k, v)
+    }
+    prefs.edit().putString(imageTsKey(businessId), o.toString()).apply()
+  }
+
+  private fun versionsKey(businessId: String): String = "ver_$businessId"
+  private fun imageTsKey(businessId: String): String = "img_ts_$businessId"
+
+  companion object {
+    const val PREFS_NAME = "kj_owner_v2_catalog_versions"
+  }
+}

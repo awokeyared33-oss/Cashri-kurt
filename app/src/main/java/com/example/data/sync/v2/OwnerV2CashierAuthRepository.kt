@@ -60,7 +60,9 @@ class OwnerV2CashierAuthRepository(
         val sessionRes = getOrEstablishSession(cfg)
         var session = when (sessionRes) {
           is OwnerV2CallResult.Success -> sessionRes.value
-          is OwnerV2CallResult.NetworkError -> return@withContext AuthResult.ConnectionUnavailable
+          is OwnerV2CallResult.NetworkError,
+          is OwnerV2CallResult.HttpApiError,
+          -> return@withContext AuthResult.ConnectionUnavailable
           is OwnerV2CallResult.AuthOrApprovalError -> {
             updateDeviceStatusIfDefinitive(cfg, sessionRes)
             return@withContext AuthResult.AuthUnavailable
@@ -71,13 +73,19 @@ class OwnerV2CashierAuthRepository(
         }
 
         var verifyRes = client.verifyCashierCredentials(session, cashierId, pin)
-        if (verifyRes is OwnerV2CallResult.AuthOrApprovalError && verifyRes.httpCode == 401) {
+        if (verifyRes is OwnerV2CallResult.AuthOrApprovalError &&
+          verifyRes.httpCode == 401 &&
+          verifyRes.status == null &&
+          (verifyRes.errorCode == null || verifyRes.errorCode == OwnerV2ErrorCodes.SESSION_EXPIRED)
+        ) {
           // Owner evicted/expired the cached session; retry once with a fresh handshake.
           clearCachedSession()
           val refreshed = getOrEstablishSession(cfg)
           session = when (refreshed) {
             is OwnerV2CallResult.Success -> refreshed.value
-            is OwnerV2CallResult.NetworkError -> return@withContext AuthResult.ConnectionUnavailable
+            is OwnerV2CallResult.NetworkError,
+            is OwnerV2CallResult.HttpApiError,
+            -> return@withContext AuthResult.ConnectionUnavailable
             is OwnerV2CallResult.AuthOrApprovalError -> {
               updateDeviceStatusIfDefinitive(cfg, refreshed)
               return@withContext AuthResult.AuthUnavailable
@@ -96,8 +104,8 @@ class OwnerV2CashierAuthRepository(
     }
 
   private suspend fun getOrEstablishSession(cfg: OwnerV2ConnectionConfig): OwnerV2CallResult<OwnerV2Session> {
-    val now = clockMs()
-    synchronized(sessionLock) {
+    val now = client.adjustedClockMs()
+    val reusable = synchronized(sessionLock) {
       val cached = activeSession
       if (cached != null &&
         !cached.isClosed &&
@@ -107,10 +115,24 @@ class OwnerV2CashierAuthRepository(
         LanV2SecureChannel.areBusinessIdsEqual(cached.businessId, cfg.businessId) &&
         LanV2SecureChannel.arePublicKeysEqual(cached.trustedOwnerPublicKey, cfg.trustedOwnerPublicKey)
       ) {
-        return OwnerV2CallResult.Success(cached)
+        cached
+      } else {
+        cached?.close()
+        activeSession = null
+        null
       }
-      cached?.close()
-      activeSession = null
+    }
+    if (reusable != null) {
+      if (reusable.shouldRefresh(now)) {
+        val rotated = client.refreshSession(reusable)
+        if (rotated is OwnerV2CallResult.Success) {
+          synchronized(sessionLock) { activeSession = rotated.value }
+          return rotated
+        }
+        clearCachedSession()
+      } else {
+        return OwnerV2CallResult.Success(reusable)
+      }
     }
 
     var created = client.establishSession(
@@ -182,6 +204,14 @@ class OwnerV2CashierAuthRepository(
     }
 
     is OwnerV2CallResult.NetworkError -> AuthResult.ConnectionUnavailable
+
+    is OwnerV2CallResult.HttpApiError -> {
+      if (res.httpCode == 429) {
+        AuthResult.RateLimited(retryAfterSeconds = (res.retryAfterSeconds ?: 5).coerceAtLeast(0))
+      } else {
+        AuthResult.ConnectionUnavailable
+      }
+    }
 
     is OwnerV2CallResult.AuthOrApprovalError -> {
       clearCachedSession()

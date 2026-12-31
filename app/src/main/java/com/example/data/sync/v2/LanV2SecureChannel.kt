@@ -47,10 +47,13 @@ object LanV2SecureChannel {
   const val MAX_PLAINTEXT_JSON_BYTES = 700_000
   const val MAX_CIPHERTEXT_B64_CHARS = 960_000
   const val MAX_HTTP_BODY_BYTES = 2 * 1024 * 1024
+  const val MAX_OWNER_HTTP_BODY_BYTES = 1 * 1024 * 1024
   const val MAX_TRANSACTIONS_PER_BATCH = 500
   const val CHALLENGE_TTL_MS = 60_000L
   const val SESSION_TTL_MS = 15L * 60L * 1000L
+  const val SESSION_REFRESH_BUFFER_MS = 2L * 60L * 1000L
   const val MAX_TIMESTAMP_SKEW_MS = 5L * 60L * 1000L
+  const val MAX_CLOCK_OFFSET_MS = 365L * 24L * 60L * 60L * 1000L
 
   private const val GCM_TAG_BITS = 128
   private const val IV_PREFIX_LEN = 4

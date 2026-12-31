@@ -272,6 +272,41 @@ class KJOwnerV2AutoSyncIntegrationTest {
           200 to OwnerV2JsonCodec.encodeSecureFrame(replyEnv)
         }
 
+        method == "POST" && path == "/api/v2/sync/state" -> {
+          val env = OwnerV2JsonCodec.decodeSecureFrame(body)
+            ?: return 400 to """{"message":"Malformed envelope"}"""
+          val st = sessions[env.sessionId] ?: return 401 to """{"message":"Unknown session"}"""
+          assertEquals(st.expectedC2sSeq, env.seq)
+          st.expectedC2sSeq++
+          LanV2SecureChannel.decryptFrame(
+            st.trafficKeys,
+            LanV2SecureChannel.DIR_C2S,
+            "/api/v2/sync/state",
+            env,
+          )
+          val statePlain = JSONObject()
+            .put("businessId", businessId)
+            .put("catalogVersion", 1L)
+            .put("productsVersion", 1L)
+            .put("categoriesVersion", 1L)
+            .put("imagesVersion", 1L)
+            .put("settingsVersion", 1L)
+            .put("recoveryInProgress", false)
+            .put("serverTimestamp", now)
+            .toString()
+          val replyEnv = LanV2SecureChannel.encryptFrame(
+            keys = st.trafficKeys,
+            direction = LanV2SecureChannel.DIR_S2C,
+            sessionId = env.sessionId,
+            deviceId = st.deviceId,
+            businessId = env.businessId,
+            endpoint = "/api/v2/sync/state",
+            seq = st.nextS2cSeq++,
+            plaintextJson = statePlain,
+          )
+          200 to OwnerV2JsonCodec.encodeSecureFrame(replyEnv)
+        }
+
         method == "POST" && path == "/api/v2/catalog" -> {
           catalogRequestsReceived.incrementAndGet()
           catalogHttpStatusOverride?.let { status ->
@@ -630,12 +665,12 @@ class KJOwnerV2AutoSyncIntegrationTest {
       // Insert offline sale with old price snapshot BEFORE catalog sync
       insertPendingCashSale("sale_hist_1", unitPriceMinor = 30_000L, quantity = 2)
 
-      // 1. First two-way sync: uploads sale (seq=1) AND pulls catalog (seq=2) on ONE ECDH session!
+      // 1. First two-way sync: uploads sale (seq=1), checks sync/state (seq=2), AND pulls catalog (seq=3) on ONE ECDH session!
       val firstRun = coordinator.syncNow(session)
       assertTrue("Expected Completed, got $firstRun", firstRun is SyncRunResult.Completed)
       assertEquals(1, server.handshakesCompleted.get())
       assertEquals(1L, server.lastPushFrameSeq)
-      assertEquals(2L, server.lastCatalogFrameSeq)
+      assertEquals(3L, server.lastCatalogFrameSeq)
       assertTrue(server.acceptedTxIds.contains("sale_hist_1"))
 
       // Exact catalog request fields: deviceId, businessId, timestamp AND clientTimestamp

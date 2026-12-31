@@ -293,10 +293,21 @@ class KJFix3ProductImageSyncTest {
 
   @Test
   fun protocolCodecDecodesOptionalImageMetadataAndImageResponseSafely() {
-    val respJson = """{"productId":"p1","imageId":"img1","mimeType":"image/png","totalSizeBytes":4,"sha256":"abcd","offset":0,"chunkBase64":"iVBORw==","done":true}"""
+    val respJson = """{"businessId":"biz-1","productId":"p1","imageId":"img1","mimeType":"image/png","totalSizeBytes":4,"sha256":"abcd","offsetBytes":0,"chunkSizeBytes":4,"hasMore":false,"nextOffsetBytes":4,"dataB64":"iVBORw==","serverTimestamp":1700000000000}"""
     val decoded = OwnerV2JsonCodec.decodeProductImageResponse(respJson)
     assertNotNull(decoded)
-    assertEquals("p1", decoded!!.productId)
+    assertEquals("biz-1", decoded!!.businessId)
+    assertEquals("p1", decoded.productId)
     assertEquals("image/png", decoded.mimeType)
+    assertEquals(0L, decoded.offsetBytes)
+    assertEquals(4, decoded.chunkSizeBytes)
+    assertFalse(decoded.hasMore)
+    assertEquals(4L, decoded.nextOffsetBytes)
+    assertEquals("iVBORw==", decoded.dataB64)
+    assertEquals(1700000000000L, decoded.serverTimestamp)
+
+    // Legacy response lacking businessId/offsetBytes/dataB64 must be rejected.
+    val legacyJson = """{"productId":"p1","imageId":"img1","mimeType":"image/png","totalSizeBytes":4,"sha256":"abcd","offset":0,"chunkBase64":"iVBORw==","done":true}"""
+    assertNull(OwnerV2JsonCodec.decodeProductImageResponse(legacyJson))
   }
 }
