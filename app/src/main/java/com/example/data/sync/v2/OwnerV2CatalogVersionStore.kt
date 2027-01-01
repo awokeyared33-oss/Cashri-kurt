@@ -15,6 +15,7 @@ data class CatalogVersionSnapshot(
   val imagesVersion: Long = 0L,
   val settingsVersion: Long = 0L,
   val updatedAtEpochMs: Long = 0L,
+  val tablesVersion: Long = 0L,
 ) {
   fun matches(other: CatalogVersionSnapshot): Boolean =
     catalogVersion > 0L &&
@@ -22,7 +23,8 @@ data class CatalogVersionSnapshot(
       productsVersion == other.productsVersion &&
       categoriesVersion == other.categoriesVersion &&
       imagesVersion == other.imagesVersion &&
-      settingsVersion == other.settingsVersion
+      settingsVersion == other.settingsVersion &&
+      (other.tablesVersion <= 0L || tablesVersion == other.tablesVersion)
 }
 
 interface OwnerV2CatalogVersionStore {
@@ -100,6 +102,7 @@ class SharedPreferencesOwnerV2CatalogVersionStore(
         imagesVersion = o.optLong("imagesVersion", 0L).coerceAtLeast(0L),
         settingsVersion = o.optLong("settingsVersion", 0L).coerceAtLeast(0L),
         updatedAtEpochMs = o.optLong("updatedAtEpochMs", 0L).coerceAtLeast(0L),
+        tablesVersion = o.optLong("tablesVersion", 0L).coerceAtLeast(0L),
       )
     }.getOrDefault(CatalogVersionSnapshot())
   }
@@ -115,6 +118,7 @@ class SharedPreferencesOwnerV2CatalogVersionStore(
       put("imagesVersion", snapshot.imagesVersion.coerceAtLeast(0L))
       put("settingsVersion", snapshot.settingsVersion.coerceAtLeast(0L))
       put("updatedAtEpochMs", snapshot.updatedAtEpochMs.coerceAtLeast(0L))
+      put("tablesVersion", snapshot.tablesVersion.coerceAtLeast(0L))
     }.toString()
     prefs.edit().putString(versionsKey(key), json).apply()
   }

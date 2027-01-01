@@ -18,6 +18,7 @@ import com.example.domain.sync.ProductImageDescriptor
 import com.example.domain.sync.ProductImageDownloadResult
 import com.example.domain.sync.SaleSyncAck
 import com.example.domain.sync.SaleSyncPayload
+import com.example.domain.sync.SyncedDiningTable
 import java.math.BigDecimal
 import java.util.Locale
 
@@ -320,6 +321,8 @@ class LanV2OwnerSyncTransport(
   private val diagnostics: OwnerV2SyncDiagnostics = OwnerV2SyncDiagnostics.default,
   private val catalogVersionStore: OwnerV2CatalogVersionStore = InMemoryOwnerV2CatalogVersionStore(),
   private val productCategoryIdLookup: suspend (businessId: String, productIds: Collection<String>) -> Map<String, String> = { _, _ -> emptyMap() },
+  private val includeQrSecrets: Boolean = true,
+  private val needsTablesRefresh: suspend (businessId: String) -> Boolean = { false },
 ) : OwnerSyncTransport {
 
   override val isConfigured: Boolean = true
@@ -956,6 +959,7 @@ class LanV2OwnerSyncTransport(
 
     var ownsSession = synchronized(scopedLock) { scopedSession !== session }
     val storedVersions = catalogVersionStore.load(businessId)
+    val forceTablesPull = includeQrSecrets && runCatching { needsTablesRefresh(businessId) }.getOrDefault(false)
     return try {
       // Step 1: Lightweight POST /api/v2/sync/state check (graceful fallback if older Owner omits endpoint).
       var stateRes = client.fetchSyncState(session)
@@ -984,8 +988,9 @@ class LanV2OwnerSyncTransport(
             imagesVersion = state.imagesVersion,
             settingsVersion = state.settingsVersion,
             updatedAtEpochMs = state.serverTimestamp,
+            tablesVersion = state.tablesVersion,
           )
-          if (!forceFullSnapshot && storedVersions.matches(remoteSnapshot)) {
+          if (!forceFullSnapshot && !forceTablesPull && storedVersions.matches(remoteSnapshot)) {
             return CatalogSyncResult.NoChanges
           }
           // Proactively rotate session if sync/state recommended refresh.
@@ -1075,13 +1080,14 @@ class LanV2OwnerSyncTransport(
         }
       }
 
-      // Step 2: Pull catalog delta (or full snapshot when forceFullSnapshot=true, e.g. after 409 IMAGE_REPLACED).
-      val sinceVersion = if (forceFullSnapshot) null else storedVersions.catalogVersion.takeIf { it > 0L }
-      val includeUnchanged = forceFullSnapshot
+      // Step 2: Pull catalog delta (or full snapshot when forceFullSnapshot/forceTablesPull is true).
+      val sinceVersion = if (forceFullSnapshot || forceTablesPull) null else storedVersions.catalogVersion.takeIf { it > 0L }
+      val includeUnchanged = forceFullSnapshot || forceTablesPull
       var res = client.fetchCatalog(
         session = session,
         sinceCatalogVersion = sinceVersion,
         includeUnchanged = includeUnchanged,
+        includeQrSecrets = includeQrSecrets,
       )
       if (res is OwnerV2CallResult.AuthOrApprovalError && isRetryableSessionExpired(res)) {
         if (!ownsSession) closeScopedSession() else session.close()
@@ -1093,6 +1099,7 @@ class LanV2OwnerSyncTransport(
             session = session,
             sinceCatalogVersion = sinceVersion,
             includeUnchanged = includeUnchanged,
+            includeQrSecrets = includeQrSecrets,
           )
         }
       }
@@ -1100,7 +1107,7 @@ class LanV2OwnerSyncTransport(
         is OwnerV2CallResult.Success -> mapCatalogResponse(
           dto = res.value,
           expectedBusinessId = businessId,
-          isIncremental = !forceFullSnapshot && sinceVersion != null,
+          isIncremental = !forceFullSnapshot && !forceTablesPull && sinceVersion != null,
         )
         is OwnerV2CallResult.HttpApiError -> {
           if (res.httpCode == 503 || res.errorCode == OwnerV2ErrorCodes.RECOVERY_IN_PROGRESS) {
@@ -1256,7 +1263,42 @@ class LanV2OwnerSyncTransport(
         retryAfterSeconds = OwnerV2LanClient.DEFAULT_RECOVERY_RETRY_SECONDS,
       )
     }
+    val mappedTables = ArrayList<SyncedDiningTable>(dto.tables.size)
+    val seenTableIds = HashSet<String>(dto.tables.size)
+    for (t in dto.tables) {
+      val cleanTid = t.tableId.trim()
+      if (cleanTid.isEmpty() || !seenTableIds.add(cleanTid)) {
+        return CatalogSyncResult.Failed("Malformed or duplicate dining table ID received from Owner.")
+      }
+      val tableBiz = t.businessId?.trim().takeIf { !it.isNullOrEmpty() } ?: dto.businessId
+      if (!LanV2SecureChannel.areBusinessIdsEqual(dto.businessId, tableBiz)) {
+        return CatalogSyncResult.BusinessMismatch(
+          "Dining table $cleanTid business ID ($tableBiz) does not match catalog business (${dto.businessId}).",
+        )
+      }
+      if (t.displayName.isBlank()) {
+        return CatalogSyncResult.Failed("Dining table $cleanTid is missing display name.")
+      }
+      if (t.qrVersion < 1) {
+        return CatalogSyncResult.Failed("Invalid QR version for dining table $cleanTid.")
+      }
+      mappedTables.add(
+        SyncedDiningTable(
+          tableId = cleanTid,
+          businessId = tableBiz,
+          displayName = t.displayName.trim(),
+          zoneLabel = t.zoneLabel.trim(),
+          qrTokenSecret = t.qrTokenSecret?.trim()?.takeIf { it.isNotEmpty() },
+          qrVersion = t.qrVersion,
+          isActive = t.isActive,
+          assignedWaiterId = t.assignedWaiterId?.trim()?.takeIf { it.isNotEmpty() },
+          createdAtEpochMs = t.createdAtEpochMs,
+          updatedAtEpochMs = t.updatedAtEpochMs,
+        ),
+      )
+    }
     if (dto.upToDate) {
+      val updatedTs = if (dto.timestamp > 0L) dto.timestamp else clockMs()
       if (dto.catalogVersion > 0L) {
         catalogVersionStore.save(
           dto.businessId,
@@ -1266,11 +1308,31 @@ class LanV2OwnerSyncTransport(
             categoriesVersion = dto.categoriesVersion,
             imagesVersion = dto.imagesVersion,
             settingsVersion = dto.settingsVersion,
-            updatedAtEpochMs = if (dto.timestamp > 0L) dto.timestamp else clockMs(),
+            updatedAtEpochMs = updatedTs,
+            tablesVersion = dto.tablesVersion,
           ),
         )
       }
-      return CatalogSyncResult.NoChanges
+      if (mappedTables.isEmpty()) {
+        return CatalogSyncResult.NoChanges
+      }
+      return CatalogSyncResult.Updated(
+        CatalogSyncPayload(
+          businessId = dto.businessId,
+          categories = emptyList(),
+          products = emptyList(),
+          serverTimestampEpochMs = updatedTs,
+          catalogVersion = dto.catalogVersion,
+          productsVersion = dto.productsVersion,
+          categoriesVersion = dto.categoriesVersion,
+          imagesVersion = dto.imagesVersion,
+          settingsVersion = dto.settingsVersion,
+          isIncremental = true,
+          tables = mappedTables,
+          tablesVersion = dto.tablesVersion,
+          tablesOnly = true,
+        ),
+      )
     }
     if (!dto.taxRate.isFinite() || dto.taxRate < 0.0 || dto.taxRate > 1.0) {
       return CatalogSyncResult.Failed("Invalid tax rate received from Owner catalog.")
@@ -1401,6 +1463,8 @@ class LanV2OwnerSyncTransport(
         deletedProductIds = dto.deletedProductIds,
         deletedCategoryIds = dto.deletedCategoryIds,
         isIncremental = isIncremental,
+        tables = mappedTables,
+        tablesVersion = dto.tablesVersion,
       ),
     )
   }

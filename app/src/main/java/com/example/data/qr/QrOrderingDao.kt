@@ -39,8 +39,35 @@ interface QrOrderingDao {
   )
   suspend fun getTable(businessId: String, tableId: String): QrDiningTableEntity?
 
+  @Query(
+    """
+    SELECT * FROM qr_dining_tables
+    WHERE tableId = :tableId
+    LIMIT 1
+    """,
+  )
+  suspend fun getTableByIdAnyBusiness(tableId: String): QrDiningTableEntity?
+
+  @Query(
+    """
+    SELECT COUNT(*) FROM qr_dining_tables
+    WHERE businessId = :businessId
+    """,
+  )
+  suspend fun getTableCount(businessId: String): Int
+
   @Insert(onConflict = OnConflictStrategy.REPLACE)
   suspend fun upsertTable(table: QrDiningTableEntity)
+
+  @Insert(onConflict = OnConflictStrategy.REPLACE)
+  suspend fun upsertTables(tables: List<QrDiningTableEntity>)
+
+  @Transaction
+  suspend fun upsertTablesAtomically(tables: List<QrDiningTableEntity>) {
+    if (tables.isNotEmpty()) {
+      upsertTables(tables)
+    }
+  }
 
   @Query(
     """

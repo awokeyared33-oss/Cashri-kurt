@@ -93,6 +93,7 @@ class RoomOwnerSyncCoordinator(
   private val onFinancialConfigUpdated: (suspend (AuthoritativeFinancialConfig) -> Unit)? = null,
   private val productImageStorage: ProductImageStorage? = null,
   private val catalogVersionStore: com.example.data.sync.v2.OwnerV2CatalogVersionStore? = null,
+  private val onTablesSynced: (suspend (businessId: String, tables: List<com.example.domain.sync.SyncedDiningTable>, syncedAtEpochMs: Long) -> Int)? = null,
 ) : OwnerSyncCoordinator {
 
   private val syncMutex = Mutex()
@@ -869,6 +870,9 @@ class RoomOwnerSyncCoordinator(
     val allProductsMatch = payload.products.all {
       BusinessIdentityVerifier.verifyRecordBelongsToBusiness(verifiedBusinessId, it.businessId)
     }
+    val allTablesMatch = payload.tables.all {
+      it.businessId.isBlank() || BusinessIdentityVerifier.verifyRecordBelongsToBusiness(verifiedBusinessId, it.businessId)
+    }
     val envelopeMatches = BusinessIdentityVerifier.verifyRecordBelongsToBusiness(
       expectedBusinessId = verifiedBusinessId,
       recordBusinessId = payload.businessId,
@@ -879,7 +883,7 @@ class RoomOwnerSyncCoordinator(
         expectedBusinessId = verifiedBusinessId,
         recordBusinessId = financialConfig.businessId,
       )
-    if (!envelopeMatches || !allCategoriesMatch || !allProductsMatch || !financialConfigMatches) {
+    if (!envelopeMatches || !allCategoriesMatch || !allProductsMatch || !allTablesMatch || !financialConfigMatches) {
       val msg = "Catalog update rejected due to business identity mismatch."
       diagnostics.record(
         com.example.data.sync.v2.SyncDiagnosticStage.IDENTITY_VERIFICATION,
@@ -896,52 +900,61 @@ class RoomOwnerSyncCoordinator(
     }
     var savedNewFinancialConfig = false
     return try {
-      if (financialConfig != null && financialConfigStorage != null) {
-        financialConfigStorage.save(financialConfig)
-        savedNewFinancialConfig = true
-      }
-      if (payload.isIncremental) {
-        catalogRepository.saveIncrementalCatalogDelta(
-          businessId = verifiedBusinessId,
-          categories = payload.categories,
-          products = payload.products,
-          deletedProductIds = payload.deletedProductIds,
-          deletedCategoryIds = payload.deletedCategoryIds,
-          updatedAtEpochMs = payload.serverTimestampEpochMs,
-        )
-      } else {
-        catalogRepository.saveFullCatalogSnapshot(
-          businessId = verifiedBusinessId,
-          categories = payload.categories,
-          products = payload.products,
-          updatedAtEpochMs = payload.serverTimestampEpochMs,
-        )
-      }
-      if (payload.deletedProductIds.isNotEmpty()) {
-        val existingPaths = runCatching { catalogRepository.getProductImagePaths(verifiedBusinessId) }
-          .getOrDefault(emptyMap())
-        for (deletedId in payload.deletedProductIds) {
-          val cleanId = deletedId.trim()
-          if (cleanId.isEmpty()) continue
-          val oldPath = existingPaths[cleanId]
-          if (!oldPath.isNullOrBlank()) {
-            runCatching { productImageStorage?.removeImageFile(oldPath) }
+      if (!payload.tablesOnly) {
+        if (financialConfig != null && financialConfigStorage != null) {
+          financialConfigStorage.save(financialConfig)
+          savedNewFinancialConfig = true
+        }
+        if (payload.isIncremental) {
+          catalogRepository.saveIncrementalCatalogDelta(
+            businessId = verifiedBusinessId,
+            categories = payload.categories,
+            products = payload.products,
+            deletedProductIds = payload.deletedProductIds,
+            deletedCategoryIds = payload.deletedCategoryIds,
+            updatedAtEpochMs = payload.serverTimestampEpochMs,
+          )
+        } else {
+          catalogRepository.saveFullCatalogSnapshot(
+            businessId = verifiedBusinessId,
+            categories = payload.categories,
+            products = payload.products,
+            updatedAtEpochMs = payload.serverTimestampEpochMs,
+          )
+        }
+        if (payload.deletedProductIds.isNotEmpty()) {
+          val existingPaths = runCatching { catalogRepository.getProductImagePaths(verifiedBusinessId) }
+            .getOrDefault(emptyMap())
+          for (deletedId in payload.deletedProductIds) {
+            val cleanId = deletedId.trim()
+            if (cleanId.isEmpty()) continue
+            val oldPath = existingPaths[cleanId]
+            if (!oldPath.isNullOrBlank()) {
+              runCatching { productImageStorage?.removeImageFile(oldPath) }
+            }
+            runCatching {
+              catalogRepository.updateProductImageLocalPath(
+                businessId = verifiedBusinessId,
+                productId = cleanId,
+                imageLocalPath = null,
+                updatedAtEpochMs = payload.serverTimestampEpochMs,
+              )
+            }
+            catalogVersionStore?.clearImageUpdatedAtMs(verifiedBusinessId, cleanId)
           }
-          runCatching {
-            catalogRepository.updateProductImageLocalPath(
-              businessId = verifiedBusinessId,
-              productId = cleanId,
-              imageLocalPath = null,
-              updatedAtEpochMs = payload.serverTimestampEpochMs,
-            )
-          }
-          catalogVersionStore?.clearImageUpdatedAtMs(verifiedBusinessId, cleanId)
+        }
+        if (financialConfig != null) {
+          onFinancialConfigUpdated?.invoke(financialConfig)
         }
       }
-      if (financialConfig != null) {
-        onFinancialConfigUpdated?.invoke(financialConfig)
+      val tablesUpdatedCount = if (payload.tables.isNotEmpty() && onTablesSynced != null) {
+        onTablesSynced.invoke(verifiedBusinessId, payload.tables, payload.serverTimestampEpochMs)
+      } else {
+        0
       }
       if (payload.catalogVersion > 0L) {
+        val existingTablesVer = catalogVersionStore?.load(verifiedBusinessId)?.tablesVersion ?: 0L
+        val effectiveTablesVer = if (payload.tablesVersion > 0L) payload.tablesVersion else existingTablesVer
         catalogVersionStore?.save(
           businessId = verifiedBusinessId,
           snapshot = com.example.data.sync.v2.CatalogVersionSnapshot(
@@ -951,15 +964,22 @@ class RoomOwnerSyncCoordinator(
             imagesVersion = payload.imagesVersion,
             settingsVersion = payload.settingsVersion,
             updatedAtEpochMs = payload.serverTimestampEpochMs,
+            tablesVersion = effectiveTablesVer,
           ),
         )
       }
-      com.example.data.cache.CacheHygieneManager.shared.onProductOrCategoryChanged()
-      val updatedCount = payload.products.size + payload.deletedProductIds.size + payload.deletedCategoryIds.size
+      if (!payload.tablesOnly) {
+        com.example.data.cache.CacheHygieneManager.shared.onProductOrCategoryChanged()
+      }
+      val updatedCount = if (payload.tablesOnly) {
+        tablesUpdatedCount
+      } else {
+        payload.products.size + payload.deletedProductIds.size + payload.deletedCategoryIds.size + tablesUpdatedCount
+      }
       diagnostics.record(
         com.example.data.sync.v2.SyncDiagnosticStage.ROOM_TRANSACTION,
         true,
-        "Committed catalog ${if (payload.isIncremental) "delta" else "snapshot"}: products=${payload.products.size}, deleted=${payload.deletedProductIds.size}, deletedCats=${payload.deletedCategoryIds.size}, categories=${payload.categories.size}, ver=${payload.catalogVersion}, finComplete=${financialConfig?.isCompleteForCheckout}",
+        "Committed catalog ${if (payload.tablesOnly) "tables-only" else if (payload.isIncremental) "delta" else "snapshot"}: products=${payload.products.size}, deleted=${payload.deletedProductIds.size}, deletedCats=${payload.deletedCategoryIds.size}, categories=${payload.categories.size}, tables=${payload.tables.size}, tablesApplied=$tablesUpdatedCount, ver=${payload.catalogVersion}, tablesVer=${payload.tablesVersion}, finComplete=${financialConfig?.isCompleteForCheckout}",
       )
       CatalogPersistOutcome.Committed(updatedCount)
     } catch (dbErr: Exception) {

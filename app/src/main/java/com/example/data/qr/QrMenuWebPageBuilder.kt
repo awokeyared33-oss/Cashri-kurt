@@ -105,7 +105,7 @@ object QrMenuWebPageBuilder {
   const qs = new URLSearchParams(window.location.search);
   const biz = qs.get('biz') || '';
   const tid = qs.get('tid') || '';
-  const qv = Number(qs.get('qv') || '1');
+  const qv = Number(qs.get('qv') || '0');
   const sig = qs.get('sig') || '';
   const storeKey = 'kj_sess_' + biz;
   const orderKey = 'kj_last_order_' + biz + '_' + tid;
@@ -263,10 +263,14 @@ object QrMenuWebPageBuilder {
   }
 
   function updateBar(){
-    let count = 0; let est = 0;
-    Object.values(cart).forEach(c => { count += c.qty; est += c.qty * Number(c.item.sellingPriceEtb); });
+    let count = 0; let est = 0; let curCode = 'ETB';
+    Object.values(cart).forEach(c => {
+      count += c.qty;
+      est += c.qty * Number(c.item.sellingPriceEtb);
+      if (c.item && c.item.currencyCode) curCode = c.item.currencyCode;
+    });
     ${'$'}('barCount').textContent = count + (count === 1 ? ' item' : ' items');
-    ${'$'}('barTotal').textContent = count > 0 ? ('Est. ' + est.toFixed(2) + ' ETB (final confirmed by Cashier)') : 'Select items to order';
+    ${'$'}('barTotal').textContent = count > 0 ? ('Est. ' + est.toFixed(2) + ' ' + curCode + ' (final confirmed by Cashier)') : 'Select items to order';
     ${'$'}('submitBtn').disabled = count === 0;
   }
 
@@ -321,7 +325,8 @@ object QrMenuWebPageBuilder {
     box.appendChild(b);
     const t = document.createElement('div');
     t.style.fontWeight = '700'; t.style.marginTop = '8px';
-    t.textContent = 'Order ' + o.orderId + ' • ' + Number(o.totalEtb).toFixed(2) + ' ' + (o.currencyCode || 'ETB');
+    const tblPrefix = o.tableName ? (o.tableName + ' • ') : '';
+    t.textContent = tblPrefix + 'Order ' + o.orderId + ' • ' + Number(o.totalEtb).toFixed(2) + ' ' + (o.currencyCode || 'ETB');
     box.appendChild(t);
     const p = document.createElement('div');
     p.className = 'muted'; p.style.marginTop = '4px';

@@ -36,6 +36,7 @@ import com.example.domain.qr.QrRoleAccessPolicy
 import com.example.domain.qr.QrSessionHandshakeRequest
 import com.example.domain.qr.QrSessionHandshakeResponse
 import com.example.domain.qr.StaffRole
+import com.example.domain.sync.SyncedDiningTable
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
@@ -65,6 +66,13 @@ data class QrSettlementResult(
   val saleResult: SaleFinalizationResult.Success,
   val wasAlreadySettled: Boolean,
   val inventoryDeductedNow: Boolean,
+)
+
+data class OwnerTableSyncResult(
+  val acceptedCount: Int,
+  val updatedCount: Int,
+  val unchangedCount: Int,
+  val rejectedReasons: Map<String, String> = emptyMap(),
 )
 
 /**
@@ -193,13 +201,22 @@ class QrOrderingRepository(
       return@withContext QrRepoResult.Error(400, QrApiErrorCodes.INVALID_REQUEST, "Table name is required.")
     }
     val now = clockMs()
+    val cleanBiz = businessId.trim()
     val tableId = "tbl_${UUID.randomUUID().toString().replace("-", "").take(12)}"
+    val rawSecret = QrCryptoHelper.generateTableSecret()
+    if (!tokenStorage.storeTableSecret(cleanBiz, tableId, rawSecret)) {
+      return@withContext QrRepoResult.Error(
+        500,
+        QrApiErrorCodes.INTERNAL_ERROR,
+        "Unable to encrypt table QR secret safely on this device.",
+      )
+    }
     val entity = QrDiningTableEntity(
       tableId = tableId,
-      businessId = businessId.trim(),
+      businessId = cleanBiz,
       displayName = cleanName,
       zoneLabel = QrCryptoHelper.sanitizeCustomerText(zoneLabel, 32),
-      qrTokenSecret = QrCryptoHelper.generateTableSecret(),
+      qrTokenSecret = KEYSTORE_SECRET_SENTINEL,
       qrVersion = QrOrderingContract.DEFAULT_TABLE_QR_VERSION,
       isActive = true,
       assignedWaiterId = assignedWaiterId?.trim()?.takeIf { it.isNotEmpty() },
@@ -207,7 +224,7 @@ class QrOrderingRepository(
       updatedAtEpochMs = now,
     )
     qrDao.upsertTable(entity)
-    QrRepoResult.Success(entity.toDomain(), 201)
+    QrRepoResult.Success(entity.toDomain(resolvedSecret = rawSecret), 201)
   }
 
   suspend fun rotateTableQrSecret(
@@ -219,14 +236,236 @@ class QrOrderingRepository(
     if (access is QrAccessResult.Denied) {
       return@withContext QrRepoResult.Error(403, QrApiErrorCodes.FORBIDDEN, access.reason)
     }
-    val existing = qrDao.getTable(businessId.trim(), tableId.trim())
+    val cleanBiz = businessId.trim()
+    val cleanTid = tableId.trim()
+    if (tokenStorage.isOwnerManagedTable(cleanBiz, cleanTid)) {
+      return@withContext QrRepoResult.Error(
+        403,
+        QrApiErrorCodes.FORBIDDEN,
+        "Owner-managed table QR codes cannot be rotated on Cashier. Update this table in Kurt & Jambo Owner and sync.",
+      )
+    }
+    val existing = qrDao.getTable(cleanBiz, cleanTid)
       ?: return@withContext QrRepoResult.Error(404, QrApiErrorCodes.INVALID_TABLE_QR, "Table not found.")
     val newVersion = existing.qrVersion + 1
     val newSecret = QrCryptoHelper.generateTableSecret()
+    if (!tokenStorage.storeTableSecret(existing.businessId, existing.tableId, newSecret)) {
+      return@withContext QrRepoResult.Error(
+        500,
+        QrApiErrorCodes.INTERNAL_ERROR,
+        "Unable to encrypt rotated table QR secret safely on this device.",
+      )
+    }
     val now = clockMs()
-    qrDao.rotateTableSecret(existing.businessId, existing.tableId, newSecret, newVersion, now)
-    val updated = qrDao.getTable(existing.businessId, existing.tableId) ?: return@withContext QrRepoResult.Error(500, QrApiErrorCodes.INTERNAL_ERROR, "Unable to reload rotated table.")
-    QrRepoResult.Success(updated.toDomain())
+    qrDao.rotateTableSecret(existing.businessId, existing.tableId, KEYSTORE_SECRET_SENTINEL, newVersion, now)
+    val updated = qrDao.getTable(existing.businessId, existing.tableId)
+      ?: return@withContext QrRepoResult.Error(500, QrApiErrorCodes.INTERNAL_ERROR, "Unable to reload rotated table.")
+    QrRepoResult.Success(updated.toDomain(resolvedSecret = newSecret))
+  }
+
+  /**
+   * Persists authoritative dining tables received from Owner over authenticated encrypted LAN v2.
+   *
+   * Strict Owner-authority guarantees:
+   * - Never generates replacement QR secrets.
+   * - Rejects cross-business `tableId` collisions and mismatched `businessId` records.
+   * - Rejects QR version downgrades and same-version secret conflicts (never invalidates stickers).
+   * - Stores secrets exclusively via [QrTokenStorage] AES-256-GCM storage; SQLite stores only sentinel.
+   * - Safe and idempotent on repeated synchronization.
+   */
+  suspend fun syncOwnerTables(
+    businessId: String,
+    tables: List<SyncedDiningTable>,
+    syncedAtEpochMs: Long = clockMs(),
+  ): OwnerTableSyncResult = withContext(ioDispatcher) {
+    val cleanBiz = businessId.trim()
+    if (cleanBiz.isEmpty()) {
+      return@withContext OwnerTableSyncResult(
+        acceptedCount = 0,
+        updatedCount = 0,
+        unchangedCount = 0,
+        rejectedReasons = mapOf("*" to "EMPTY_BUSINESS_ID"),
+      )
+    }
+    if (tables.isEmpty()) {
+      return@withContext OwnerTableSyncResult(acceptedCount = 0, updatedCount = 0, unchangedCount = 0)
+    }
+
+    val toUpsert = ArrayList<QrDiningTableEntity>(tables.size)
+    val rejected = LinkedHashMap<String, String>()
+    var accepted = 0
+    var updated = 0
+    var unchanged = 0
+
+    for (incoming in tables) {
+      val cleanTid = incoming.tableId.trim()
+      if (cleanTid.isEmpty()) {
+        rejected["<blank>"] = "EMPTY_TABLE_ID"
+        continue
+      }
+      val incomingBiz = incoming.businessId.trim()
+      if (incomingBiz.isNotEmpty() && !QrCryptoHelper.constantTimeEquals(cleanBiz, incomingBiz)) {
+        rejected[cleanTid] = "BUSINESS_MISMATCH"
+        continue
+      }
+      val cleanName = QrCryptoHelper.sanitizeCustomerText(incoming.displayName, 40)
+      if (cleanName.isBlank()) {
+        rejected[cleanTid] = "INVALID_DISPLAY_NAME"
+        continue
+      }
+      if (incoming.qrVersion < 1) {
+        rejected[cleanTid] = "INVALID_QR_VERSION"
+        continue
+      }
+      val incomingSecret = incoming.qrTokenSecret?.trim()?.takeIf { it.isNotEmpty() }
+      if (incomingSecret != null) {
+        val decoded = QrCryptoHelper.base64UrlDecode(incomingSecret)
+        if (decoded == null || decoded.size < MIN_TABLE_SECRET_BYTES) {
+          rejected[cleanTid] = "INVALID_QR_SECRET"
+          continue
+        }
+      }
+
+      val existingAny = qrDao.getTableByIdAnyBusiness(cleanTid)
+      if (existingAny != null && !QrCryptoHelper.constantTimeEquals(cleanBiz, existingAny.businessId)) {
+        rejected[cleanTid] = "CROSS_BUSINESS_TABLE_ID_COLLISION"
+        continue
+      }
+      val existing = existingAny
+      val cleanZone = QrCryptoHelper.sanitizeCustomerText(incoming.zoneLabel, 32)
+      val cleanWaiter = incoming.assignedWaiterId?.trim()?.takeIf { it.isNotEmpty() }
+      val createdAt = if (incoming.createdAtEpochMs > 0L) incoming.createdAtEpochMs else (existing?.createdAtEpochMs ?: syncedAtEpochMs)
+      val updatedAt = if (incoming.updatedAtEpochMs > 0L) incoming.updatedAtEpochMs else syncedAtEpochMs
+
+      if (existing == null) {
+        if (incomingSecret == null) {
+          rejected[cleanTid] = "MISSING_QR_SECRET"
+          continue
+        }
+        if (!tokenStorage.storeTableSecret(cleanBiz, cleanTid, incomingSecret)) {
+          rejected[cleanTid] = "SECRET_STORAGE_UNAVAILABLE"
+          continue
+        }
+        tokenStorage.markOwnerManagedTable(cleanBiz, cleanTid)
+        toUpsert.add(
+          QrDiningTableEntity(
+            tableId = cleanTid,
+            businessId = cleanBiz,
+            displayName = cleanName,
+            zoneLabel = cleanZone,
+            qrTokenSecret = KEYSTORE_SECRET_SENTINEL,
+            qrVersion = incoming.qrVersion,
+            isActive = incoming.isActive,
+            assignedWaiterId = cleanWaiter,
+            createdAtEpochMs = createdAt,
+            updatedAtEpochMs = updatedAt,
+          ),
+        )
+        accepted++
+      } else {
+        val existingSecret = resolveTableSecret(existing)
+        when {
+          incoming.qrVersion < existing.qrVersion -> {
+            rejected[cleanTid] = "VERSION_DOWNGRADE_REJECTED"
+          }
+          incoming.qrVersion == existing.qrVersion -> {
+            if (incomingSecret != null && existingSecret.isNotBlank() &&
+              !QrCryptoHelper.constantTimeEquals(incomingSecret, existingSecret)
+            ) {
+              rejected[cleanTid] = "SECRET_MISMATCH_SAME_VERSION"
+              continue
+            }
+            val effectiveSecret = incomingSecret ?: existingSecret
+            if (effectiveSecret.isBlank()) {
+              rejected[cleanTid] = "MISSING_QR_SECRET"
+              continue
+            }
+            var dbSecretColumn = existing.qrTokenSecret
+            if (dbSecretColumn != KEYSTORE_SECRET_SENTINEL) {
+              if (tokenStorage.storeTableSecret(cleanBiz, cleanTid, effectiveSecret)) {
+                dbSecretColumn = KEYSTORE_SECRET_SENTINEL
+              }
+            } else if (tokenStorage.loadTableSecret(cleanBiz, cleanTid).isNullOrBlank()) {
+              if (!tokenStorage.storeTableSecret(cleanBiz, cleanTid, effectiveSecret)) {
+                rejected[cleanTid] = "SECRET_STORAGE_UNAVAILABLE"
+                continue
+              }
+            }
+            tokenStorage.markOwnerManagedTable(cleanBiz, cleanTid)
+            val changed = existing.displayName != cleanName ||
+              existing.zoneLabel != cleanZone ||
+              existing.isActive != incoming.isActive ||
+              existing.assignedWaiterId != cleanWaiter ||
+              existing.qrTokenSecret != dbSecretColumn
+            if (changed) {
+              toUpsert.add(
+                existing.copy(
+                  displayName = cleanName,
+                  zoneLabel = cleanZone,
+                  qrTokenSecret = dbSecretColumn,
+                  isActive = incoming.isActive,
+                  assignedWaiterId = cleanWaiter,
+                  updatedAtEpochMs = updatedAt,
+                ),
+              )
+              updated++
+            } else {
+              unchanged++
+            }
+          }
+          else -> {
+            if (incomingSecret == null) {
+              rejected[cleanTid] = "MISSING_QR_SECRET"
+              continue
+            }
+            if (!tokenStorage.storeTableSecret(cleanBiz, cleanTid, incomingSecret)) {
+              rejected[cleanTid] = "SECRET_STORAGE_UNAVAILABLE"
+              continue
+            }
+            tokenStorage.markOwnerManagedTable(cleanBiz, cleanTid)
+            toUpsert.add(
+              QrDiningTableEntity(
+                tableId = cleanTid,
+                businessId = cleanBiz,
+                displayName = cleanName,
+                zoneLabel = cleanZone,
+                qrTokenSecret = KEYSTORE_SECRET_SENTINEL,
+                qrVersion = incoming.qrVersion,
+                isActive = incoming.isActive,
+                assignedWaiterId = cleanWaiter,
+                createdAtEpochMs = createdAt,
+                updatedAtEpochMs = updatedAt,
+              ),
+            )
+            updated++
+          }
+        }
+      }
+    }
+
+    if (toUpsert.isNotEmpty()) {
+      qrDao.upsertTablesAtomically(toUpsert)
+    }
+    OwnerTableSyncResult(
+      acceptedCount = accepted,
+      updatedCount = updated,
+      unchangedCount = unchanged,
+      rejectedReasons = rejected,
+    )
+  }
+
+  suspend fun getTableCount(businessId: String): Int = withContext(ioDispatcher) {
+    val cleanBiz = businessId.trim()
+    if (cleanBiz.isEmpty()) 0 else qrDao.getTableCount(cleanBiz)
+  }
+
+  /**
+   * Returns synchronized table identities with QR secrets stripped for Waiter/staff APIs.
+   */
+  suspend fun listTablesForStaff(businessId: String): List<DiningTable> = withContext(ioDispatcher) {
+    val cleanBiz = businessId.trim()
+    if (cleanBiz.isEmpty()) return@withContext emptyList()
+    qrDao.getTables(cleanBiz).map { it.toDomain(resolveSecret = false) }
   }
 
   suspend fun setTableActive(
@@ -285,8 +524,12 @@ class QrOrderingRepository(
     if (table.qrVersion != qrVersion) {
       return@withContext QrRepoResult.Error(403, QrApiErrorCodes.INVALID_TABLE_QR, "This QR code has been replaced. Please scan the latest sticker on your table.")
     }
+    val resolvedSecret = resolveTableSecret(table)
+    if (resolvedSecret.isBlank()) {
+      return@withContext QrRepoResult.Error(403, QrApiErrorCodes.INVALID_TABLE_QR, "Table QR secret is unavailable on this Cashier device.")
+    }
     val valid = QrCryptoHelper.verifyTableSignature(
-      qrTokenSecret = table.qrTokenSecret,
+      qrTokenSecret = resolvedSecret,
       businessId = cleanBiz,
       tableId = cleanTid,
       qrVersion = qrVersion,
@@ -295,7 +538,7 @@ class QrOrderingRepository(
     if (!valid) {
       return@withContext QrRepoResult.Error(403, QrApiErrorCodes.INVALID_TABLE_QR, "Table QR signature verification failed.")
     }
-    QrRepoResult.Success(table.toDomain())
+    QrRepoResult.Success(table.toDomain(resolvedSecret = resolvedSecret))
   }
 
   // --- Staff Accounts (Cashier + Waiter RBAC) ---
@@ -457,10 +700,23 @@ class QrOrderingRepository(
     qrVersion: Int,
     sig: String,
     currencyCode: String = "ETB",
-  ): QrRepoResult<List<PublicMenuItemDto>> = withContext(ioDispatcher) {
-    when (val tableRes = verifyTableQr(businessId, tableId, qrVersion, sig)) {
+  ): QrRepoResult<List<PublicMenuItemDto>> = when (
+    val res = getPublicMenuWithTable(businessId, tableId, qrVersion, sig, currencyCode)
+  ) {
+    is QrRepoResult.Error -> res
+    is QrRepoResult.Success -> QrRepoResult.Success(res.value.second, res.httpStatus)
+  }
+
+  suspend fun getPublicMenuWithTable(
+    businessId: String,
+    tableId: String,
+    qrVersion: Int,
+    sig: String,
+    currencyCode: String = "ETB",
+  ): QrRepoResult<Pair<DiningTable, List<PublicMenuItemDto>>> = withContext(ioDispatcher) {
+    val verifiedTable = when (val tableRes = verifyTableQr(businessId, tableId, qrVersion, sig)) {
       is QrRepoResult.Error -> return@withContext tableRes
-      is QrRepoResult.Success -> Unit
+      is QrRepoResult.Success -> tableRes.value
     }
     val products = catalogDao.getAllActiveProducts(businessId.trim())
     val fractionDigits = resolveCurrencyConfig(businessId.trim()).fractionDigits
@@ -493,7 +749,7 @@ class QrOrderingRepository(
         },
       )
     }
-    QrRepoResult.Success(items)
+    QrRepoResult.Success(verifiedTable to items)
   }
 
   suspend fun findProductImagePath(businessId: String, productId: String): String? =
@@ -1149,12 +1405,21 @@ class QrOrderingRepository(
   private fun parseCsvSet(csv: String): Set<String> =
     csv.split(',').map { it.trim() }.filter { it.isNotEmpty() }.toSet()
 
-  private fun QrDiningTableEntity.toDomain() = DiningTable(
+  private fun resolveTableSecret(entity: QrDiningTableEntity): String {
+    val stored = tokenStorage.loadTableSecret(entity.businessId, entity.tableId)
+    if (!stored.isNullOrBlank()) return stored
+    return if (entity.qrTokenSecret == KEYSTORE_SECRET_SENTINEL) "" else entity.qrTokenSecret
+  }
+
+  private fun QrDiningTableEntity.toDomain(
+    resolveSecret: Boolean = true,
+    resolvedSecret: String? = null,
+  ) = DiningTable(
     tableId = tableId,
     businessId = businessId,
     displayName = displayName,
     zoneLabel = zoneLabel,
-    qrTokenSecret = qrTokenSecret,
+    qrTokenSecret = resolvedSecret ?: if (resolveSecret) resolveTableSecret(this) else "",
     qrVersion = qrVersion,
     isActive = isActive,
     assignedWaiterId = assignedWaiterId,
@@ -1226,9 +1491,11 @@ class QrOrderingRepository(
     items = items.map { it.toDomain() },
   )
 
-  private companion object {
-    val STAFF_ID_REGEX = Regex("^[A-Za-z0-9][A-Za-z0-9_-]{1,23}$")
-    const val MAX_ORDER_ITEMS = 50
-    const val MAX_LINE_QTY = 99
+  companion object {
+    const val KEYSTORE_SECRET_SENTINEL = "KS_ENC_V1"
+    private const val MIN_TABLE_SECRET_BYTES = 16
+    private val STAFF_ID_REGEX = Regex("^[A-Za-z0-9][A-Za-z0-9_-]{1,23}$")
+    private const val MAX_ORDER_ITEMS = 50
+    private const val MAX_LINE_QTY = 99
   }
 }

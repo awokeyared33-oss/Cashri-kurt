@@ -178,6 +178,7 @@ data class SyncStateResponseWireDto(
   val serverTimestamp: Long = 0L,
   val refreshRecommended: Boolean = false,
   val sessionExpiresAtMs: Long? = null,
+  val tablesVersion: Long = 0L,
 )
 
 data class SecureFrameEnvelopeDto(
@@ -239,6 +240,7 @@ data class CatalogSyncRequestWireDto(
   val clientTimestamp: Long = timestamp,
   val sinceCatalogVersion: Long? = null,
   val includeUnchanged: Boolean = false,
+  val includeQrSecrets: Boolean = false,
 )
 
 data class ProductSyncWireDto(
@@ -311,6 +313,23 @@ data class CategorySyncWireDto(
   val isActive: Boolean = true,
 )
 
+data class DiningTableSyncWireDto(
+  val tableId: String,
+  val businessId: String? = null,
+  val displayName: String,
+  val zoneLabel: String = "",
+  val qrTokenSecret: String? = null,
+  val qrVersion: Int = 1,
+  val isActive: Boolean = true,
+  val assignedWaiterId: String? = null,
+  val createdAtEpochMs: Long = 0L,
+  val updatedAtEpochMs: Long = 0L,
+) {
+  override fun toString(): String =
+    "DiningTableSyncWireDto(tableId=$tableId, businessId=$businessId, displayName=$displayName, " +
+      "qrVersion=$qrVersion, hasSecret=${!qrTokenSecret.isNullOrBlank()}, isActive=$isActive)"
+}
+
 data class CatalogSyncResponseWireDto(
   val businessId: String,
   val businessNameEnglish: String,
@@ -342,6 +361,8 @@ data class CatalogSyncResponseWireDto(
   val recoveryInProgress: Boolean = false,
   val refreshRecommended: Boolean = false,
   val sessionExpiresAtMs: Long? = null,
+  val tables: List<DiningTableSyncWireDto> = emptyList(),
+  val tablesVersion: Long = 0L,
 )
 
 data class SyncCartItemWireDto(
@@ -570,6 +591,7 @@ object OwnerV2JsonCodec {
       serverTimestamp = o.optLong("serverTimestamp", 0L).coerceAtLeast(0L),
       refreshRecommended = o.optBoolean("refreshRecommended", false),
       sessionExpiresAtMs = expiresAt,
+      tablesVersion = o.optLong("tablesVersion", 0L).coerceAtLeast(0L),
     )
   }.getOrNull()
 
@@ -641,6 +663,9 @@ object OwnerV2JsonCodec {
       put("sinceCatalogVersion", req.sinceCatalogVersion)
     }
     put("includeUnchanged", req.includeUnchanged)
+    if (req.includeQrSecrets) {
+      put("includeQrSecrets", true)
+    }
   }.toString()
 
   private val VALID_UNIT_REGEX = Regex("^[A-Za-z][A-Za-z0-9_]{0,31}$")
@@ -834,6 +859,55 @@ object OwnerV2JsonCodec {
       null
     }
 
+    val tablesJson = o.optJSONArray("tables") ?: o.optJSONArray("diningTables")
+    val tables = ArrayList<DiningTableSyncWireDto>(tablesJson?.length() ?: 0)
+    if (tablesJson != null) {
+      val seenTableIds = HashSet<String>(tablesJson.length())
+      for (i in 0 until tablesJson.length()) {
+        val t = tablesJson.optJSONObject(i) ?: return@runCatching null
+        val tableId = t.optString("tableId", "").trim().ifBlank { t.optString("id", "").trim() }
+        if (tableId.isEmpty() || !seenTableIds.add(tableId)) return@runCatching null
+        val displayName = t.optString("displayName", "").trim().ifBlank { t.optString("name", "").trim() }
+        if (displayName.isEmpty()) return@runCatching null
+        val qrVersion = if (t.has("qrVersion") && !t.isNull("qrVersion")) {
+          when (val rawQv = t.opt("qrVersion")) {
+            is Int -> rawQv
+            is Long -> if (rawQv in 1L..Int.MAX_VALUE.toLong()) rawQv.toInt() else -1
+            is Number -> {
+              val d = rawQv.toDouble()
+              if (d.isFinite() && d == kotlin.math.floor(d) && d in 1.0..Int.MAX_VALUE.toDouble()) d.toInt() else -1
+            }
+            is String -> rawQv.trim().toIntOrNull() ?: -1
+            else -> -1
+          }
+        } else {
+          1
+        }
+        if (qrVersion < 1) return@runCatching null
+        val tableBiz = t.optNullableString("businessId")
+        val tableZone = t.optString("zoneLabel", "").ifBlank { t.optString("zone", "") }.trim()
+        val tableSecret = t.optNullableString("qrTokenSecret")
+        val isActive = if (t.has("isActive") && !t.isNull("isActive")) t.optBoolean("isActive", true) else true
+        val assignedWaiterId = t.optNullableString("assignedWaiterId")
+        val createdAt = t.optLong("createdAtEpochMs", 0L).coerceAtLeast(0L)
+        val updatedAt = t.optLong("updatedAtEpochMs", 0L).coerceAtLeast(0L)
+        tables.add(
+          DiningTableSyncWireDto(
+            tableId = tableId,
+            businessId = tableBiz,
+            displayName = displayName,
+            zoneLabel = tableZone,
+            qrTokenSecret = tableSecret,
+            qrVersion = qrVersion,
+            isActive = isActive,
+            assignedWaiterId = assignedWaiterId,
+            createdAtEpochMs = createdAt,
+            updatedAtEpochMs = updatedAt,
+          ),
+        )
+      }
+    }
+
     CatalogSyncResponseWireDto(
       businessId = businessId,
       businessNameEnglish = o.optString("businessNameEnglish", ""),
@@ -865,6 +939,8 @@ object OwnerV2JsonCodec {
       recoveryInProgress = recoveryInProgress,
       refreshRecommended = o.optBoolean("refreshRecommended", false),
       sessionExpiresAtMs = sessionExpiresAtMs,
+      tables = tables,
+      tablesVersion = o.optLong("tablesVersion", 0L).coerceAtLeast(0L),
     )
   }.getOrNull()
 

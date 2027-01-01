@@ -506,6 +506,10 @@ class QrOrderingViewModel(
               remoteConnectionLabel = "Connected to ${cfg.host}:${cfg.port}",
             )
           }
+          val tablesRes = client.listTables(cfg)
+          if (tablesRes is WaiterRemoteResult.Success) {
+            _uiState.update { it.copy(tables = tablesRes.value) }
+          }
         }
         is WaiterRemoteResult.Failure -> {
           _uiState.update {

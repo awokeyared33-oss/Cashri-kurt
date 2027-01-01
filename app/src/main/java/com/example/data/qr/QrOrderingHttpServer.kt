@@ -162,6 +162,11 @@ class QrOrderingHttpServer(
 
     // 2. Customer Browser Menu Page (HTML)
     if (method == "GET" && path == "/menu") {
+      val ver = req.query["v"]?.trim().orEmpty()
+      if (ver.isNotEmpty() && ver != QrOrderingContract.QR_CONTRACT_VERSION.toString()) {
+        writeError(socket, 403, QrApiErrorCodes.INVALID_TABLE_QR, "Unsupported table QR contract version.")
+        return
+      }
       val biz = req.query["biz"].orEmpty()
       val tid = req.query["tid"].orEmpty()
       val qv = req.query["qv"]?.toIntOrNull() ?: 0
@@ -184,6 +189,11 @@ class QrOrderingHttpServer(
 
     // 3. Public Digital Menu JSON
     if (method == "GET" && path == "/api/qr/v1/menu") {
+      val ver = req.query["v"]?.trim().orEmpty()
+      if (ver.isNotEmpty() && ver != QrOrderingContract.QR_CONTRACT_VERSION.toString()) {
+        writeError(socket, 403, QrApiErrorCodes.INVALID_TABLE_QR, "Unsupported table QR contract version.")
+        return
+      }
       val biz = req.query["biz"].orEmpty()
       val tid = req.query["tid"].orEmpty()
       val qv = req.query["qv"]?.toIntOrNull() ?: 0
@@ -192,16 +202,19 @@ class QrOrderingHttpServer(
         writeError(socket, 403, QrApiErrorCodes.INVALID_TABLE_QR, "QR code does not match this restaurant.")
         return
       }
-      val menuRes = runBlocking { repository.getPublicMenu(biz, tid, qv, sig) }
+      val menuRes = runBlocking { repository.getPublicMenuWithTable(biz, tid, qv, sig) }
       when (menuRes) {
         is QrRepoResult.Error -> writeError(socket, menuRes.httpStatus, menuRes.code, menuRes.message)
         is QrRepoResult.Success -> {
+          val (verifiedTable, items) = menuRes.value
           val arr = JSONArray()
-          menuRes.value.forEach { arr.put(encodeMenuItem(it)) }
+          items.forEach { arr.put(encodeMenuItem(it)) }
           val payload = JSONObject().apply {
             put("contractVersion", QrOrderingContract.QR_CONTRACT_VERSION)
             put("businessId", biz)
-            put("tableId", tid)
+            put("tableId", verifiedTable.tableId)
+            put("tableName", verifiedTable.displayName)
+            put("qrVersion", verifiedTable.qrVersion)
             put("items", arr)
           }
           writeJson(socket, 200, payload.toString())
@@ -419,6 +432,32 @@ class QrOrderingHttpServer(
       }
       val arr = JSONArray()
       orders.forEach { arr.put(encodeOrder(it)) }
+      writeJson(socket, 200, arr.toString())
+      return
+    }
+
+    // 9b. Staff — List Synchronized Dining Table Identities (never exposes qrTokenSecret)
+    if (method == "GET" && path == "/api/qr/v1/staff/tables") {
+      authorizeStaffRequest(activeBiz, req) ?: run {
+        writeError(socket, 401, QrApiErrorCodes.UNAUTHORIZED, "Missing or invalid X-KJ-Staff-Token.")
+        return
+      }
+      val tables = runBlocking { repository.listTablesForStaff(activeBiz) }
+      val arr = JSONArray()
+      tables.forEach { t ->
+        arr.put(
+          JSONObject().apply {
+            put("tableId", t.tableId)
+            put("businessId", t.businessId)
+            put("displayName", t.displayName)
+            put("zoneLabel", t.zoneLabel)
+            put("qrVersion", t.qrVersion)
+            put("isActive", t.isActive)
+            put("assignedWaiterId", t.assignedWaiterId ?: JSONObject.NULL)
+            put("updatedAtEpochMs", t.updatedAtEpochMs)
+          },
+        )
+      }
       writeJson(socket, 200, arr.toString())
       return
     }

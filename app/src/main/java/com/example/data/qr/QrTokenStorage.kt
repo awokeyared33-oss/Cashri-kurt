@@ -39,11 +39,17 @@ interface QrTokenStorage {
   fun saveWaiterHostConfig(config: WaiterHostConnectionConfig)
   fun loadWaiterHostConfig(): WaiterHostConnectionConfig
   fun clearWaiterHostConfig()
+  fun storeTableSecret(businessId: String, tableId: String, secret: String): Boolean
+  fun loadTableSecret(businessId: String, tableId: String): String?
+  fun markOwnerManagedTable(businessId: String, tableId: String)
+  fun isOwnerManagedTable(businessId: String, tableId: String): Boolean
 }
 
 class InMemoryQrTokenStorage : QrTokenStorage {
   private val tokens = LinkedHashMap<String, String>()
   private val hostFlags = LinkedHashMap<String, Boolean>()
+  private val tableSecrets = LinkedHashMap<String, String>()
+  private val ownerManagedTables = HashMap<String, MutableSet<String>>()
   private var waiterConfig = WaiterHostConnectionConfig()
 
   @Synchronized
@@ -80,6 +86,40 @@ class InMemoryQrTokenStorage : QrTokenStorage {
   @Synchronized
   override fun clearWaiterHostConfig() {
     waiterConfig = WaiterHostConnectionConfig()
+  }
+
+  @Synchronized
+  override fun storeTableSecret(businessId: String, tableId: String, secret: String): Boolean {
+    val cleanBiz = businessId.trim()
+    val cleanTid = tableId.trim()
+    val cleanSecret = secret.trim()
+    if (cleanBiz.isEmpty() || cleanTid.isEmpty() || cleanSecret.isEmpty()) return false
+    tableSecrets["$cleanBiz|$cleanTid"] = cleanSecret
+    return true
+  }
+
+  @Synchronized
+  override fun loadTableSecret(businessId: String, tableId: String): String? {
+    val cleanBiz = businessId.trim()
+    val cleanTid = tableId.trim()
+    if (cleanBiz.isEmpty() || cleanTid.isEmpty()) return null
+    return tableSecrets["$cleanBiz|$cleanTid"]
+  }
+
+  @Synchronized
+  override fun markOwnerManagedTable(businessId: String, tableId: String) {
+    val cleanBiz = businessId.trim()
+    val cleanTid = tableId.trim()
+    if (cleanBiz.isEmpty() || cleanTid.isEmpty()) return
+    ownerManagedTables.getOrPut(cleanBiz) { LinkedHashSet() }.add(cleanTid)
+  }
+
+  @Synchronized
+  override fun isOwnerManagedTable(businessId: String, tableId: String): Boolean {
+    val cleanBiz = businessId.trim()
+    val cleanTid = tableId.trim()
+    if (cleanBiz.isEmpty() || cleanTid.isEmpty()) return false
+    return ownerManagedTables[cleanBiz]?.contains(cleanTid) == true
   }
 }
 
@@ -154,7 +194,48 @@ class KeystoreQrTokenStorage(
       .apply()
   }
 
+  override fun storeTableSecret(businessId: String, tableId: String, secret: String): Boolean = synchronized(lock) {
+    val cleanBiz = businessId.trim()
+    val cleanTid = tableId.trim()
+    val cleanSecret = secret.trim()
+    if (cleanBiz.isEmpty() || cleanTid.isEmpty() || cleanSecret.isEmpty()) return false
+    val encrypted = encryptString(cleanSecret) ?: return false
+    return prefs.edit().putString(tableSecretKey(cleanBiz, cleanTid), encrypted).commit()
+  }
+
+  override fun loadTableSecret(businessId: String, tableId: String): String? = synchronized(lock) {
+    val cleanBiz = businessId.trim()
+    val cleanTid = tableId.trim()
+    if (cleanBiz.isEmpty() || cleanTid.isEmpty()) return null
+    val blob = prefs.getString(tableSecretKey(cleanBiz, cleanTid), null) ?: return null
+    return decryptString(blob)?.takeIf { it.isNotBlank() }
+  }
+
+  override fun markOwnerManagedTable(businessId: String, tableId: String) {
+    synchronized(lock) {
+      val cleanBiz = businessId.trim()
+      val cleanTid = tableId.trim()
+      if (cleanBiz.isEmpty() || cleanTid.isEmpty()) return@synchronized
+      val key = ownerManagedKey(cleanBiz)
+      val current = prefs.getStringSet(key, emptySet())?.toMutableSet() ?: LinkedHashSet()
+      if (current.add(cleanTid)) {
+        prefs.edit().putStringSet(key, current).commit()
+      }
+    }
+  }
+
+  override fun isOwnerManagedTable(businessId: String, tableId: String): Boolean = synchronized(lock) {
+    val cleanBiz = businessId.trim()
+    val cleanTid = tableId.trim()
+    if (cleanBiz.isEmpty() || cleanTid.isEmpty()) return false
+    return prefs.getStringSet(ownerManagedKey(cleanBiz), emptySet())?.contains(cleanTid) == true
+  }
+
   private fun tokenKey(businessId: String): String = "staff_token_${businessId.trim()}"
+  private fun tableSecretKey(businessId: String, tableId: String): String =
+    "tbl_sec_${QrCryptoHelper.sha256Hex("${businessId.trim()}|${tableId.trim()}")}"
+  private fun ownerManagedKey(businessId: String): String =
+    "owner_tbls_${QrCryptoHelper.sha256Hex(businessId.trim())}"
 
   private fun getOrCreateAesKey(): SecretKey? = runCatching {
     val ks = KeyStore.getInstance(KEYSTORE_PROVIDER).apply { load(null) }

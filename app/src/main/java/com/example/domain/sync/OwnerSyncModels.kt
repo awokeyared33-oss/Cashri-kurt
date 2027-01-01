@@ -182,6 +182,27 @@ sealed class ProductImageDownloadResult {
 }
 
 /**
+ * Authoritative dining table record synchronized from Owner over authenticated encrypted LAN v2.
+ * [qrTokenSecret] is redacted from [toString] and must never be logged or replaced by Cashier.
+ */
+data class SyncedDiningTable(
+  val tableId: String,
+  val businessId: String,
+  val displayName: String,
+  val zoneLabel: String = "",
+  val qrTokenSecret: String? = null,
+  val qrVersion: Int = 1,
+  val isActive: Boolean = true,
+  val assignedWaiterId: String? = null,
+  val createdAtEpochMs: Long = 0L,
+  val updatedAtEpochMs: Long = 0L,
+) {
+  override fun toString(): String =
+    "SyncedDiningTable(tableId=$tableId, businessId=$businessId, displayName=$displayName, " +
+      "qrVersion=$qrVersion, hasSecret=${!qrTokenSecret.isNullOrBlank()}, isActive=$isActive)"
+}
+
+/**
  * Owner catalog pull payload returned by a genuine Owner transport.
  */
 data class CatalogSyncPayload(
@@ -199,6 +220,9 @@ data class CatalogSyncPayload(
   val deletedProductIds: List<String> = emptyList(),
   val deletedCategoryIds: List<String> = emptyList(),
   val isIncremental: Boolean = false,
+  val tables: List<SyncedDiningTable> = emptyList(),
+  val tablesVersion: Long = 0L,
+  val tablesOnly: Boolean = false,
 )
 
 sealed class CatalogSyncResult {

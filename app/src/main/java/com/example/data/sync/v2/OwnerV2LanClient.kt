@@ -995,6 +995,7 @@ class OwnerV2LanClient(
     session: OwnerV2Session,
     sinceCatalogVersion: Long? = null,
     includeUnchanged: Boolean = false,
+    includeQrSecrets: Boolean = false,
   ): OwnerV2CallResult<CatalogSyncResponseWireDto> {
     val replyPlain = sendEncryptedFrameWithClockSkewRetry(session, "/api/v2/catalog") {
       val now = adjustedClockMs()
@@ -1006,6 +1007,7 @@ class OwnerV2LanClient(
           clientTimestamp = now,
           sinceCatalogVersion = sinceCatalogVersion,
           includeUnchanged = includeUnchanged,
+          includeQrSecrets = includeQrSecrets,
         ),
       )
     }
@@ -1029,7 +1031,7 @@ class OwnerV2LanClient(
     diagnostics.record(
       SyncDiagnosticStage.CATALOG_PARSE,
       true,
-      "Parsed catalog: products=${dto.products.size}, categories=${dto.categories.size}, v=${dto.catalogVersion}, upToDate=${dto.upToDate}",
+      "Parsed catalog: products=${dto.products.size}, categories=${dto.categories.size}, tables=${dto.tables.size}, v=${dto.catalogVersion}, upToDate=${dto.upToDate}",
     )
     val businessMatches = LanV2SecureChannel.areBusinessIdsEqual(session.businessId, dto.businessId)
     val keyMatches = dto.serverPublicKey.isNotBlank() &&

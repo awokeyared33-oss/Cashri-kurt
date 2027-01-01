@@ -5,6 +5,7 @@ import com.example.domain.auth.SessionSource
 import com.example.domain.qr.BeaconInfo
 import com.example.domain.qr.CustomerOrder
 import com.example.domain.qr.CustomerOrderItem
+import com.example.domain.qr.DiningTable
 import com.example.domain.qr.QrOrderStatus
 import com.example.domain.qr.QrOrderingContract
 import com.example.domain.qr.QrPaymentStatus
@@ -137,6 +138,38 @@ class WaiterRemoteClient(
     val list = ArrayList<CustomerOrder>(arr.length())
     for (i in 0 until arr.length()) {
       arr.optJSONObject(i)?.let { list.add(decodeOrder(it)) }
+    }
+    WaiterRemoteResult.Success(list)
+  }
+
+  suspend fun listTables(
+    config: WaiterHostConnectionConfig,
+  ): WaiterRemoteResult<List<DiningTable>> = withContext(ioDispatcher) {
+    val res = execute(config.host, config.port, "GET", "/api/qr/v1/staff/tables", null, authHeaders(config))
+      ?: return@withContext WaiterRemoteResult.Failure("NETWORK_ERROR", "Lost connection to Cashier host.")
+    if (res.code !in 200..299) return@withContext parseError(res)
+    val arr = runCatching { JSONArray(res.body) }.getOrNull()
+      ?: return@withContext WaiterRemoteResult.Failure("MALFORMED_RESPONSE", "Invalid tables list.")
+    val list = ArrayList<DiningTable>(arr.length())
+    for (i in 0 until arr.length()) {
+      val t = arr.optJSONObject(i) ?: continue
+      val tid = t.optString("tableId", "").trim()
+      val name = t.optString("displayName", "").trim()
+      if (tid.isEmpty() || name.isEmpty()) continue
+      list.add(
+        DiningTable(
+          tableId = tid,
+          businessId = t.optString("businessId", config.businessId),
+          displayName = name,
+          zoneLabel = t.optString("zoneLabel", ""),
+          qrTokenSecret = "",
+          qrVersion = t.optInt("qrVersion", 1),
+          isActive = t.optBoolean("isActive", true),
+          assignedWaiterId = t.optString("assignedWaiterId", "").takeIf { it.isNotBlank() && it != "null" },
+          createdAtEpochMs = 0L,
+          updatedAtEpochMs = t.optLong("updatedAtEpochMs", 0L),
+        ),
+      )
     }
     WaiterRemoteResult.Success(list)
   }

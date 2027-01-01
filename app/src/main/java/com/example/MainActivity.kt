@@ -59,6 +59,8 @@ class MainActivity : ComponentActivity() {
   private var autoSyncManager: OwnerV2AutoSyncManager? = null
   private var networkMonitor: OwnerV2NetworkMonitor? = null
   private var qrHostController: QrHostController? = null
+  @Volatile
+  private var qrOrderingRepositoryRef: QrOrderingRepository? = null
 
   override fun onCreate(savedInstanceState: Bundle?) {
     super.onCreate(savedInstanceState)
@@ -127,6 +129,10 @@ class MainActivity : ComponentActivity() {
       productCategoryIdLookup = { businessId, productIds ->
         catalogRepository.getProductCategoryIds(businessId, productIds)
       },
+      includeQrSecrets = true,
+      needsTablesRefresh = { businessId ->
+        qrOrderingRepositoryRef?.getTableCount(businessId) == 0
+      },
     )
     val networkHelper = AndroidOwnerV2NetworkHelper(applicationContext)
     val preAuthPairingController = OwnerV2PreAuthPairingController(
@@ -160,6 +166,15 @@ class MainActivity : ComponentActivity() {
       },
       productImageStorage = productImageStorage,
       catalogVersionStore = catalogVersionStore,
+      onTablesSynced = { businessId, tables, syncedAtEpochMs ->
+        val repo = qrOrderingRepositoryRef ?: return@RoomOwnerSyncCoordinator 0
+        val res = repo.syncOwnerTables(
+          businessId = businessId,
+          tables = tables,
+          syncedAtEpochMs = syncedAtEpochMs,
+        )
+        res.acceptedCount + res.updatedCount
+      },
     )
     val staffAndShiftRepository = RoomStaffAndShiftRepository(database.staffShiftDao())
 
@@ -197,6 +212,7 @@ class MainActivity : ComponentActivity() {
         autoSyncManager?.triggerSingleSync(forceImmediate = true)
       },
     )
+    qrOrderingRepositoryRef = qrOrderingRepository
     val waiterRemoteClient = WaiterRemoteClient()
     val hostCtrl = QrHostController(
       context = applicationContext,
