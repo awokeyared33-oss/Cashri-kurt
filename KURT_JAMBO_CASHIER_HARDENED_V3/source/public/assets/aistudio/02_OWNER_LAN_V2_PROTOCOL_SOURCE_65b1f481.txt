@@ -1,0 +1,517 @@
+// VERBATIM EXCERPTS FROM:
+//   1) app/src/main/java/com/example/sync/OwnerSyncServer.kt (lines 69-80, 495-672)
+//   2) app/src/main/java/com/example/sync/OwnerLanV2Protocol.kt (lines 48-117, 324-476, 886-992, 1247-1359, 1806-1917)
+//
+// PURPOSE: Reference-only Owner server implementation showing exact LAN v2 route dispatch,
+//          liveness status response, framing limits, encrypted frame verification,
+//          sync-state version checks, product-image chunk download, CMS snapshot sync,
+//          and CMS asset chunk download. Unrelated POS transaction push, staff auth,
+//          and QR order sync handlers are omitted to keep this handoff focused on CMS.
+
+// ============================================================================
+// 1. OwnerSyncServer.kt — Limits & Routing (lines 69-80, 495-558, 620-656)
+// ============================================================================
+
+  companion object {
+    const val MAX_HEADER_LINE_BYTES = 4 * 1024
+    const val MAX_TOTAL_HEADER_BYTES = 16 * 1024
+    const val MAX_HEADER_COUNT = 50
+    const val MAX_BODY_BYTES = 1024 * 1024
+    const val MAX_ACTIVE_CHALLENGES = 64
+    const val MAX_ACTIVE_SESSIONS = 64
+    const val SOCKET_READ_TIMEOUT_MS = 10_000
+    const val WORKER_CORE_POOL_SIZE = 2
+    const val WORKER_MAX_POOL_SIZE = 4
+    const val WORKER_QUEUE_CAPACITY = 8
+  }
+
+        val routePath = path.substringBefore('?')
+        when {
+          // Encrypted LAN v2 endpoints (LanSecureChannel: ECDH P-256 + HKDF-SHA256 + AES-256-GCM)
+          method == "POST" && routePath == OwnerLanV2Protocol.ENDPOINT_HANDSHAKE_INIT -> {
+            val res = v2Protocol.handleHandshakeInit()
+            sendJsonResponse(writer, res.statusCode, res.json)
+          }
+          method == "POST" && routePath == OwnerLanV2Protocol.ENDPOINT_REGISTER_COMPLETE -> {
+            val res = v2Protocol.handleRegisterComplete(requestBody, sourceIp)
+            sendJsonResponse(writer, res.statusCode, res.json)
+          }
+          method == "POST" && routePath == OwnerLanV2Protocol.ENDPOINT_HANDSHAKE_COMPLETE -> {
+            val res = v2Protocol.handleHandshakeComplete(requestBody)
+            sendJsonResponse(writer, res.statusCode, res.json)
+          }
+          method == "POST" && routePath == OwnerLanV2Protocol.ENDPOINT_HANDSHAKE_REFRESH -> {
+            val res = v2Protocol.handleHandshakeRefresh(requestBody)
+            sendJsonResponse(writer, res.statusCode, res.json)
+          }
+          method == "POST" && routePath == OwnerLanV2Protocol.ENDPOINT_SYNC_STATE -> {
+            val res = v2Protocol.handleSyncState(requestBody)
+            sendJsonResponse(writer, res.statusCode, res.json)
+          }
+          method == "POST" && routePath == OwnerLanV2Protocol.ENDPOINT_CATALOG -> {
+            val res = v2Protocol.handleCatalog(requestBody)
+            sendJsonResponse(writer, res.statusCode, res.json)
+          }
+          method == "POST" && routePath == OwnerLanV2Protocol.ENDPOINT_PRODUCT_IMAGE -> {
+            val res = v2Protocol.handleProductImage(requestBody)
+            sendJsonResponse(writer, res.statusCode, res.json)
+          }
+          method == "POST" && routePath == OwnerLanV2Protocol.ENDPOINT_TRANSACTIONS_PUSH -> {
+            val res = v2Protocol.handleTransactionsPush(requestBody)
+            sendJsonResponse(writer, res.statusCode, res.json)
+          }
+          method == "POST" && routePath == OwnerLanV2Protocol.ENDPOINT_CASHIER_AUTH_VERIFY -> {
+            val res = v2Protocol.handleCashierCredentialVerify(requestBody, sourceIp)
+            sendJsonResponse(writer, res.statusCode, res.json)
+          }
+          method == "POST" && routePath == OwnerLanV2Protocol.ENDPOINT_SB_TABLES -> {
+            val res = v2Protocol.handleSmartBusinessTables(requestBody)
+            sendJsonResponse(writer, res.statusCode, res.json)
+          }
+          method == "POST" && routePath == OwnerLanV2Protocol.ENDPOINT_SB_STAFF -> {
+            val res = v2Protocol.handleSmartBusinessStaffDirectory(requestBody)
+            sendJsonResponse(writer, res.statusCode, res.json)
+          }
+          method == "POST" && routePath == OwnerLanV2Protocol.ENDPOINT_SB_QR_ORDERS_SYNC -> {
+            val res = v2Protocol.handleSmartBusinessQrOrdersSync(requestBody)
+            sendJsonResponse(writer, res.statusCode, res.json)
+          }
+          method == "POST" && routePath == OwnerLanV2Protocol.ENDPOINT_SB_MENU_CMS -> {
+            val res = v2Protocol.handleSmartBusinessMenuCms(requestBody)
+            sendJsonResponse(writer, res.statusCode, res.json)
+          }
+          method == "POST" && routePath == OwnerLanV2Protocol.ENDPOINT_SB_MENU_CMS_ASSET -> {
+            val res = v2Protocol.handleSmartBusinessCmsAsset(requestBody)
+            sendJsonResponse(writer, res.statusCode, res.json)
+          }
+
+          // Minimal liveness endpoint (zero sensitive business/key data when legacy v1 is disabled)
+          method == "GET" && (path.startsWith("/api/status") || path.startsWith("/api/discovery")) -> {
+            handleGetStatus(writer)
+          }
+        }
+
+  private fun sendPlaintextV1Disabled(writer: PrintWriter) {
+    sendJsonResponse(
+      writer,
+      426,
+      "{\"error\":\"Plaintext HTTP v1 endpoint disabled; use encrypted /api/v2/* protocol\",\"protocolVersion\":${LanSecureChannel.PROTOCOL_VERSION}}"
+    )
+  }
+
+  private fun handleGetStatus(writer: PrintWriter) {
+    val businessId = SyncSecurityManager.getBusinessId()
+    val keyThumbprint = SyncSecurityManager.getPublicKeyThumbprint()
+    val now = System.currentTimeMillis()
+    if (!allowLegacyPlaintextV1) {
+      val versions = CatalogSyncTracker.snapshot()
+      val recoveryInProgress = com.example.data.local.AuroraDatabase.isDatabaseRecoveryInProgress()
+      val statusJson = buildString {
+        append("{\"status\":\"ONLINE\",\"role\":\"OWNER\",\"protocolVersion\":")
+        append(LanSecureChannel.PROTOCOL_VERSION)
+        append(",\"cipherSuite\":\"")
+        append(LanSecureChannel.CIPHER_SUITE)
+        append("\",\"businessId\":\"")
+        append(escapeJson(businessId))
+        append("\",\"keyThumbprint\":\"")
+        append(escapeJson(keyThumbprint))
+        append("\",\"catalogVersion\":")
+        append(versions.catalogVersion)
+        append(",\"imagesVersion\":")
+        append(versions.imagesVersion)
+        append(",\"recoveryInProgress\":")
+        append(recoveryInProgress)
+        append(",\"serverTimestamp\":")
+        append(now)
+        append("}")
+      }
+      sendJsonResponse(writer, 200, statusJson)
+      return
+    }
+    ...
+  }
+
+// ============================================================================
+// 2. OwnerLanV2Protocol.kt — Endpoint Constants (lines 48-73)
+// ============================================================================
+
+  companion object {
+    const val ENDPOINT_HANDSHAKE_INIT = "/api/v2/handshake/init"
+    const val ENDPOINT_REGISTER_COMPLETE = "/api/v2/register/complete"
+    const val ENDPOINT_HANDSHAKE_COMPLETE = "/api/v2/handshake/complete"
+    const val ENDPOINT_HANDSHAKE_REFRESH = "/api/v2/handshake/refresh"
+    const val ENDPOINT_CATALOG = "/api/v2/catalog"
+    const val ENDPOINT_SYNC_STATE = "/api/v2/sync/state"
+    const val ENDPOINT_PRODUCT_IMAGE = "/api/v2/products/image"
+    const val ENDPOINT_TRANSACTIONS_PUSH = "/api/v2/transactions/push"
+    const val ENDPOINT_CASHIER_AUTH_VERIFY = "/api/v2/auth/cashier/verify"
+    const val ENDPOINT_SB_TABLES = "/api/v2/smartbusiness/tables"
+    const val ENDPOINT_SB_STAFF = "/api/v2/smartbusiness/staff"
+    const val ENDPOINT_SB_QR_ORDERS_SYNC = "/api/v2/smartbusiness/qr-orders/sync"
+    const val ENDPOINT_SB_MENU_CMS = "/api/v2/smartbusiness/menu-cms"
+    const val ENDPOINT_SB_MENU_CMS_ASSET = "/api/v2/smartbusiness/menu-cms/asset"
+
+    private const val CHALLENGE_SWEEP_MS = 90_000L
+    private const val MAX_SEEN_FRAME_NONCES_PER_SESSION = 128
+    private const val CASHIER_AUTH_WINDOW_MS = 60_000L
+    private const val SESSION_REFRESH_RECOMMEND_WINDOW_MS = 3L * 60L * 1000L
+    private const val REFRESH_NONCE_MIN_LEN = 16
+    private const val REFRESH_NONCE_MAX_LEN = 128
+    private const val REFRESH_REPLAY_TTL_MS = 60L * 60L * 1000L
+    private const val MAX_TRACKED_REFRESH_DEVICES = 64
+    private const val MAX_SEEN_REFRESH_ITEMS_PER_DEVICE = 64
+  }
+
+// ============================================================================
+// 3. OwnerLanV2Protocol.kt — Frame Verification & Reply Encryption (lines 886-992)
+// ============================================================================
+
+  private fun executeEncryptedSessionFrame(
+    requestBody: String,
+    expectedEndpoint: String,
+    handler: (session: V2SessionEntry, plainJson: String, now: Long) -> HttpResult
+  ): HttpResult {
+    if (AuroraDatabase.isDatabaseRecoveryInProgress()) {
+      return recoveryPausedResult()
+    }
+    return try {
+      val env = moshi.adapter(SecureFrameEnvelope::class.java).fromJson(requestBody)
+        ?: return errorJson(400, "Invalid encrypted frame envelope")
+
+      if (env.protocolVersion != LanSecureChannel.PROTOCOL_VERSION) {
+        return errorJson(400, "Unsupported LAN protocol version")
+      }
+      if (env.endpoint != expectedEndpoint) {
+        return errorJson(403, "Encrypted frame endpoint mismatch")
+      }
+
+      val now = System.currentTimeMillis()
+      pruneExpired(now)
+
+      val session = sessions[env.sessionId]
+        ?: return errorJson(401, "Unknown or expired encrypted v2 session", code = "SESSION_EXPIRED", retryable = true, includeServerTimestamp = true)
+      if (now > session.expiresAtMs) {
+        deviceMeta.computeIfAbsent(session.deviceId) { DeviceConnectionMeta() }.hadExpiredSession = true
+        session.zeroKeys()
+        sessions.remove(env.sessionId)
+        return errorJson(401, "Encrypted v2 session expired", code = "SESSION_EXPIRED", retryable = true, includeServerTimestamp = true)
+      }
+
+      val expectedBusinessId = SyncSecurityManager.getBusinessId()
+      if (env.businessId != session.businessId || env.businessId != expectedBusinessId) {
+        return errorJson(403, "Business ID mismatch")
+      }
+      if (env.deviceId != session.deviceId) {
+        return errorJson(403, "Device ID mismatch for session")
+      }
+
+      val registeredDevice = repository.database.cashierDeviceDao().getDeviceById(session.deviceId)
+      if (!isDeviceAuthorized(registeredDevice)) {
+        revokeDevice(session.deviceId)
+        return errorJson(403, "Unauthorized or revoked device")
+      }
+      if (SyncSecurityManager.getTrustedCashierPublicKey(session.deviceId).isNullOrBlank()) {
+        revokeDevice(session.deviceId)
+        return errorJson(403, "Device public key is not pinned; re-pairing required")
+      }
+
+      synchronized(session) {
+        // Re-check expiry & sequence inside session monitor to eliminate concurrent IV reuse / replay
+        if (now > session.expiresAtMs) {
+          session.zeroKeys()
+          sessions.remove(env.sessionId)
+          return errorJson(401, "Encrypted v2 session expired")
+        }
+        if (env.seq <= session.lastC2sSeq) {
+          return errorJson(401, "Replayed or out-of-order frame sequence number")
+        }
+        if (session.hasSeenNonce(env.frameNonce)) {
+          return errorJson(401, "Replayed frame nonce")
+        }
+
+        val plainJson = try {
+          LanSecureChannel.decryptFrame(
+            keys = session.trafficKeys,
+            expectedDirection = LanSecureChannel.DIR_C2S,
+            expectedEndpoint = expectedEndpoint,
+            envelope = env
+          )
+        } catch (_: AEADBadTagException) {
+          return errorJson(401, "Frame decryption or GCM authentication tag failed")
+        } catch (_: IllegalArgumentException) {
+          return errorJson(400, "Malformed encrypted frame")
+        }
+
+        // Advance replay window ONLY after GCM authentication tag succeeds
+        session.recordAcceptedFrame(env.seq, env.frameNonce)
+        deviceMeta.computeIfAbsent(session.deviceId) { DeviceConnectionMeta() }.apply {
+          lastSeenAtMs = now
+          hadExpiredSession = false
+        }
+        handler(session, plainJson, now)
+      }
+    } catch (_: Throwable) {
+      errorJson(400, "Invalid encrypted frame request")
+    }
+  }
+
+  private fun encryptSessionReply(
+    session: V2SessionEntry,
+    endpoint: String,
+    plainReplyJson: String
+  ): HttpResult {
+    val seq = session.nextS2cSeq++
+    val replyEnv = LanSecureChannel.encryptFrame(
+      keys = session.trafficKeys,
+      direction = LanSecureChannel.DIR_S2C,
+      sessionId = session.sessionId,
+      deviceId = session.deviceId,
+      businessId = session.businessId,
+      endpoint = endpoint,
+      seq = seq,
+      plaintextJson = plainReplyJson
+    )
+    return HttpResult(200, moshi.adapter(SecureFrameEnvelope::class.java).toJson(replyEnv))
+  }
+
+// ============================================================================
+// 4. OwnerLanV2Protocol.kt — handleSyncState (lines 1247-1291)
+// ============================================================================
+
+  /**
+   * Encrypted LAN v2 lightweight sync-state check for automatic change detection
+   * and incremental reconciliation without pulling the full catalog when unchanged.
+   */
+  fun handleSyncState(requestBody: String): HttpResult {
+    return executeEncryptedSessionFrame(requestBody, ENDPOINT_SYNC_STATE) { session, plainJson, now ->
+      val req = moshi.adapter(SyncStateRequestDto::class.java).fromJson(plainJson)
+        ?: return@executeEncryptedSessionFrame errorJson(400, "Invalid sync state request payload")
+      if (req.deviceId != session.deviceId || req.businessId != session.businessId) {
+        return@executeEncryptedSessionFrame errorJson(403, "Inner sync state identity mismatch")
+      }
+      if (!isTimestampWithinSkew(req.clientTimestamp, now)) {
+        return@executeEncryptedSessionFrame clockSkewErrorResult("Sync state clock skew exceeds allowed ±5 minutes")
+      }
+      val snap = CatalogSyncTracker.snapshot()
+      val remainingMs = session.expiresAtMs - now
+      val response = SyncStateResponseDto(
+        businessId = session.businessId,
+        serverTimestamp = now,
+        catalogVersion = snap.catalogVersion,
+        productsVersion = snap.productsVersion,
+        categoriesVersion = snap.categoriesVersion,
+        imagesVersion = snap.imagesVersion,
+        settingsVersion = snap.settingsVersion,
+        hasCatalogChanges = snap.catalogVersion > req.lastKnownCatalogVersion,
+        hasProductChanges = snap.productsVersion > req.lastKnownProductsVersion,
+        hasCategoryChanges = snap.categoriesVersion > req.lastKnownCategoriesVersion,
+        hasImageChanges = snap.imagesVersion > req.lastKnownImagesVersion,
+        hasSettingsChanges = snap.settingsVersion > req.lastKnownSettingsVersion,
+        deletedProductIds = snap.deletedProductIds,
+        recoveryInProgress = AuroraDatabase.isDatabaseRecoveryInProgress(),
+        sessionExpiresAtMs = session.expiresAtMs,
+        refreshRecommended = remainingMs in 0..SESSION_REFRESH_RECOMMEND_WINDOW_MS,
+        tablesVersion = snap.tablesVersion,
+        hasTableChanges = snap.tablesVersion > req.lastKnownTablesVersion,
+        menuCmsVersion = snap.menuCmsVersion,
+        hasMenuCmsChanges = snap.menuCmsVersion > req.lastKnownMenuCmsVersion
+      )
+      encryptSessionReply(
+        session = session,
+        endpoint = ENDPOINT_SYNC_STATE,
+        plainReplyJson = moshi.adapter(SyncStateResponseDto::class.java).toJson(response)
+      )
+    }
+  }
+
+// ============================================================================
+// 5. OwnerLanV2Protocol.kt — handleProductImage (lines 1293-1359)
+// ============================================================================
+
+  /**
+   * Encrypted LAN v2 authenticated bounded-chunk product image download.
+   * Never exposes absolute filesystem paths and validates business/product/image ownership.
+   */
+  fun handleProductImage(requestBody: String): HttpResult {
+    return executeEncryptedSessionFrame(requestBody, ENDPOINT_PRODUCT_IMAGE) { session, plainJson, now ->
+      val req = moshi.adapter(ProductImageChunkRequestDto::class.java).fromJson(plainJson)
+        ?: return@executeEncryptedSessionFrame errorJson(400, "Invalid product image request payload")
+      if (req.deviceId != session.deviceId || req.businessId != session.businessId) {
+        return@executeEncryptedSessionFrame errorJson(403, "Inner product image identity mismatch")
+      }
+      if (!isTimestampWithinSkew(req.clientTimestamp, now)) {
+        return@executeEncryptedSessionFrame clockSkewErrorResult("Product image request clock skew exceeds allowed ±5 minutes")
+      }
+      if (!ProductImageStore.isSafeIdentifier(req.productId)) {
+        return@executeEncryptedSessionFrame errorJson(400, "Invalid productId", code = "INVALID_PRODUCT_ID")
+      }
+      val productExists = repository.products.value.any { it.id == req.productId }
+      if (!productExists) {
+        return@executeEncryptedSessionFrame errorJson(404, "Product not found for this business", code = "PRODUCT_NOT_FOUND")
+      }
+      when (val result = ProductImageStore.readImageChunk(
+        businessId = session.businessId,
+        productId = req.productId,
+        requestedImageId = req.imageId,
+        offsetBytes = req.offsetBytes,
+        maxChunkBytes = req.maxChunkBytes
+      )) {
+        is ProductImageStore.ChunkResult.Success -> {
+          val reply = ProductImageChunkResponseDto(
+            businessId = session.businessId,
+            productId = result.record.productId,
+            imageId = result.record.imageId,
+            mimeType = result.record.mimeType,
+            totalSizeBytes = result.record.sizeBytes,
+            sha256 = result.record.sha256,
+            version = result.record.version,
+            offsetBytes = result.offsetBytes,
+            chunkSizeBytes = result.chunkSizeBytes,
+            hasMore = result.hasMore,
+            nextOffsetBytes = result.nextOffsetBytes,
+            dataB64 = result.dataB64,
+            serverTimestamp = now
+          )
+          encryptSessionReply(
+            session = session,
+            endpoint = ENDPOINT_PRODUCT_IMAGE,
+            plainReplyJson = moshi.adapter(ProductImageChunkResponseDto::class.java).toJson(reply)
+          )
+        }
+        is ProductImageStore.ChunkResult.InvalidRequest ->
+          errorJson(400, result.reason, code = "INVALID_IMAGE_REQUEST")
+        is ProductImageStore.ChunkResult.NotFound ->
+          errorJson(404, result.reason, code = result.code)
+        is ProductImageStore.ChunkResult.Conflict ->
+          HttpResult(
+            409,
+            "{\"error\":\"${OwnerSyncServer.escapeJson(result.reason)}\",\"code\":\"IMAGE_REPLACED\",\"currentImageId\":\"${OwnerSyncServer.escapeJson(result.currentImageId)}\",\"currentVersion\":${result.currentVersion}}"
+          )
+        is ProductImageStore.ChunkResult.RangeNotSatisfiable ->
+          HttpResult(
+            416,
+            "{\"error\":\"Requested byte offset exceeds image size\",\"code\":\"RANGE_NOT_SATISFIABLE\",\"totalSizeBytes\":${result.totalSizeBytes}}"
+          )
+      }
+    }
+  }
+
+// ============================================================================
+// 6. OwnerLanV2Protocol.kt — handleSmartBusinessMenuCms (lines 1806-1850)
+// ============================================================================
+
+  /**
+   * Encrypted LAN v2 Customer Menu CMS sync endpoint (`POST /api/v2/smartbusiness/menu-cms`).
+   * Transfers strictly public-safe restaurant identity, banners, categories, display config,
+   * and extended menu item metadata for `session.businessId`.
+   * NEVER exposes QR signing secrets, staff credentials, TIN, or internal cost prices.
+   */
+  fun handleSmartBusinessMenuCms(requestBody: String): HttpResult {
+    return executeEncryptedSessionFrame(requestBody, ENDPOINT_SB_MENU_CMS) { session, plainJson, now ->
+      val req = moshi.adapter(SmartBusinessMenuCmsSyncRequestDto::class.java).fromJson(plainJson)
+        ?: return@executeEncryptedSessionFrame errorJson(400, "Invalid menu CMS sync payload")
+      if (req.deviceId != session.deviceId || req.businessId != session.businessId) {
+        return@executeEncryptedSessionFrame errorJson(403, "Inner menu CMS identity mismatch")
+      }
+      if (!isTimestampWithinSkew(req.clientTimestamp, now)) {
+        return@executeEncryptedSessionFrame clockSkewErrorResult("Menu CMS sync clock skew exceeds allowed ±5 minutes")
+      }
+      val bridge = smartBusinessSyncBridge
+        ?: return@executeEncryptedSessionFrame errorJson(
+          503,
+          "Smart Business CMS bridge not attached on Owner",
+          code = "SMART_BUSINESS_UNAVAILABLE"
+        )
+      val snap = CatalogSyncTracker.snapshot()
+      val reply = if (!req.includeUnchanged && req.sinceMenuCmsVersion > 0L && req.sinceMenuCmsVersion == snap.menuCmsVersion) {
+        SmartBusinessMenuCmsSyncResponseDto(
+          businessId = session.businessId,
+          serverTimestamp = now,
+          menuCmsVersion = snap.menuCmsVersion,
+          upToDate = true
+        )
+      } else {
+        bridge.buildMenuCmsSyncSnapshot(
+          businessId = session.businessId,
+          menuCmsVersion = snap.menuCmsVersion,
+          nowMs = now
+        )
+      }
+      onSyncActivity("Synced Customer Menu CMS (v=${snap.menuCmsVersion}, upToDate=${reply.upToDate}) to ${session.deviceId}")
+      encryptSessionReply(
+        session = session,
+        endpoint = ENDPOINT_SB_MENU_CMS,
+        plainReplyJson = moshi.adapter(SmartBusinessMenuCmsSyncResponseDto::class.java).toJson(reply)
+      )
+    }
+  }
+
+// ============================================================================
+// 7. OwnerLanV2Protocol.kt — handleSmartBusinessCmsAsset (lines 1852-1916)
+// ============================================================================
+
+  /**
+   * Encrypted LAN v2 chunked download endpoint for CMS logo, cover, and banner images
+   * (`POST /api/v2/smartbusiness/menu-cms/asset`). Strictly confines keys to `session.businessId`.
+   */
+  fun handleSmartBusinessCmsAsset(requestBody: String): HttpResult {
+    return executeEncryptedSessionFrame(requestBody, ENDPOINT_SB_MENU_CMS_ASSET) { session, plainJson, now ->
+      val req = moshi.adapter(SmartBusinessAssetChunkRequestDto::class.java).fromJson(plainJson)
+        ?: return@executeEncryptedSessionFrame errorJson(400, "Invalid CMS asset request payload")
+      if (req.deviceId != session.deviceId || req.businessId != session.businessId) {
+        return@executeEncryptedSessionFrame errorJson(403, "Inner CMS asset identity mismatch")
+      }
+      if (!isTimestampWithinSkew(req.clientTimestamp, now)) {
+        return@executeEncryptedSessionFrame clockSkewErrorResult("CMS asset request clock skew exceeds allowed ±5 minutes")
+      }
+      val bridge = smartBusinessSyncBridge
+        ?: return@executeEncryptedSessionFrame errorJson(503, "Smart Business CMS bridge not attached on Owner", code = "SMART_BUSINESS_UNAVAILABLE")
+      if (!bridge.isAllowedCmsAssetKey(session.businessId, req.assetKey)) {
+        return@executeEncryptedSessionFrame errorJson(403, "Asset key does not belong to active business", code = "INVALID_ASSET_KEY")
+      }
+      when (val result = ProductImageStore.readImageChunk(
+        businessId = session.businessId,
+        productId = req.assetKey,
+        requestedImageId = req.imageId,
+        offsetBytes = req.offsetBytes,
+        maxChunkBytes = req.maxChunkBytes
+      )) {
+        is ProductImageStore.ChunkResult.Success -> {
+          val reply = SmartBusinessAssetChunkResponseDto(
+            businessId = session.businessId,
+            assetKey = req.assetKey,
+            imageId = result.record.imageId,
+            mimeType = result.record.mimeType,
+            totalSizeBytes = result.record.sizeBytes,
+            sha256 = result.record.sha256,
+            version = result.record.version,
+            offsetBytes = result.offsetBytes,
+            chunkSizeBytes = result.chunkSizeBytes,
+            hasMore = result.hasMore,
+            nextOffsetBytes = result.nextOffsetBytes,
+            dataB64 = result.dataB64,
+            serverTimestamp = now
+          )
+          encryptSessionReply(
+            session = session,
+            endpoint = ENDPOINT_SB_MENU_CMS_ASSET,
+            plainReplyJson = moshi.adapter(SmartBusinessAssetChunkResponseDto::class.java).toJson(reply)
+          )
+        }
+        is ProductImageStore.ChunkResult.InvalidRequest ->
+          errorJson(400, result.reason, code = "INVALID_ASSET_REQUEST")
+        is ProductImageStore.ChunkResult.NotFound ->
+          errorJson(404, result.reason, code = result.code)
+        is ProductImageStore.ChunkResult.Conflict ->
+          HttpResult(
+            409,
+            "{\"error\":\"${OwnerSyncServer.escapeJson(result.reason)}\",\"code\":\"ASSET_REPLACED\",\"currentImageId\":\"${OwnerSyncServer.escapeJson(result.currentImageId)}\",\"currentVersion\":${result.currentVersion}}"
+          )
+        is ProductImageStore.ChunkResult.RangeNotSatisfiable ->
+          HttpResult(
+            416,
+            "{\"error\":\"Requested byte offset exceeds asset size\",\"code\":\"RANGE_NOT_SATISFIABLE\",\"totalSizeBytes\":${result.totalSizeBytes}}"
+          )
+      }
+    }
+  }

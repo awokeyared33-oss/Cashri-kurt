@@ -1,0 +1,1719 @@
+{
+  "formatVersion": 1,
+  "database": {
+    "version": 3,
+    "identityHash": "a8102dedeb22aeb45744810f1210023d",
+    "entities": [
+      {
+        "tableName": "qr_dining_tables",
+        "createSql": "CREATE TABLE IF NOT EXISTS `${TABLE_NAME}` (`tableId` TEXT NOT NULL, `businessId` TEXT NOT NULL, `displayName` TEXT NOT NULL, `zoneLabel` TEXT NOT NULL, `qrTokenSecret` TEXT NOT NULL, `qrVersion` INTEGER NOT NULL, `isActive` INTEGER NOT NULL, `assignedWaiterId` TEXT, `createdAtEpochMs` INTEGER NOT NULL, `updatedAtEpochMs` INTEGER NOT NULL, PRIMARY KEY(`tableId`))",
+        "fields": [
+          {
+            "fieldPath": "tableId",
+            "columnName": "tableId",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "businessId",
+            "columnName": "businessId",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "displayName",
+            "columnName": "displayName",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "zoneLabel",
+            "columnName": "zoneLabel",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "qrTokenSecret",
+            "columnName": "qrTokenSecret",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "qrVersion",
+            "columnName": "qrVersion",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "isActive",
+            "columnName": "isActive",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "assignedWaiterId",
+            "columnName": "assignedWaiterId",
+            "affinity": "TEXT"
+          },
+          {
+            "fieldPath": "createdAtEpochMs",
+            "columnName": "createdAtEpochMs",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "updatedAtEpochMs",
+            "columnName": "updatedAtEpochMs",
+            "affinity": "INTEGER",
+            "notNull": true
+          }
+        ],
+        "primaryKey": {
+          "autoGenerate": false,
+          "columnNames": [
+            "tableId"
+          ]
+        },
+        "indices": [
+          {
+            "name": "index_qr_dining_tables_businessId_isActive_displayName",
+            "unique": false,
+            "columnNames": [
+              "businessId",
+              "isActive",
+              "displayName"
+            ],
+            "orders": [],
+            "createSql": "CREATE INDEX IF NOT EXISTS `index_qr_dining_tables_businessId_isActive_displayName` ON `${TABLE_NAME}` (`businessId`, `isActive`, `displayName`)"
+          },
+          {
+            "name": "index_qr_dining_tables_businessId_assignedWaiterId",
+            "unique": false,
+            "columnNames": [
+              "businessId",
+              "assignedWaiterId"
+            ],
+            "orders": [],
+            "createSql": "CREATE INDEX IF NOT EXISTS `index_qr_dining_tables_businessId_assignedWaiterId` ON `${TABLE_NAME}` (`businessId`, `assignedWaiterId`)"
+          }
+        ]
+      },
+      {
+        "tableName": "qr_customer_sessions",
+        "createSql": "CREATE TABLE IF NOT EXISTS `${TABLE_NAME}` (`sessionId` TEXT NOT NULL, `businessId` TEXT NOT NULL, `tokenHashSha256` TEXT NOT NULL, `customerId` TEXT NOT NULL, `customerName` TEXT NOT NULL, `customerPhone` TEXT NOT NULL, `lastTableId` TEXT NOT NULL, `previousOrderCount` INTEGER NOT NULL, `createdAtEpochMs` INTEGER NOT NULL, `expiresAtEpochMs` INTEGER NOT NULL, `lastActiveAtEpochMs` INTEGER NOT NULL, `customerPhoneNormalized` TEXT NOT NULL DEFAULT '', PRIMARY KEY(`sessionId`))",
+        "fields": [
+          {
+            "fieldPath": "sessionId",
+            "columnName": "sessionId",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "businessId",
+            "columnName": "businessId",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "tokenHashSha256",
+            "columnName": "tokenHashSha256",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "customerId",
+            "columnName": "customerId",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "customerName",
+            "columnName": "customerName",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "customerPhone",
+            "columnName": "customerPhone",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "lastTableId",
+            "columnName": "lastTableId",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "previousOrderCount",
+            "columnName": "previousOrderCount",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "createdAtEpochMs",
+            "columnName": "createdAtEpochMs",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "expiresAtEpochMs",
+            "columnName": "expiresAtEpochMs",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "lastActiveAtEpochMs",
+            "columnName": "lastActiveAtEpochMs",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "customerPhoneNormalized",
+            "columnName": "customerPhoneNormalized",
+            "affinity": "TEXT",
+            "notNull": true,
+            "defaultValue": "''"
+          }
+        ],
+        "primaryKey": {
+          "autoGenerate": false,
+          "columnNames": [
+            "sessionId"
+          ]
+        },
+        "indices": [
+          {
+            "name": "index_qr_customer_sessions_tokenHashSha256",
+            "unique": true,
+            "columnNames": [
+              "tokenHashSha256"
+            ],
+            "orders": [],
+            "createSql": "CREATE UNIQUE INDEX IF NOT EXISTS `index_qr_customer_sessions_tokenHashSha256` ON `${TABLE_NAME}` (`tokenHashSha256`)"
+          },
+          {
+            "name": "index_qr_customer_sessions_businessId_customerPhone",
+            "unique": false,
+            "columnNames": [
+              "businessId",
+              "customerPhone"
+            ],
+            "orders": [],
+            "createSql": "CREATE INDEX IF NOT EXISTS `index_qr_customer_sessions_businessId_customerPhone` ON `${TABLE_NAME}` (`businessId`, `customerPhone`)"
+          },
+          {
+            "name": "index_qr_customer_sessions_businessId_customerPhoneNormalized",
+            "unique": false,
+            "columnNames": [
+              "businessId",
+              "customerPhoneNormalized"
+            ],
+            "orders": [],
+            "createSql": "CREATE INDEX IF NOT EXISTS `index_qr_customer_sessions_businessId_customerPhoneNormalized` ON `${TABLE_NAME}` (`businessId`, `customerPhoneNormalized`)"
+          },
+          {
+            "name": "index_qr_customer_sessions_businessId_expiresAtEpochMs",
+            "unique": false,
+            "columnNames": [
+              "businessId",
+              "expiresAtEpochMs"
+            ],
+            "orders": [],
+            "createSql": "CREATE INDEX IF NOT EXISTS `index_qr_customer_sessions_businessId_expiresAtEpochMs` ON `${TABLE_NAME}` (`businessId`, `expiresAtEpochMs`)"
+          }
+        ]
+      },
+      {
+        "tableName": "qr_customer_orders",
+        "createSql": "CREATE TABLE IF NOT EXISTS `${TABLE_NAME}` (`orderId` TEXT NOT NULL, `businessId` TEXT NOT NULL, `tableId` TEXT NOT NULL, `tableNameSnapshot` TEXT NOT NULL, `qrVersion` INTEGER NOT NULL, `sessionId` TEXT NOT NULL, `customerId` TEXT NOT NULL, `customerName` TEXT NOT NULL, `customerPhone` TEXT NOT NULL, `idempotencyKey` TEXT NOT NULL, `status` TEXT NOT NULL, `paymentStatus` TEXT NOT NULL, `currencyCode` TEXT NOT NULL, `subtotalMinor` INTEGER NOT NULL, `totalMinor` INTEGER NOT NULL, `notes` TEXT NOT NULL, `assignedWaiterId` TEXT, `paymentReportedByWaiter` INTEGER NOT NULL, `reportedPaymentMethod` TEXT, `reportedAmountMinor` INTEGER, `reportedPaymentNote` TEXT, `reportedByStaffId` TEXT, `reportedByStaffName` TEXT, `reportedAtEpochMs` INTEGER, `linkedSaleId` TEXT, `linkedLocalReference` TEXT, `inventoryDeducted` INTEGER NOT NULL, `lastUpdatedByStaffName` TEXT, `lastUpdatedByDeviceId` TEXT, `createdAtEpochMs` INTEGER NOT NULL, `updatedAtEpochMs` INTEGER NOT NULL, `taxAmountMinor` INTEGER NOT NULL DEFAULT 0, `taxMode` TEXT, `taxRateBasisPoints` INTEGER NOT NULL DEFAULT 0, `taxLabel` TEXT, PRIMARY KEY(`orderId`))",
+        "fields": [
+          {
+            "fieldPath": "orderId",
+            "columnName": "orderId",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "businessId",
+            "columnName": "businessId",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "tableId",
+            "columnName": "tableId",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "tableNameSnapshot",
+            "columnName": "tableNameSnapshot",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "qrVersion",
+            "columnName": "qrVersion",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "sessionId",
+            "columnName": "sessionId",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "customerId",
+            "columnName": "customerId",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "customerName",
+            "columnName": "customerName",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "customerPhone",
+            "columnName": "customerPhone",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "idempotencyKey",
+            "columnName": "idempotencyKey",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "status",
+            "columnName": "status",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "paymentStatus",
+            "columnName": "paymentStatus",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "currencyCode",
+            "columnName": "currencyCode",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "subtotalMinor",
+            "columnName": "subtotalMinor",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "totalMinor",
+            "columnName": "totalMinor",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "notes",
+            "columnName": "notes",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "assignedWaiterId",
+            "columnName": "assignedWaiterId",
+            "affinity": "TEXT"
+          },
+          {
+            "fieldPath": "paymentReportedByWaiter",
+            "columnName": "paymentReportedByWaiter",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "reportedPaymentMethod",
+            "columnName": "reportedPaymentMethod",
+            "affinity": "TEXT"
+          },
+          {
+            "fieldPath": "reportedAmountMinor",
+            "columnName": "reportedAmountMinor",
+            "affinity": "INTEGER"
+          },
+          {
+            "fieldPath": "reportedPaymentNote",
+            "columnName": "reportedPaymentNote",
+            "affinity": "TEXT"
+          },
+          {
+            "fieldPath": "reportedByStaffId",
+            "columnName": "reportedByStaffId",
+            "affinity": "TEXT"
+          },
+          {
+            "fieldPath": "reportedByStaffName",
+            "columnName": "reportedByStaffName",
+            "affinity": "TEXT"
+          },
+          {
+            "fieldPath": "reportedAtEpochMs",
+            "columnName": "reportedAtEpochMs",
+            "affinity": "INTEGER"
+          },
+          {
+            "fieldPath": "linkedSaleId",
+            "columnName": "linkedSaleId",
+            "affinity": "TEXT"
+          },
+          {
+            "fieldPath": "linkedLocalReference",
+            "columnName": "linkedLocalReference",
+            "affinity": "TEXT"
+          },
+          {
+            "fieldPath": "inventoryDeducted",
+            "columnName": "inventoryDeducted",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "lastUpdatedByStaffName",
+            "columnName": "lastUpdatedByStaffName",
+            "affinity": "TEXT"
+          },
+          {
+            "fieldPath": "lastUpdatedByDeviceId",
+            "columnName": "lastUpdatedByDeviceId",
+            "affinity": "TEXT"
+          },
+          {
+            "fieldPath": "createdAtEpochMs",
+            "columnName": "createdAtEpochMs",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "updatedAtEpochMs",
+            "columnName": "updatedAtEpochMs",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "taxAmountMinor",
+            "columnName": "taxAmountMinor",
+            "affinity": "INTEGER",
+            "notNull": true,
+            "defaultValue": "0"
+          },
+          {
+            "fieldPath": "taxMode",
+            "columnName": "taxMode",
+            "affinity": "TEXT"
+          },
+          {
+            "fieldPath": "taxRateBasisPoints",
+            "columnName": "taxRateBasisPoints",
+            "affinity": "INTEGER",
+            "notNull": true,
+            "defaultValue": "0"
+          },
+          {
+            "fieldPath": "taxLabel",
+            "columnName": "taxLabel",
+            "affinity": "TEXT"
+          }
+        ],
+        "primaryKey": {
+          "autoGenerate": false,
+          "columnNames": [
+            "orderId"
+          ]
+        },
+        "indices": [
+          {
+            "name": "index_qr_customer_orders_businessId_idempotencyKey",
+            "unique": true,
+            "columnNames": [
+              "businessId",
+              "idempotencyKey"
+            ],
+            "orders": [],
+            "createSql": "CREATE UNIQUE INDEX IF NOT EXISTS `index_qr_customer_orders_businessId_idempotencyKey` ON `${TABLE_NAME}` (`businessId`, `idempotencyKey`)"
+          },
+          {
+            "name": "index_qr_customer_orders_businessId_status_createdAtEpochMs",
+            "unique": false,
+            "columnNames": [
+              "businessId",
+              "status",
+              "createdAtEpochMs"
+            ],
+            "orders": [],
+            "createSql": "CREATE INDEX IF NOT EXISTS `index_qr_customer_orders_businessId_status_createdAtEpochMs` ON `${TABLE_NAME}` (`businessId`, `status`, `createdAtEpochMs`)"
+          },
+          {
+            "name": "index_qr_customer_orders_businessId_tableId_createdAtEpochMs",
+            "unique": false,
+            "columnNames": [
+              "businessId",
+              "tableId",
+              "createdAtEpochMs"
+            ],
+            "orders": [],
+            "createSql": "CREATE INDEX IF NOT EXISTS `index_qr_customer_orders_businessId_tableId_createdAtEpochMs` ON `${TABLE_NAME}` (`businessId`, `tableId`, `createdAtEpochMs`)"
+          },
+          {
+            "name": "index_qr_customer_orders_businessId_sessionId_createdAtEpochMs",
+            "unique": false,
+            "columnNames": [
+              "businessId",
+              "sessionId",
+              "createdAtEpochMs"
+            ],
+            "orders": [],
+            "createSql": "CREATE INDEX IF NOT EXISTS `index_qr_customer_orders_businessId_sessionId_createdAtEpochMs` ON `${TABLE_NAME}` (`businessId`, `sessionId`, `createdAtEpochMs`)"
+          },
+          {
+            "name": "index_qr_customer_orders_businessId_assignedWaiterId_status",
+            "unique": false,
+            "columnNames": [
+              "businessId",
+              "assignedWaiterId",
+              "status"
+            ],
+            "orders": [],
+            "createSql": "CREATE INDEX IF NOT EXISTS `index_qr_customer_orders_businessId_assignedWaiterId_status` ON `${TABLE_NAME}` (`businessId`, `assignedWaiterId`, `status`)"
+          },
+          {
+            "name": "index_qr_customer_orders_businessId_paymentStatus_status_createdAtEpochMs",
+            "unique": false,
+            "columnNames": [
+              "businessId",
+              "paymentStatus",
+              "status",
+              "createdAtEpochMs"
+            ],
+            "orders": [],
+            "createSql": "CREATE INDEX IF NOT EXISTS `index_qr_customer_orders_businessId_paymentStatus_status_createdAtEpochMs` ON `${TABLE_NAME}` (`businessId`, `paymentStatus`, `status`, `createdAtEpochMs`)"
+          }
+        ]
+      },
+      {
+        "tableName": "qr_customer_order_items",
+        "createSql": "CREATE TABLE IF NOT EXISTS `${TABLE_NAME}` (`itemId` TEXT NOT NULL, `orderId` TEXT NOT NULL, `businessId` TEXT NOT NULL, `productId` TEXT NOT NULL, `productNameSnapshot` TEXT NOT NULL, `categoryIdSnapshot` TEXT NOT NULL, `unitLabelSnapshot` TEXT NOT NULL, `isWeightBased` INTEGER NOT NULL, `quantity` INTEGER NOT NULL, `weightKg` REAL NOT NULL, `unitPriceSnapshotMinor` INTEGER NOT NULL, `lineTotalMinor` INTEGER NOT NULL, `cookingStyle` TEXT NOT NULL, `specialNotes` TEXT NOT NULL, `isTaxable` INTEGER NOT NULL, `weightGrams` INTEGER, PRIMARY KEY(`itemId`), FOREIGN KEY(`orderId`) REFERENCES `qr_customer_orders`(`orderId`) ON UPDATE NO ACTION ON DELETE RESTRICT )",
+        "fields": [
+          {
+            "fieldPath": "itemId",
+            "columnName": "itemId",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "orderId",
+            "columnName": "orderId",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "businessId",
+            "columnName": "businessId",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "productId",
+            "columnName": "productId",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "productNameSnapshot",
+            "columnName": "productNameSnapshot",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "categoryIdSnapshot",
+            "columnName": "categoryIdSnapshot",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "unitLabelSnapshot",
+            "columnName": "unitLabelSnapshot",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "isWeightBased",
+            "columnName": "isWeightBased",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "quantity",
+            "columnName": "quantity",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "weightKg",
+            "columnName": "weightKg",
+            "affinity": "REAL",
+            "notNull": true
+          },
+          {
+            "fieldPath": "unitPriceSnapshotMinor",
+            "columnName": "unitPriceSnapshotMinor",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "lineTotalMinor",
+            "columnName": "lineTotalMinor",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "cookingStyle",
+            "columnName": "cookingStyle",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "specialNotes",
+            "columnName": "specialNotes",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "isTaxable",
+            "columnName": "isTaxable",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "weightGrams",
+            "columnName": "weightGrams",
+            "affinity": "INTEGER"
+          }
+        ],
+        "primaryKey": {
+          "autoGenerate": false,
+          "columnNames": [
+            "itemId"
+          ]
+        },
+        "indices": [
+          {
+            "name": "index_qr_customer_order_items_orderId",
+            "unique": false,
+            "columnNames": [
+              "orderId"
+            ],
+            "orders": [],
+            "createSql": "CREATE INDEX IF NOT EXISTS `index_qr_customer_order_items_orderId` ON `${TABLE_NAME}` (`orderId`)"
+          },
+          {
+            "name": "index_qr_customer_order_items_businessId_orderId",
+            "unique": false,
+            "columnNames": [
+              "businessId",
+              "orderId"
+            ],
+            "orders": [],
+            "createSql": "CREATE INDEX IF NOT EXISTS `index_qr_customer_order_items_businessId_orderId` ON `${TABLE_NAME}` (`businessId`, `orderId`)"
+          }
+        ],
+        "foreignKeys": [
+          {
+            "table": "qr_customer_orders",
+            "onDelete": "RESTRICT",
+            "onUpdate": "NO ACTION",
+            "columns": [
+              "orderId"
+            ],
+            "referencedColumns": [
+              "orderId"
+            ]
+          }
+        ]
+      },
+      {
+        "tableName": "qr_order_audit_events",
+        "createSql": "CREATE TABLE IF NOT EXISTS `${TABLE_NAME}` (`eventId` TEXT NOT NULL, `orderId` TEXT NOT NULL, `businessId` TEXT NOT NULL, `fromStatus` TEXT NOT NULL, `toStatus` TEXT NOT NULL, `actorRole` TEXT NOT NULL, `actorStaffId` TEXT NOT NULL, `actorName` TEXT NOT NULL, `deviceId` TEXT NOT NULL, `note` TEXT NOT NULL, `createdAtEpochMs` INTEGER NOT NULL, PRIMARY KEY(`eventId`), FOREIGN KEY(`orderId`) REFERENCES `qr_customer_orders`(`orderId`) ON UPDATE NO ACTION ON DELETE RESTRICT )",
+        "fields": [
+          {
+            "fieldPath": "eventId",
+            "columnName": "eventId",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "orderId",
+            "columnName": "orderId",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "businessId",
+            "columnName": "businessId",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "fromStatus",
+            "columnName": "fromStatus",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "toStatus",
+            "columnName": "toStatus",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "actorRole",
+            "columnName": "actorRole",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "actorStaffId",
+            "columnName": "actorStaffId",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "actorName",
+            "columnName": "actorName",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "deviceId",
+            "columnName": "deviceId",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "note",
+            "columnName": "note",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "createdAtEpochMs",
+            "columnName": "createdAtEpochMs",
+            "affinity": "INTEGER",
+            "notNull": true
+          }
+        ],
+        "primaryKey": {
+          "autoGenerate": false,
+          "columnNames": [
+            "eventId"
+          ]
+        },
+        "indices": [
+          {
+            "name": "index_qr_order_audit_events_orderId_createdAtEpochMs",
+            "unique": false,
+            "columnNames": [
+              "orderId",
+              "createdAtEpochMs"
+            ],
+            "orders": [],
+            "createSql": "CREATE INDEX IF NOT EXISTS `index_qr_order_audit_events_orderId_createdAtEpochMs` ON `${TABLE_NAME}` (`orderId`, `createdAtEpochMs`)"
+          },
+          {
+            "name": "index_qr_order_audit_events_businessId_createdAtEpochMs",
+            "unique": false,
+            "columnNames": [
+              "businessId",
+              "createdAtEpochMs"
+            ],
+            "orders": [],
+            "createSql": "CREATE INDEX IF NOT EXISTS `index_qr_order_audit_events_businessId_createdAtEpochMs` ON `${TABLE_NAME}` (`businessId`, `createdAtEpochMs`)"
+          }
+        ],
+        "foreignKeys": [
+          {
+            "table": "qr_customer_orders",
+            "onDelete": "RESTRICT",
+            "onUpdate": "NO ACTION",
+            "columns": [
+              "orderId"
+            ],
+            "referencedColumns": [
+              "orderId"
+            ]
+          }
+        ]
+      },
+      {
+        "tableName": "local_staff_accounts",
+        "createSql": "CREATE TABLE IF NOT EXISTS `${TABLE_NAME}` (`staffId` TEXT NOT NULL, `businessId` TEXT NOT NULL, `displayName` TEXT NOT NULL, `role` TEXT NOT NULL, `pinAlgorithm` TEXT NOT NULL, `pinIterations` INTEGER NOT NULL, `pinSaltHex` TEXT NOT NULL, `pinHashHex` TEXT NOT NULL, `assignedTableIdsCsv` TEXT NOT NULL, `isActive` INTEGER NOT NULL, `createdAtEpochMs` INTEGER NOT NULL, `updatedAtEpochMs` INTEGER NOT NULL, PRIMARY KEY(`staffId`))",
+        "fields": [
+          {
+            "fieldPath": "staffId",
+            "columnName": "staffId",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "businessId",
+            "columnName": "businessId",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "displayName",
+            "columnName": "displayName",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "role",
+            "columnName": "role",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "pinAlgorithm",
+            "columnName": "pinAlgorithm",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "pinIterations",
+            "columnName": "pinIterations",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "pinSaltHex",
+            "columnName": "pinSaltHex",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "pinHashHex",
+            "columnName": "pinHashHex",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "assignedTableIdsCsv",
+            "columnName": "assignedTableIdsCsv",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "isActive",
+            "columnName": "isActive",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "createdAtEpochMs",
+            "columnName": "createdAtEpochMs",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "updatedAtEpochMs",
+            "columnName": "updatedAtEpochMs",
+            "affinity": "INTEGER",
+            "notNull": true
+          }
+        ],
+        "primaryKey": {
+          "autoGenerate": false,
+          "columnNames": [
+            "staffId"
+          ]
+        },
+        "indices": [
+          {
+            "name": "index_local_staff_accounts_businessId_role_isActive",
+            "unique": false,
+            "columnNames": [
+              "businessId",
+              "role",
+              "isActive"
+            ],
+            "orders": [],
+            "createSql": "CREATE INDEX IF NOT EXISTS `index_local_staff_accounts_businessId_role_isActive` ON `${TABLE_NAME}` (`businessId`, `role`, `isActive`)"
+          }
+        ]
+      },
+      {
+        "tableName": "local_staff_sessions",
+        "createSql": "CREATE TABLE IF NOT EXISTS `${TABLE_NAME}` (`sessionId` TEXT NOT NULL, `businessId` TEXT NOT NULL, `staffId` TEXT NOT NULL, `displayName` TEXT NOT NULL, `role` TEXT NOT NULL, `tokenHashSha256` TEXT NOT NULL, `deviceId` TEXT NOT NULL, `createdAtEpochMs` INTEGER NOT NULL, `expiresAtEpochMs` INTEGER NOT NULL, PRIMARY KEY(`sessionId`))",
+        "fields": [
+          {
+            "fieldPath": "sessionId",
+            "columnName": "sessionId",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "businessId",
+            "columnName": "businessId",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "staffId",
+            "columnName": "staffId",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "displayName",
+            "columnName": "displayName",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "role",
+            "columnName": "role",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "tokenHashSha256",
+            "columnName": "tokenHashSha256",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "deviceId",
+            "columnName": "deviceId",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "createdAtEpochMs",
+            "columnName": "createdAtEpochMs",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "expiresAtEpochMs",
+            "columnName": "expiresAtEpochMs",
+            "affinity": "INTEGER",
+            "notNull": true
+          }
+        ],
+        "primaryKey": {
+          "autoGenerate": false,
+          "columnNames": [
+            "sessionId"
+          ]
+        },
+        "indices": [
+          {
+            "name": "index_local_staff_sessions_tokenHashSha256",
+            "unique": true,
+            "columnNames": [
+              "tokenHashSha256"
+            ],
+            "orders": [],
+            "createSql": "CREATE UNIQUE INDEX IF NOT EXISTS `index_local_staff_sessions_tokenHashSha256` ON `${TABLE_NAME}` (`tokenHashSha256`)"
+          },
+          {
+            "name": "index_local_staff_sessions_businessId_staffId",
+            "unique": false,
+            "columnNames": [
+              "businessId",
+              "staffId"
+            ],
+            "orders": [],
+            "createSql": "CREATE INDEX IF NOT EXISTS `index_local_staff_sessions_businessId_staffId` ON `${TABLE_NAME}` (`businessId`, `staffId`)"
+          },
+          {
+            "name": "index_local_staff_sessions_expiresAtEpochMs",
+            "unique": false,
+            "columnNames": [
+              "expiresAtEpochMs"
+            ],
+            "orders": [],
+            "createSql": "CREATE INDEX IF NOT EXISTS `index_local_staff_sessions_expiresAtEpochMs` ON `${TABLE_NAME}` (`expiresAtEpochMs`)"
+          }
+        ]
+      },
+      {
+        "tableName": "qr_server_settings",
+        "createSql": "CREATE TABLE IF NOT EXISTS `${TABLE_NAME}` (`businessId` TEXT NOT NULL, `staffTokenHashSha256` TEXT NOT NULL, `hostEnabled` INTEGER NOT NULL, `preferredPort` INTEGER NOT NULL, `businessNameEnglish` TEXT NOT NULL, `businessNameAmharic` TEXT NOT NULL, `updatedAtEpochMs` INTEGER NOT NULL, PRIMARY KEY(`businessId`))",
+        "fields": [
+          {
+            "fieldPath": "businessId",
+            "columnName": "businessId",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "staffTokenHashSha256",
+            "columnName": "staffTokenHashSha256",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "hostEnabled",
+            "columnName": "hostEnabled",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "preferredPort",
+            "columnName": "preferredPort",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "businessNameEnglish",
+            "columnName": "businessNameEnglish",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "businessNameAmharic",
+            "columnName": "businessNameAmharic",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "updatedAtEpochMs",
+            "columnName": "updatedAtEpochMs",
+            "affinity": "INTEGER",
+            "notNull": true
+          }
+        ],
+        "primaryKey": {
+          "autoGenerate": false,
+          "columnNames": [
+            "businessId"
+          ]
+        }
+      },
+      {
+        "tableName": "customer_menu_config",
+        "createSql": "CREATE TABLE IF NOT EXISTS `${TABLE_NAME}` (`businessId` TEXT NOT NULL, `restaurantNameEnglish` TEXT NOT NULL, `restaurantNameAmharic` TEXT NOT NULL, `restaurantSubtitleEnglish` TEXT NOT NULL, `restaurantSubtitleAmharic` TEXT NOT NULL, `welcomeHeadlineAmharic` TEXT NOT NULL, `welcomeHeadlineEnglish` TEXT NOT NULL, `welcomeDescriptionAmharic` TEXT NOT NULL, `welcomeDescriptionEnglish` TEXT NOT NULL, `contactPhone` TEXT NOT NULL, `contactAddress` TEXT NOT NULL, `contactHours` TEXT NOT NULL, `contactEmail` TEXT NOT NULL, `contactSocial` TEXT NOT NULL, `logoAssetKey` TEXT NOT NULL, `logoImageId` TEXT NOT NULL, `logoImageVersion` INTEGER NOT NULL, `logoSha256` TEXT NOT NULL, `coverAssetKey` TEXT NOT NULL, `coverImageId` TEXT NOT NULL, `coverImageVersion` INTEGER NOT NULL, `coverSha256` TEXT NOT NULL, `defaultLanguage` TEXT NOT NULL, `secondaryLanguage` TEXT NOT NULL, `showBanners` INTEGER NOT NULL, `showPrices` INTEGER NOT NULL, `showIngredients` INTEGER NOT NULL, `showAllergens` INTEGER NOT NULL, `showPrepTime` INTEGER NOT NULL, `showCalories` INTEGER NOT NULL, `showFeaturedSection` INTEGER NOT NULL, `orderingInstructionsAmharic` TEXT NOT NULL, `orderingInstructionsEnglish` TEXT NOT NULL, `currencySymbol` TEXT NOT NULL, `contentVersion` INTEGER NOT NULL, `updatedAtMs` INTEGER NOT NULL, PRIMARY KEY(`businessId`))",
+        "fields": [
+          {
+            "fieldPath": "businessId",
+            "columnName": "businessId",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "restaurantNameEnglish",
+            "columnName": "restaurantNameEnglish",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "restaurantNameAmharic",
+            "columnName": "restaurantNameAmharic",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "restaurantSubtitleEnglish",
+            "columnName": "restaurantSubtitleEnglish",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "restaurantSubtitleAmharic",
+            "columnName": "restaurantSubtitleAmharic",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "welcomeHeadlineAmharic",
+            "columnName": "welcomeHeadlineAmharic",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "welcomeHeadlineEnglish",
+            "columnName": "welcomeHeadlineEnglish",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "welcomeDescriptionAmharic",
+            "columnName": "welcomeDescriptionAmharic",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "welcomeDescriptionEnglish",
+            "columnName": "welcomeDescriptionEnglish",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "contactPhone",
+            "columnName": "contactPhone",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "contactAddress",
+            "columnName": "contactAddress",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "contactHours",
+            "columnName": "contactHours",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "contactEmail",
+            "columnName": "contactEmail",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "contactSocial",
+            "columnName": "contactSocial",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "logoAssetKey",
+            "columnName": "logoAssetKey",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "logoImageId",
+            "columnName": "logoImageId",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "logoImageVersion",
+            "columnName": "logoImageVersion",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "logoSha256",
+            "columnName": "logoSha256",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "coverAssetKey",
+            "columnName": "coverAssetKey",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "coverImageId",
+            "columnName": "coverImageId",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "coverImageVersion",
+            "columnName": "coverImageVersion",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "coverSha256",
+            "columnName": "coverSha256",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "defaultLanguage",
+            "columnName": "defaultLanguage",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "secondaryLanguage",
+            "columnName": "secondaryLanguage",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "showBanners",
+            "columnName": "showBanners",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "showPrices",
+            "columnName": "showPrices",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "showIngredients",
+            "columnName": "showIngredients",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "showAllergens",
+            "columnName": "showAllergens",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "showPrepTime",
+            "columnName": "showPrepTime",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "showCalories",
+            "columnName": "showCalories",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "showFeaturedSection",
+            "columnName": "showFeaturedSection",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "orderingInstructionsAmharic",
+            "columnName": "orderingInstructionsAmharic",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "orderingInstructionsEnglish",
+            "columnName": "orderingInstructionsEnglish",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "currencySymbol",
+            "columnName": "currencySymbol",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "contentVersion",
+            "columnName": "contentVersion",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "updatedAtMs",
+            "columnName": "updatedAtMs",
+            "affinity": "INTEGER",
+            "notNull": true
+          }
+        ],
+        "primaryKey": {
+          "autoGenerate": false,
+          "columnNames": [
+            "businessId"
+          ]
+        }
+      },
+      {
+        "tableName": "customer_menu_banners",
+        "createSql": "CREATE TABLE IF NOT EXISTS `${TABLE_NAME}` (`bannerId` TEXT NOT NULL, `businessId` TEXT NOT NULL, `headlineAmharic` TEXT NOT NULL, `headlineEnglish` TEXT NOT NULL, `subtitleAmharic` TEXT NOT NULL, `subtitleEnglish` TEXT NOT NULL, `buttonTextAmharic` TEXT NOT NULL, `buttonTextEnglish` TEXT NOT NULL, `targetCategoryId` TEXT NOT NULL, `assetKey` TEXT NOT NULL, `imageId` TEXT NOT NULL, `imageVersion` INTEGER NOT NULL, `imageSha256` TEXT NOT NULL, `isEnabled` INTEGER NOT NULL, `displayOrder` INTEGER NOT NULL, `updatedAtMs` INTEGER NOT NULL, PRIMARY KEY(`bannerId`))",
+        "fields": [
+          {
+            "fieldPath": "bannerId",
+            "columnName": "bannerId",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "businessId",
+            "columnName": "businessId",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "headlineAmharic",
+            "columnName": "headlineAmharic",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "headlineEnglish",
+            "columnName": "headlineEnglish",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "subtitleAmharic",
+            "columnName": "subtitleAmharic",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "subtitleEnglish",
+            "columnName": "subtitleEnglish",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "buttonTextAmharic",
+            "columnName": "buttonTextAmharic",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "buttonTextEnglish",
+            "columnName": "buttonTextEnglish",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "targetCategoryId",
+            "columnName": "targetCategoryId",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "assetKey",
+            "columnName": "assetKey",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "imageId",
+            "columnName": "imageId",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "imageVersion",
+            "columnName": "imageVersion",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "imageSha256",
+            "columnName": "imageSha256",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "isEnabled",
+            "columnName": "isEnabled",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "displayOrder",
+            "columnName": "displayOrder",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "updatedAtMs",
+            "columnName": "updatedAtMs",
+            "affinity": "INTEGER",
+            "notNull": true
+          }
+        ],
+        "primaryKey": {
+          "autoGenerate": false,
+          "columnNames": [
+            "bannerId"
+          ]
+        },
+        "indices": [
+          {
+            "name": "index_customer_menu_banners_businessId_displayOrder",
+            "unique": false,
+            "columnNames": [
+              "businessId",
+              "displayOrder"
+            ],
+            "orders": [],
+            "createSql": "CREATE INDEX IF NOT EXISTS `index_customer_menu_banners_businessId_displayOrder` ON `${TABLE_NAME}` (`businessId`, `displayOrder`)"
+          },
+          {
+            "name": "index_customer_menu_banners_businessId_isEnabled",
+            "unique": false,
+            "columnNames": [
+              "businessId",
+              "isEnabled"
+            ],
+            "orders": [],
+            "createSql": "CREATE INDEX IF NOT EXISTS `index_customer_menu_banners_businessId_isEnabled` ON `${TABLE_NAME}` (`businessId`, `isEnabled`)"
+          }
+        ]
+      },
+      {
+        "tableName": "customer_menu_categories",
+        "createSql": "CREATE TABLE IF NOT EXISTS `${TABLE_NAME}` (`businessId` TEXT NOT NULL, `categoryId` TEXT NOT NULL, `nameAmharic` TEXT NOT NULL, `nameEnglish` TEXT NOT NULL, `iconEmoji` TEXT NOT NULL, `displayOrder` INTEGER NOT NULL, `isVisible` INTEGER NOT NULL, `isBuiltIn` INTEGER NOT NULL, `updatedAtMs` INTEGER NOT NULL, PRIMARY KEY(`businessId`, `categoryId`))",
+        "fields": [
+          {
+            "fieldPath": "businessId",
+            "columnName": "businessId",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "categoryId",
+            "columnName": "categoryId",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "nameAmharic",
+            "columnName": "nameAmharic",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "nameEnglish",
+            "columnName": "nameEnglish",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "iconEmoji",
+            "columnName": "iconEmoji",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "displayOrder",
+            "columnName": "displayOrder",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "isVisible",
+            "columnName": "isVisible",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "isBuiltIn",
+            "columnName": "isBuiltIn",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "updatedAtMs",
+            "columnName": "updatedAtMs",
+            "affinity": "INTEGER",
+            "notNull": true
+          }
+        ],
+        "primaryKey": {
+          "autoGenerate": false,
+          "columnNames": [
+            "businessId",
+            "categoryId"
+          ]
+        },
+        "indices": [
+          {
+            "name": "index_customer_menu_categories_businessId_displayOrder",
+            "unique": false,
+            "columnNames": [
+              "businessId",
+              "displayOrder"
+            ],
+            "orders": [],
+            "createSql": "CREATE INDEX IF NOT EXISTS `index_customer_menu_categories_businessId_displayOrder` ON `${TABLE_NAME}` (`businessId`, `displayOrder`)"
+          },
+          {
+            "name": "index_customer_menu_categories_businessId_isVisible",
+            "unique": false,
+            "columnNames": [
+              "businessId",
+              "isVisible"
+            ],
+            "orders": [],
+            "createSql": "CREATE INDEX IF NOT EXISTS `index_customer_menu_categories_businessId_isVisible` ON `${TABLE_NAME}` (`businessId`, `isVisible`)"
+          }
+        ]
+      },
+      {
+        "tableName": "menu_item_details",
+        "createSql": "CREATE TABLE IF NOT EXISTS `${TABLE_NAME}` (`businessId` TEXT NOT NULL, `productId` TEXT NOT NULL, `descriptionEnglish` TEXT NOT NULL, `descriptionAmharic` TEXT NOT NULL, `ingredients` TEXT NOT NULL, `allergens` TEXT NOT NULL, `caloriesKcal` INTEGER, `proteinGrams` REAL, `carbsGrams` REAL, `fatGrams` REAL, `nutritionNotes` TEXT NOT NULL, `prepTimeMinutes` INTEGER NOT NULL, `prepNotes` TEXT NOT NULL, `servingSizeLabel` TEXT NOT NULL, `isAvailableOnDigitalMenu` INTEGER NOT NULL, `isFeatured` INTEGER NOT NULL, `isPopular` INTEGER NOT NULL, `ratingScore` REAL, `customCategoryId` TEXT NOT NULL, `currencyOverride` TEXT NOT NULL, `displayOrder` INTEGER NOT NULL, `status` TEXT NOT NULL, `imageId` TEXT NOT NULL, `imageVersion` INTEGER NOT NULL, `updatedAtMs` INTEGER NOT NULL, PRIMARY KEY(`businessId`, `productId`))",
+        "fields": [
+          {
+            "fieldPath": "businessId",
+            "columnName": "businessId",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "productId",
+            "columnName": "productId",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "descriptionEnglish",
+            "columnName": "descriptionEnglish",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "descriptionAmharic",
+            "columnName": "descriptionAmharic",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "ingredients",
+            "columnName": "ingredients",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "allergens",
+            "columnName": "allergens",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "caloriesKcal",
+            "columnName": "caloriesKcal",
+            "affinity": "INTEGER"
+          },
+          {
+            "fieldPath": "proteinGrams",
+            "columnName": "proteinGrams",
+            "affinity": "REAL"
+          },
+          {
+            "fieldPath": "carbsGrams",
+            "columnName": "carbsGrams",
+            "affinity": "REAL"
+          },
+          {
+            "fieldPath": "fatGrams",
+            "columnName": "fatGrams",
+            "affinity": "REAL"
+          },
+          {
+            "fieldPath": "nutritionNotes",
+            "columnName": "nutritionNotes",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "prepTimeMinutes",
+            "columnName": "prepTimeMinutes",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "prepNotes",
+            "columnName": "prepNotes",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "servingSizeLabel",
+            "columnName": "servingSizeLabel",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "isAvailableOnDigitalMenu",
+            "columnName": "isAvailableOnDigitalMenu",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "isFeatured",
+            "columnName": "isFeatured",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "isPopular",
+            "columnName": "isPopular",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "ratingScore",
+            "columnName": "ratingScore",
+            "affinity": "REAL"
+          },
+          {
+            "fieldPath": "customCategoryId",
+            "columnName": "customCategoryId",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "currencyOverride",
+            "columnName": "currencyOverride",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "displayOrder",
+            "columnName": "displayOrder",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "status",
+            "columnName": "status",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "imageId",
+            "columnName": "imageId",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "imageVersion",
+            "columnName": "imageVersion",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "updatedAtMs",
+            "columnName": "updatedAtMs",
+            "affinity": "INTEGER",
+            "notNull": true
+          }
+        ],
+        "primaryKey": {
+          "autoGenerate": false,
+          "columnNames": [
+            "businessId",
+            "productId"
+          ]
+        },
+        "indices": [
+          {
+            "name": "index_menu_item_details_businessId_isAvailableOnDigitalMenu_displayOrder",
+            "unique": false,
+            "columnNames": [
+              "businessId",
+              "isAvailableOnDigitalMenu",
+              "displayOrder"
+            ],
+            "orders": [],
+            "createSql": "CREATE INDEX IF NOT EXISTS `index_menu_item_details_businessId_isAvailableOnDigitalMenu_displayOrder` ON `${TABLE_NAME}` (`businessId`, `isAvailableOnDigitalMenu`, `displayOrder`)"
+          },
+          {
+            "name": "index_menu_item_details_businessId_status",
+            "unique": false,
+            "columnNames": [
+              "businessId",
+              "status"
+            ],
+            "orders": [],
+            "createSql": "CREATE INDEX IF NOT EXISTS `index_menu_item_details_businessId_status` ON `${TABLE_NAME}` (`businessId`, `status`)"
+          }
+        ]
+      },
+      {
+        "tableName": "cms_asset_metadata",
+        "createSql": "CREATE TABLE IF NOT EXISTS `${TABLE_NAME}` (`businessId` TEXT NOT NULL, `assetKey` TEXT NOT NULL, `imageId` TEXT NOT NULL, `mimeType` TEXT NOT NULL, `sizeBytes` INTEGER NOT NULL, `sha256` TEXT NOT NULL, `version` INTEGER NOT NULL, `localPath` TEXT NOT NULL, `updatedAtMs` INTEGER NOT NULL, PRIMARY KEY(`businessId`, `assetKey`))",
+        "fields": [
+          {
+            "fieldPath": "businessId",
+            "columnName": "businessId",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "assetKey",
+            "columnName": "assetKey",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "imageId",
+            "columnName": "imageId",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "mimeType",
+            "columnName": "mimeType",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "sizeBytes",
+            "columnName": "sizeBytes",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "sha256",
+            "columnName": "sha256",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "version",
+            "columnName": "version",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "localPath",
+            "columnName": "localPath",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "updatedAtMs",
+            "columnName": "updatedAtMs",
+            "affinity": "INTEGER",
+            "notNull": true
+          }
+        ],
+        "primaryKey": {
+          "autoGenerate": false,
+          "columnNames": [
+            "businessId",
+            "assetKey"
+          ]
+        },
+        "indices": [
+          {
+            "name": "index_cms_asset_metadata_businessId",
+            "unique": false,
+            "columnNames": [
+              "businessId"
+            ],
+            "orders": [],
+            "createSql": "CREATE INDEX IF NOT EXISTS `index_cms_asset_metadata_businessId` ON `${TABLE_NAME}` (`businessId`)"
+          }
+        ]
+      }
+    ],
+    "setupQueries": [
+      "CREATE TABLE IF NOT EXISTS room_master_table (id INTEGER PRIMARY KEY,identity_hash TEXT)",
+      "INSERT OR REPLACE INTO room_master_table (id,identity_hash) VALUES(42, 'a8102dedeb22aeb45744810f1210023d')"
+    ]
+  }
+}

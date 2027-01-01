@@ -59,6 +59,7 @@ class KJStage1CatalogAndDurabilityTest {
         KurtJamboDatabase.MIGRATION_4_5,
         KurtJamboDatabase.MIGRATION_5_6,
         KurtJamboDatabase.MIGRATION_6_7,
+        KurtJamboDatabase.MIGRATION_7_8,
       )
       .addCallback(
         KurtJamboDatabase.createDurabilityCallback(
@@ -301,6 +302,7 @@ class KJStage1CatalogAndDurabilityTest {
           KurtJamboDatabase.MIGRATION_4_5,
           KurtJamboDatabase.MIGRATION_5_6,
           KurtJamboDatabase.MIGRATION_6_7,
+          KurtJamboDatabase.MIGRATION_7_8,
         )
         .allowMainThreadQueries()
         .build()

@@ -139,6 +139,19 @@ interface QrOrderingDao {
     phone: String,
   ): QrCustomerSessionEntity?
 
+  @Query(
+    """
+    SELECT * FROM qr_customer_sessions
+    WHERE businessId = :businessId AND customerPhoneNormalized = :phoneNormalized AND :phoneNormalized != ''
+    ORDER BY lastActiveAtEpochMs DESC
+    LIMIT 1
+    """,
+  )
+  suspend fun findLatestCustomerSessionByNormalizedPhone(
+    businessId: String,
+    phoneNormalized: String,
+  ): QrCustomerSessionEntity?
+
   @Insert(onConflict = OnConflictStrategy.REPLACE)
   suspend fun upsertCustomerSession(session: QrCustomerSessionEntity)
 
@@ -195,6 +208,46 @@ interface QrOrderingDao {
     """,
   )
   suspend fun getOrders(businessId: String, limit: Int = 200): List<QrCustomerOrderEntity>
+
+  @Query(
+    """
+    SELECT * FROM qr_customer_orders
+    WHERE businessId = :businessId
+      AND (:filterByStatus = 0 OR status IN (:statuses))
+      AND (:waiterFilterId IS NULL OR assignedWaiterId IS NULL OR assignedWaiterId = :waiterFilterId)
+    ORDER BY createdAtEpochMs DESC, orderId DESC
+    LIMIT :limit
+    """,
+  )
+  suspend fun getOrdersFiltered(
+    businessId: String,
+    filterByStatus: Boolean,
+    statuses: List<String>,
+    waiterFilterId: String?,
+    limit: Int = 200,
+  ): List<QrCustomerOrderEntity>
+
+  @Query(
+    """
+    SELECT * FROM qr_customer_orders
+    WHERE businessId = :businessId
+      AND paymentStatus = 'UNPAID'
+      AND status != 'CANCELLED'
+      AND (
+        :beforeCreatedAtEpochMs IS NULL
+        OR createdAtEpochMs < :beforeCreatedAtEpochMs
+        OR (createdAtEpochMs = :beforeCreatedAtEpochMs AND orderId < :beforeOrderId)
+      )
+    ORDER BY createdAtEpochMs DESC, orderId DESC
+    LIMIT :limit
+    """,
+  )
+  suspend fun getUnpaidActiveOrdersKeyset(
+    businessId: String,
+    beforeCreatedAtEpochMs: Long? = null,
+    beforeOrderId: String = "",
+    limit: Int = 500,
+  ): List<QrCustomerOrderEntity>
 
   @Query(
     """

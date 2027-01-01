@@ -39,6 +39,7 @@ class WaiterRemoteClient(
   private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
   private val connectTimeoutMs: Int = 3_500,
   private val readTimeoutMs: Int = 6_000,
+  private val clockMs: () -> Long = { System.currentTimeMillis() },
 ) {
   suspend fun fetchBeacon(host: String, port: Int): WaiterRemoteResult<BeaconInfo> =
     withContext(ioDispatcher) {
@@ -91,13 +92,15 @@ class WaiterRemoteClient(
         put("pin", String(pin))
         put("deviceId", deviceId)
       }.toString()
-      val res = execute(
-        host.trim(),
-        port,
-        "POST",
-        "/api/qr/v1/staff/auth/login",
-        body,
-        mapOf(QrOrderingContract.STAFF_TOKEN_HEADER to staffToken.trim()),
+      val res = executeStaffSecure(
+        host = host.trim(),
+        port = port,
+        businessId = info.businessId,
+        staffToken = staffToken.trim(),
+        method = "POST",
+        path = "/api/qr/v1/staff/auth/login",
+        body = body,
+        headers = mapOf(QrOrderingContract.STAFF_TOKEN_HEADER to staffToken.trim()),
       ) ?: return@withContext WaiterRemoteResult.Failure("NETWORK_ERROR", "Cannot reach Cashier host.")
       if (res.code !in 200..299) return@withContext parseError(res)
       val o = runCatching { JSONObject(res.body) }.getOrNull()
@@ -130,7 +133,7 @@ class WaiterRemoteClient(
   ): WaiterRemoteResult<List<CustomerOrder>> = withContext(ioDispatcher) {
     val path = if (statusFilter.isBlank()) "/api/qr/v1/staff/orders"
     else "/api/qr/v1/staff/orders?status=$statusFilter"
-    val res = execute(config.host, config.port, "GET", path, null, authHeaders(config))
+    val res = executeStaffSecure(config.host, config.port, config.businessId, config.staffToken, "GET", path, null, authHeaders(config))
       ?: return@withContext WaiterRemoteResult.Failure("NETWORK_ERROR", "Lost connection to Cashier host.")
     if (res.code !in 200..299) return@withContext parseError(res)
     val arr = runCatching { JSONArray(res.body) }.getOrNull()
@@ -145,7 +148,7 @@ class WaiterRemoteClient(
   suspend fun listTables(
     config: WaiterHostConnectionConfig,
   ): WaiterRemoteResult<List<DiningTable>> = withContext(ioDispatcher) {
-    val res = execute(config.host, config.port, "GET", "/api/qr/v1/staff/tables", null, authHeaders(config))
+    val res = executeStaffSecure(config.host, config.port, config.businessId, config.staffToken, "GET", "/api/qr/v1/staff/tables", null, authHeaders(config))
       ?: return@withContext WaiterRemoteResult.Failure("NETWORK_ERROR", "Lost connection to Cashier host.")
     if (res.code !in 200..299) return@withContext parseError(res)
     val arr = runCatching { JSONArray(res.body) }.getOrNull()
@@ -189,7 +192,7 @@ class WaiterRemoteClient(
       put("deviceId", deviceId)
       put("note", note)
     }.toString()
-    val res = execute(config.host, config.port, "POST", "/api/qr/v1/staff/orders/status", body, authHeaders(config))
+    val res = executeStaffSecure(config.host, config.port, config.businessId, config.staffToken, "POST", "/api/qr/v1/staff/orders/status", body, authHeaders(config))
       ?: return@withContext WaiterRemoteResult.Failure("NETWORK_ERROR", "Lost connection to Cashier host.")
     if (res.code !in 200..299) return@withContext parseError(res)
     val o = runCatching { JSONObject(res.body) }.getOrNull()
@@ -210,7 +213,7 @@ class WaiterRemoteClient(
       put("amountMinor", amountMinor)
       put("note", note)
     }.toString()
-    val res = execute(config.host, config.port, "POST", "/api/qr/v1/staff/orders/report-payment", body, authHeaders(config))
+    val res = executeStaffSecure(config.host, config.port, config.businessId, config.staffToken, "POST", "/api/qr/v1/staff/orders/report-payment", body, authHeaders(config))
       ?: return@withContext WaiterRemoteResult.Failure("NETWORK_ERROR", "Lost connection to Cashier host.")
     if (res.code !in 200..299) return@withContext parseError(res)
     val o = runCatching { JSONObject(res.body) }.getOrNull()
@@ -226,6 +229,40 @@ class WaiterRemoteClient(
   }
 
   private data class RawRes(val code: Int, val body: String)
+
+  private fun executeStaffSecure(
+    host: String,
+    port: Int,
+    businessId: String,
+    staffToken: String,
+    method: String,
+    path: String,
+    body: String?,
+    headers: Map<String, String>,
+  ): RawRes? {
+    val cleanBiz = businessId.trim()
+    val cleanToken = staffToken.trim()
+    if (cleanBiz.isEmpty() || cleanToken.isEmpty()) {
+      return RawRes(401, JSONObject().put("error", "UNAUTHORIZED").put("message", "Missing business or staff token.").toString())
+    }
+    val inner = JSONObject().apply {
+      put("method", method)
+      put("path", path)
+      val h = JSONObject()
+      headers.forEach { (k, v) -> h.put(k, v) }
+      put("headers", h)
+      if (body != null) put("body", body)
+    }.toString()
+    val sealed = StaffLanSecurity.sealRequest(cleanToken, cleanBiz, inner, timestampMs = clockMs())
+    val expectedNonce = runCatching { JSONObject(sealed).optString("nonce", "") }.getOrDefault("")
+    val raw = execute(host.trim(), port, "POST", StaffLanSecurity.SECURE_ENDPOINT, sealed, emptyMap()) ?: return null
+    if (raw.code !in 200..299) return raw
+    val opened = StaffLanSecurity.openResponse(cleanToken, cleanBiz, expectedNonce, raw.body, nowMs = clockMs())
+    return opened.fold(
+      onSuccess = { RawRes(it.statusCode, it.body) },
+      onFailure = { RawRes(401, JSONObject().put("error", "UNAUTHORIZED").put("message", "Response authentication failed.").toString()) },
+    )
+  }
 
   private fun execute(
     host: String,
@@ -319,6 +356,7 @@ class WaiterRemoteClient(
           isWeightBased = io.optBoolean("isWeightBased", false),
           quantity = io.optInt("quantity", 1),
           weightKg = io.optDouble("weightKg", 0.0),
+          weightGrams = io.optLong("weightGrams", -1L).takeIf { it > 0L },
           unitPriceSnapshotMinor = io.optLong("unitPriceSnapshotMinor", 0L),
           lineTotalMinor = io.optLong("lineTotalMinor", 0L),
           cookingStyle = io.optString("cookingStyle", ""),
@@ -341,6 +379,10 @@ class WaiterRemoteClient(
       paymentStatus = QrPaymentStatus.fromWireOrNull(o.optString("paymentStatus", "")) ?: QrPaymentStatus.UNPAID,
       currencyCode = o.optString("currencyCode", "ETB"),
       subtotalMinor = o.optLong("subtotalMinor", 0L),
+      taxAmountMinor = o.optLong("taxAmountMinor", 0L),
+      taxMode = o.optString("taxMode", "NONE"),
+      taxRateBasisPoints = o.optInt("taxRateBasisPoints", 0),
+      taxLabel = o.optString("taxLabel", ""),
       totalMinor = o.optLong("totalMinor", 0L),
       notes = o.optString("notes", ""),
       assignedWaiterId = o.optString("assignedWaiterId", "").takeIf { it.isNotBlank() && it != "null" },

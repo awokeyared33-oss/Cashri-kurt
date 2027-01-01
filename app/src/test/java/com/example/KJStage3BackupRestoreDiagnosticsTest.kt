@@ -485,7 +485,7 @@ class KJStage3BackupRestoreDiagnosticsTest {
     )
     val json = snap.toRedactedJsonString()
     assertTrue(snap.dbHealthy)
-    assertEquals(7, snap.dbSchemaVersion)
+    assertEquals(8, snap.dbSchemaVersion)
     assertEquals(1, snap.pendingOutboxCount)
     assertTrue(json.contains("\"healthy\": true"))
 

@@ -122,7 +122,23 @@ import com.example.ui.qr.QrOrderingViewModel
 import com.example.ui.screens.QrOrdersAndTablesScreen
 import com.example.ui.screens.StaffLoginDialog
 import com.example.ui.screens.WaiterWorkspaceScreen
+import com.example.data.local.AuditAndEventDao
+import com.example.data.local.CatalogDao
+import com.example.data.local.CustomerRepository
+import com.example.data.local.DailyRollupRebuilder
+import com.example.data.local.InventoryLedgerRepository
+import com.example.data.local.InventoryMovementDao
+import com.example.data.local.RefundDao
+import com.example.data.local.RefundRepository
+import com.example.data.local.SaleDao
+import com.example.data.local.SecurityAuditLogger
+import com.example.data.local.StockTransferDao
+import com.example.data.local.StockTransferRepository
+import com.example.ui.operations.OperationsTab
+import com.example.ui.operations.OperationsViewModel
+import com.example.ui.screens.OperationsHubScreen
 import com.example.ui.theme.KJColors
+import java.io.File
 import java.util.TimeZone
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.StateFlow
@@ -329,6 +345,22 @@ fun KJAppRoot(
   waiterRemoteClient: WaiterRemoteClient? = null,
   qrTokenStorage: QrTokenStorage? = null,
   onStartStaffSession: ((CashierSession) -> Unit)? = null,
+  refundRepository: RefundRepository? = null,
+  stockTransferRepository: StockTransferRepository? = null,
+  inventoryLedgerRepository: InventoryLedgerRepository? = null,
+  customerRepository: CustomerRepository? = null,
+  dailyRollupRebuilder: DailyRollupRebuilder? = null,
+  auditLogger: SecurityAuditLogger? = null,
+  saleDao: SaleDao? = null,
+  catalogDao: CatalogDao? = null,
+  refundDao: RefundDao? = null,
+  stockTransferDao: StockTransferDao? = null,
+  inventoryMovementDao: InventoryMovementDao? = null,
+  auditAndEventDao: AuditAndEventDao? = null,
+  mainDbFile: File? = null,
+  qrDbFile: File? = null,
+  productImagesDir: File? = null,
+  backupStagingDir: File? = null,
 ) {
   val sessionState by sessionManager.sessionState.collectAsStateWithLifecycle()
 
@@ -448,6 +480,22 @@ fun KJAppRoot(
         qrHostController = qrHostController,
         waiterRemoteClient = waiterRemoteClient,
         qrTokenStorage = qrTokenStorage,
+        refundRepository = refundRepository,
+        stockTransferRepository = stockTransferRepository,
+        inventoryLedgerRepository = inventoryLedgerRepository,
+        customerRepository = customerRepository,
+        dailyRollupRebuilder = dailyRollupRebuilder,
+        auditLogger = auditLogger,
+        saleDao = saleDao,
+        catalogDao = catalogDao,
+        refundDao = refundDao,
+        stockTransferDao = stockTransferDao,
+        inventoryMovementDao = inventoryMovementDao,
+        auditAndEventDao = auditAndEventDao,
+        mainDbFile = mainDbFile,
+        qrDbFile = qrDbFile,
+        productImagesDir = productImagesDir,
+        backupStagingDir = backupStagingDir,
         modifier = modifier,
       )
     }
@@ -492,6 +540,22 @@ fun KJAppShell(
   qrHostController: QrHostController? = null,
   waiterRemoteClient: WaiterRemoteClient? = null,
   qrTokenStorage: QrTokenStorage? = null,
+  refundRepository: RefundRepository? = null,
+  stockTransferRepository: StockTransferRepository? = null,
+  inventoryLedgerRepository: InventoryLedgerRepository? = null,
+  customerRepository: CustomerRepository? = null,
+  dailyRollupRebuilder: DailyRollupRebuilder? = null,
+  auditLogger: SecurityAuditLogger? = null,
+  saleDao: SaleDao? = null,
+  catalogDao: CatalogDao? = null,
+  refundDao: RefundDao? = null,
+  stockTransferDao: StockTransferDao? = null,
+  inventoryMovementDao: InventoryMovementDao? = null,
+  auditAndEventDao: AuditAndEventDao? = null,
+  mainDbFile: File? = null,
+  qrDbFile: File? = null,
+  productImagesDir: File? = null,
+  backupStagingDir: File? = null,
 ) {
   val context = LocalContext.current
 
@@ -602,6 +666,9 @@ fun KJAppShell(
   var isReportsVisible by remember(activeSession?.sessionId) { mutableStateOf(false) }
   var isSystemHealthVisible by remember(activeSession?.sessionId) { mutableStateOf(false) }
   var isQrOrderingVisible by remember(activeSession?.sessionId) { mutableStateOf(false) }
+  var isOperationsVisible by remember(activeSession?.sessionId) { mutableStateOf(false) }
+  var operationsInitialSaleId by remember(activeSession?.sessionId) { mutableStateOf<String?>(null) }
+  var operationsInitialTab by remember(activeSession?.sessionId) { mutableStateOf(OperationsTab.REFUNDS) }
 
   val qrBusinessId = activeSession?.businessId?.trim().orEmpty()
   val pendingQrOrdersCount by remember(qrOrderingRepository, qrBusinessId) {
@@ -685,6 +752,15 @@ fun KJAppShell(
             },
             onOpenQrOrdering = if (qrOrderingRepository != null) {
               { isQrOrderingVisible = true }
+            } else {
+              null
+            },
+            onOpenOperations = if (refundRepository != null || stockTransferRepository != null || customerRepository != null) {
+              {
+                operationsInitialSaleId = null
+                operationsInitialTab = OperationsTab.REFUNDS
+                isOperationsVisible = true
+              }
             } else {
               null
             },
@@ -941,6 +1017,16 @@ fun KJAppShell(
           onViewReceipt = detailsViewModel::onOpenReceipt,
           onPrintReceipt = detailsViewModel::onPrintReceipt,
           onShareReceipt = shareDetailReceipt,
+          onRefundSale = if (refundRepository != null) {
+            { saleId ->
+              activeTransactionSaleId = null
+              operationsInitialSaleId = saleId
+              operationsInitialTab = OperationsTab.REFUNDS
+              isOperationsVisible = true
+            }
+          } else {
+            null
+          },
           modifier = Modifier
             .fillMaxSize()
             .windowInsetsPadding(WindowInsets.safeDrawing),
@@ -1005,6 +1091,16 @@ fun KJAppShell(
           backupRotationManager = backupRotationManager,
           onBack = { isSystemHealthVisible = false },
           onDatabaseRestored = onDatabaseRestored,
+          mainDbFile = mainDbFile,
+          qrDbFile = qrDbFile,
+          productImagesDir = productImagesDir,
+          backupStagingDir = backupStagingDir,
+          financialConfigStorage = financialConfigStorage,
+          dailyRollupRebuilder = dailyRollupRebuilder,
+          auditLogger = auditLogger,
+          actorStaffId = activeSession?.cashierId ?: "CASHIER",
+          actorStaffName = activeSession?.displayName ?: "Cashier",
+          actorRole = activeSession?.role ?: "CASHIER",
           modifier = Modifier
             .fillMaxSize()
             .windowInsetsPadding(WindowInsets.safeDrawing),
@@ -1054,7 +1150,53 @@ fun KJAppShell(
         )
       }
 
-      if (activeProductDetails == null && !isCheckoutVisible && activeTransactionSaleId == null && !isReportsVisible && !isSystemHealthVisible && !isQrOrderingVisible) {
+      if (isOperationsVisible) {
+        val opsViewModel: OperationsViewModel = viewModel(
+          key = "ops_vm_${activeSession?.sessionId ?: "anonymous"}_${operationsInitialSaleId ?: "none"}_${operationsInitialTab.name}",
+          factory = OperationsViewModel.Factory(
+            activeSession = activeSession,
+            refundRepository = refundRepository,
+            stockTransferRepository = stockTransferRepository,
+            inventoryLedgerRepository = inventoryLedgerRepository,
+            customerRepository = customerRepository,
+            dailyRollupRebuilder = dailyRollupRebuilder,
+            saleDao = saleDao,
+            catalogDao = catalogDao,
+            refundDao = refundDao,
+            stockTransferDao = stockTransferDao,
+            inventoryMovementDao = inventoryMovementDao,
+            auditAndEventDao = auditAndEventDao,
+            initialSaleId = operationsInitialSaleId,
+            initialTab = operationsInitialTab,
+          ),
+        )
+        val opsUiState by opsViewModel.uiState.collectAsStateWithLifecycle()
+        OperationsHubScreen(
+          uiState = opsUiState,
+          onBack = { isOperationsVisible = false },
+          onSelectTab = opsViewModel::selectTab,
+          onRefresh = opsViewModel::refreshAll,
+          onSelectSale = opsViewModel::selectSale,
+          onSubmitRefund = opsViewModel::submitRefundOrVoid,
+          onCreateTransfer = opsViewModel::createTransfer,
+          onAuthorizeTransfer = opsViewModel::authorizeTransfer,
+          onDispatchTransfer = opsViewModel::dispatchTransfer,
+          onReceiveTransfer = opsViewModel::receiveTransfer,
+          onRejectTransfer = opsViewModel::rejectTransfer,
+          onReverseTransfer = opsViewModel::reverseTransfer,
+          onSelectProduct = opsViewModel::selectProduct,
+          onRecordAdjustment = opsViewModel::recordInventoryAdjustment,
+          onCustomerSearchChange = opsViewModel::updateCustomerSearch,
+          onCreateCustomer = opsViewModel::createCustomer,
+          onMergeCustomers = opsViewModel::mergeCustomers,
+          onRebuildRollups = opsViewModel::rebuildDailyRollups,
+          modifier = Modifier
+            .fillMaxSize()
+            .windowInsetsPadding(WindowInsets.safeDrawing),
+        )
+      }
+
+      if (activeProductDetails == null && !isCheckoutVisible && activeTransactionSaleId == null && !isReportsVisible && !isSystemHealthVisible && !isQrOrderingVisible && !isOperationsVisible) {
         KJCustomBottomNavigation(
           destinations = KJDestination.entries,
           selectedDestination = currentDestination,

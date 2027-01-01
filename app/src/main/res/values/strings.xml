@@ -297,6 +297,7 @@
     <string name="history_error_title">Unable to Load History</string>
     <string name="history_error_message">Could not read finalized transactions from the local database right now.</string>
     <string name="history_load_more">Load More Transactions</string>
+    <string name="history_display_capped_notice">Showing the latest loaded window. Narrow the date range or search to find older transactions.</string>
     <string name="history_item_count_one">1 item</string>
     <string name="history_item_count_many">%1$d items</string>
     <string name="history_payment_unknown">Unknown method</string>

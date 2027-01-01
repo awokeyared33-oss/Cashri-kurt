@@ -28,8 +28,10 @@ class QrHostController(
   private val repository: QrOrderingRepository,
   private val tokenStorage: QrTokenStorage,
   private val productImageStorage: ProductImageStorage? = null,
+  private val onStaffAuthEvent: ((businessId: String, action: String, outcome: String, actorId: String, details: String) -> Unit)? = null,
 ) {
-  private val nsdHelper = QrNsdManagerHelper(context)
+  private val appContext = context.applicationContext
+  private val nsdHelper = QrNsdManagerHelper(appContext)
   private val _status = MutableStateFlow(QrHostStatus())
   val status: StateFlow<QrHostStatus> = _status.asStateFlow()
 
@@ -52,6 +54,7 @@ class QrHostController(
       en to am
     },
     productImageStorage = productImageStorage,
+    onStaffAuthEvent = onStaffAuthEvent,
   )
 
   fun startHosting(
@@ -85,6 +88,7 @@ class QrHostController(
         statusMessage = "Hosting QR ordering on $primary:$bound",
         businessId = cleanBiz,
       )
+      QrHostForegroundService.startIfAllowed(appContext, "Live on $primary:$bound")
       nsdHelper.registerService(cleanBiz, bound) { ok, msg ->
         _status.value = _status.value.copy(
           nsdAdvertised = ok,
@@ -107,6 +111,7 @@ class QrHostController(
   fun stopHosting(persistDisabled: Boolean = false) {
     nsdHelper.unregisterService()
     server.stop()
+    QrHostForegroundService.stop(appContext)
     if (persistDisabled && activeBusinessId.isNotBlank()) {
       tokenStorage.setHostModeEnabled(activeBusinessId, false)
     }

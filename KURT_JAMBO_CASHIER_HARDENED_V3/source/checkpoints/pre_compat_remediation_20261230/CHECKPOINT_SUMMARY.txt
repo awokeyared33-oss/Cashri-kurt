@@ -1,0 +1,19 @@
+Kurt & Jambo Cashier — Pre-Compatibility Remediation Checkpoint
+Created UTC: 2026-12-31T05:36:49Z
+Archive Path: checkpoints/pre_compat_remediation_20261230/kurt_jambo_cashier_pre_compat_remediation_checkpoint_20261230.zip
+Archive Size Bytes: 7743824
+Archive SHA-256: 6e1e019057ea39a87fc8fb6cb7b138d29be0a0be334cd118b4ee92daa500878e
+Archive SHA-256 File: checkpoints/pre_compat_remediation_20261230/kurt_jambo_cashier_pre_compat_remediation_checkpoint_20261230.zip.sha256
+Manifest File: checkpoints/pre_compat_remediation_20261230/SHA256_MANIFEST.txt
+Total Files Archived: 718
+Total Uncompressed Bytes: 14196757
+Excluded Directories: .gradle/, .kotlin/, .build-outputs/, build/, app/build/, .git/, checkpoints/
+ZIP CRC testzip(): OK
+Missing Entries: 0
+Extra Entries: 0
+Hash Mismatches: 0
+Size Mismatches: 0
+Preserved Room v7 Schema SHA-256: c4f5e15c7b8901f151402307a205079379485b886d8a2013e0ac935710a703f8
+Preserved Room v7 Identity Hash: ec172613df14dc1ae21a2c5118b3b812
+Preserved Room v7 Entity Count: 11
+Preserved app/build.gradle.kts SHA-256: b5eb53595b956183df226c5bf5b61c61e9becd2319d43ac0d29a1b6e35b8d142

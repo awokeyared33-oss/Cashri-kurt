@@ -129,63 +129,72 @@ class RoomQrMenuCmsStore(
     )
   }
 
-  override fun saveFull(snapshot: QrMenuCmsSnapshot): Boolean {
+  suspend fun saveFullAsync(snapshot: QrMenuCmsSnapshot): Boolean = withContext(Dispatchers.IO) {
     val cleanBiz = snapshot.businessId.trim()
-    if (cleanBiz.isEmpty()) return false
+    if (cleanBiz.isEmpty()) return@withContext false
     val clean = FileQrMenuCmsStore.sanitizeSnapshot(snapshot.copy(businessId = cleanBiz))
-    return kotlinx.coroutines.runBlocking(Dispatchers.IO) {
-      runCatching {
-        cmsDao.replaceFullCmsSnapshotAtomically(
-          businessId = cleanBiz,
-          config = clean.toConfigEntity(),
-          banners = clean.banners.mapIndexed { idx, b -> b.toEntity(cleanBiz, idx, clean.updatedAtEpochMs) },
-          categories = clean.categories.values.map { it.toEntity(cleanBiz, clean.updatedAtEpochMs) },
-          itemDetails = clean.products.values.map { it.toEntity(cleanBiz, clean.updatedAtEpochMs) },
-        )
-        true
-      }.getOrDefault(false)
-    }
+    runCatching {
+      cmsDao.replaceFullCmsSnapshotAtomically(
+        businessId = cleanBiz,
+        config = clean.toConfigEntity(),
+        banners = clean.banners.mapIndexed { idx, b -> b.toEntity(cleanBiz, idx, clean.updatedAtEpochMs) },
+        categories = clean.categories.values.map { it.toEntity(cleanBiz, clean.updatedAtEpochMs) },
+        itemDetails = clean.products.values.map { it.toEntity(cleanBiz, clean.updatedAtEpochMs) },
+      )
+      true
+    }.getOrDefault(false)
   }
+
+  suspend fun applyDeltaAsync(
+    update: QrMenuCmsSnapshot,
+    deletedProductIds: List<String> = emptyList(),
+    deletedCategoryIds: List<String> = emptyList(),
+  ): Boolean = withContext(Dispatchers.IO) {
+    val cleanBiz = update.businessId.trim()
+    if (cleanBiz.isEmpty()) return@withContext false
+    val clean = FileQrMenuCmsStore.sanitizeSnapshot(update.copy(businessId = cleanBiz))
+    runCatching {
+      val banners = if (clean.hasExplicitBanners) {
+        clean.banners.mapIndexed { idx, b -> b.toEntity(cleanBiz, idx, clean.updatedAtEpochMs) }
+      } else {
+        emptyList()
+      }
+      cmsDao.applyIncrementalCmsAtomically(
+        businessId = cleanBiz,
+        config = if (clean.businessNameEnglish.isNotBlank() || clean.businessNameAmharic.isNotBlank()) {
+          clean.toConfigEntity()
+        } else {
+          null
+        },
+        banners = banners,
+        categories = clean.categories.values.map { it.toEntity(cleanBiz, clean.updatedAtEpochMs) },
+        itemDetails = clean.products.values.map { it.toEntity(cleanBiz, clean.updatedAtEpochMs) },
+        deletedProductIds = deletedProductIds,
+        deletedCategoryIds = deletedCategoryIds,
+      )
+      true
+    }.getOrDefault(false)
+  }
+
+  suspend fun clearAsync(businessId: String) = withContext(Dispatchers.IO) {
+    val cleanBiz = businessId.trim()
+    if (cleanBiz.isEmpty()) return@withContext
+    runCatching { cmsDao.clearAllCmsForBusiness(cleanBiz) }
+  }
+
+  override fun saveFull(snapshot: QrMenuCmsSnapshot): Boolean =
+    kotlinx.coroutines.runBlocking(Dispatchers.IO) { saveFullAsync(snapshot) }
 
   override fun applyDelta(
     update: QrMenuCmsSnapshot,
     deletedProductIds: List<String>,
     deletedCategoryIds: List<String>,
-  ): Boolean {
-    val cleanBiz = update.businessId.trim()
-    if (cleanBiz.isEmpty()) return false
-    val clean = FileQrMenuCmsStore.sanitizeSnapshot(update.copy(businessId = cleanBiz))
-    return kotlinx.coroutines.runBlocking(Dispatchers.IO) {
-      runCatching {
-        val banners = if (clean.hasExplicitBanners) {
-          clean.banners.mapIndexed { idx, b -> b.toEntity(cleanBiz, idx, clean.updatedAtEpochMs) }
-        } else {
-          emptyList()
-        }
-        cmsDao.applyIncrementalCmsAtomically(
-          businessId = cleanBiz,
-          config = if (clean.businessNameEnglish.isNotBlank() || clean.businessNameAmharic.isNotBlank()) {
-            clean.toConfigEntity()
-          } else {
-            null
-          },
-          banners = banners,
-          categories = clean.categories.values.map { it.toEntity(cleanBiz, clean.updatedAtEpochMs) },
-          itemDetails = clean.products.values.map { it.toEntity(cleanBiz, clean.updatedAtEpochMs) },
-          deletedProductIds = deletedProductIds,
-          deletedCategoryIds = deletedCategoryIds,
-        )
-        true
-      }.getOrDefault(false)
-    }
+  ): Boolean = kotlinx.coroutines.runBlocking(Dispatchers.IO) {
+    applyDeltaAsync(update, deletedProductIds, deletedCategoryIds)
   }
 
   override fun clear(businessId: String) {
-    val cleanBiz = businessId.trim()
-    if (cleanBiz.isEmpty()) return
-    kotlinx.coroutines.runBlocking(Dispatchers.IO) {
-      runCatching { cmsDao.clearAllCmsForBusiness(cleanBiz) }
-    }
+    kotlinx.coroutines.runBlocking(Dispatchers.IO) { clearAsync(businessId) }
   }
 
   private fun buildSnapshot(

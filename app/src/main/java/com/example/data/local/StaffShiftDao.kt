@@ -178,18 +178,14 @@ interface StaffShiftDao {
     SELECT
       COUNT(*) AS transactionCount,
       COALESCE(SUM(s.grandTotalMinor), 0) AS totalSalesMinor,
-      COALESCE(SUM(MIN(COALESCE(p.cashAmountMinor, 0), MAX(COALESCE(s.grandTotalMinor, 0), 0))), 0) AS cashSalesMinor,
+      COALESCE(SUM(MIN(COALESCE(
+        (SELECT SUM(CASE WHEN pc.method = 'CASH' AND pc.paymentStatus = 'COMPLETED_LOCAL' THEN MAX(pc.amountDueMinor, 0) ELSE 0 END)
+         FROM payments pc WHERE pc.businessId = s.businessId AND pc.saleId = s.saleId),
+        0
+      ), MAX(COALESCE(s.grandTotalMinor, 0), 0))), 0) AS cashSalesMinor,
       COALESCE(SUM(CASE WHEN s.syncStatus IN ('PENDING', 'IN_PROGRESS', 'FAILED') THEN 1 ELSE 0 END), 0) AS pendingSyncCount,
       COALESCE(SUM(CASE WHEN s.saleStatus = 'ACCEPTED_BY_OWNER' AND s.syncStatus = 'SYNCED' THEN 1 ELSE 0 END), 0) AS syncedCount
     FROM sales s
-    LEFT JOIN (
-      SELECT
-        saleId,
-        COALESCE(SUM(CASE WHEN method = 'CASH' AND paymentStatus = 'COMPLETED_LOCAL' THEN MAX(amountDueMinor, 0) ELSE 0 END), 0) AS cashAmountMinor
-      FROM payments
-      WHERE businessId = :businessId
-      GROUP BY saleId
-    ) p ON p.saleId = s.saleId
     WHERE s.businessId = :businessId
       AND s.cashierId = :cashierId
       AND s.sessionSource = :sessionSource
@@ -213,18 +209,14 @@ interface StaffShiftDao {
     SELECT
       COUNT(*) AS transactionCount,
       COALESCE(SUM(s.grandTotalMinor), 0) AS totalSalesMinor,
-      COALESCE(SUM(MIN(COALESCE(p.cashAmountMinor, 0), MAX(COALESCE(s.grandTotalMinor, 0), 0))), 0) AS cashSalesMinor,
+      COALESCE(SUM(MIN(COALESCE(
+        (SELECT SUM(CASE WHEN pc.method = 'CASH' AND pc.paymentStatus = 'COMPLETED_LOCAL' THEN MAX(pc.amountDueMinor, 0) ELSE 0 END)
+         FROM payments pc WHERE pc.businessId = s.businessId AND pc.saleId = s.saleId),
+        0
+      ), MAX(COALESCE(s.grandTotalMinor, 0), 0))), 0) AS cashSalesMinor,
       COALESCE(SUM(CASE WHEN s.syncStatus IN ('PENDING', 'IN_PROGRESS', 'FAILED') THEN 1 ELSE 0 END), 0) AS pendingSyncCount,
       COALESCE(SUM(CASE WHEN s.saleStatus = 'ACCEPTED_BY_OWNER' AND s.syncStatus = 'SYNCED' THEN 1 ELSE 0 END), 0) AS syncedCount
     FROM sales s
-    LEFT JOIN (
-      SELECT
-        saleId,
-        COALESCE(SUM(CASE WHEN method = 'CASH' AND paymentStatus = 'COMPLETED_LOCAL' THEN MAX(amountDueMinor, 0) ELSE 0 END), 0) AS cashAmountMinor
-      FROM payments
-      WHERE businessId = :businessId
-      GROUP BY saleId
-    ) p ON p.saleId = s.saleId
     WHERE s.businessId = :businessId
       AND s.cashierId = :cashierId
       AND s.sessionSource = :sessionSource
@@ -264,7 +256,11 @@ interface StaffShiftDao {
       sh.updatedAtEpochMs AS updatedAtEpochMs,
       COUNT(s.saleId) AS transactionCount,
       COALESCE(SUM(s.grandTotalMinor), 0) AS totalSalesMinor,
-      COALESCE(SUM(MIN(COALESCE(p.cashAmountMinor, 0), MAX(COALESCE(s.grandTotalMinor, 0), 0))), 0) AS cashSalesMinor,
+      COALESCE(SUM(CASE WHEN s.saleId IS NULL THEN 0 ELSE MIN(COALESCE(
+        (SELECT SUM(CASE WHEN pc.method = 'CASH' AND pc.paymentStatus = 'COMPLETED_LOCAL' THEN MAX(pc.amountDueMinor, 0) ELSE 0 END)
+         FROM payments pc WHERE pc.businessId = s.businessId AND pc.saleId = s.saleId),
+        0
+      ), MAX(COALESCE(s.grandTotalMinor, 0), 0)) END), 0) AS cashSalesMinor,
       COALESCE(SUM(CASE WHEN s.syncStatus IN ('PENDING', 'IN_PROGRESS', 'FAILED') THEN 1 ELSE 0 END), 0) AS pendingSyncCount,
       COALESCE(SUM(CASE WHEN s.saleStatus = 'ACCEPTED_BY_OWNER' AND s.syncStatus = 'SYNCED' THEN 1 ELSE 0 END), 0) AS syncedCount
     FROM (
@@ -283,14 +279,6 @@ interface StaffShiftDao {
       AND (sh.sessionSource = 'DEBUG_PREVIEW' OR s.syncStatus != 'BLOCKED_DEBUG_PREVIEW')
       AND s.createdAtEpochMs >= sh.startedAtEpochMs
       AND (sh.endedAtEpochMs IS NULL OR s.createdAtEpochMs <= sh.endedAtEpochMs)
-    LEFT JOIN (
-      SELECT
-        saleId,
-        COALESCE(SUM(CASE WHEN method = 'CASH' AND paymentStatus = 'COMPLETED_LOCAL' THEN MAX(amountDueMinor, 0) ELSE 0 END), 0) AS cashAmountMinor
-      FROM payments
-      WHERE businessId = :businessId
-      GROUP BY saleId
-    ) p ON p.saleId = s.saleId
     GROUP BY sh.shiftId
     ORDER BY sh.startedAtEpochMs DESC, sh.shiftId DESC
     """,
@@ -319,7 +307,11 @@ interface StaffShiftDao {
       sh.updatedAtEpochMs AS updatedAtEpochMs,
       COUNT(s.saleId) AS transactionCount,
       COALESCE(SUM(s.grandTotalMinor), 0) AS totalSalesMinor,
-      COALESCE(SUM(MIN(COALESCE(p.cashAmountMinor, 0), MAX(COALESCE(s.grandTotalMinor, 0), 0))), 0) AS cashSalesMinor,
+      COALESCE(SUM(CASE WHEN s.saleId IS NULL THEN 0 ELSE MIN(COALESCE(
+        (SELECT SUM(CASE WHEN pc.method = 'CASH' AND pc.paymentStatus = 'COMPLETED_LOCAL' THEN MAX(pc.amountDueMinor, 0) ELSE 0 END)
+         FROM payments pc WHERE pc.businessId = s.businessId AND pc.saleId = s.saleId),
+        0
+      ), MAX(COALESCE(s.grandTotalMinor, 0), 0)) END), 0) AS cashSalesMinor,
       COALESCE(SUM(CASE WHEN s.syncStatus IN ('PENDING', 'IN_PROGRESS', 'FAILED') THEN 1 ELSE 0 END), 0) AS pendingSyncCount,
       COALESCE(SUM(CASE WHEN s.saleStatus = 'ACCEPTED_BY_OWNER' AND s.syncStatus = 'SYNCED' THEN 1 ELSE 0 END), 0) AS syncedCount
     FROM (
@@ -343,14 +335,6 @@ interface StaffShiftDao {
       AND (sh.sessionSource = 'DEBUG_PREVIEW' OR s.syncStatus != 'BLOCKED_DEBUG_PREVIEW')
       AND s.createdAtEpochMs >= sh.startedAtEpochMs
       AND (sh.endedAtEpochMs IS NULL OR s.createdAtEpochMs <= sh.endedAtEpochMs)
-    LEFT JOIN (
-      SELECT
-        saleId,
-        COALESCE(SUM(CASE WHEN method = 'CASH' AND paymentStatus = 'COMPLETED_LOCAL' THEN MAX(amountDueMinor, 0) ELSE 0 END), 0) AS cashAmountMinor
-      FROM payments
-      WHERE businessId = :businessId
-      GROUP BY saleId
-    ) p ON p.saleId = s.saleId
     GROUP BY sh.shiftId
     ORDER BY sh.startedAtEpochMs DESC, sh.shiftId DESC
     """,

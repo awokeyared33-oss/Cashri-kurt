@@ -167,7 +167,7 @@ interface SaleDao {
     SELECT
       s.saleId AS saleId,
       s.localReference AS localReference,
-      p.localPaymentReference AS paymentReference,
+      (SELECT MIN(pr.localPaymentReference) FROM payments pr WHERE pr.businessId = s.businessId AND pr.saleId = s.saleId) AS paymentReference,
       s.businessId AS businessId,
       s.cashierId AS cashierId,
       s.cashierDisplayName AS cashierDisplayName,
@@ -175,33 +175,22 @@ interface SaleDao {
       s.currencyCode AS currencyCode,
       s.currencyFractionDigits AS currencyFractionDigits,
       s.grandTotalMinor AS grandTotalMinor,
-      p.method AS paymentMethod,
-      COALESCE(si.itemCount, 0) AS itemCount,
+      (
+        SELECT CASE
+          WHEN COUNT(DISTINCT pf.method) = 1 THEN MIN(pf.method)
+          WHEN COUNT(DISTINCT pf.method) > 1 THEN 'MIXED'
+          ELSE NULL
+        END
+        FROM payments pf WHERE pf.businessId = s.businessId AND pf.saleId = s.saleId
+      ) AS paymentMethod,
+      COALESCE(
+        (SELECT SUM(si.quantity) FROM sale_items si WHERE si.businessId = s.businessId AND si.saleId = s.saleId),
+        0
+      ) AS itemCount,
       s.saleStatus AS saleStatus,
       s.syncStatus AS syncStatus,
       s.isProvisionalReference AS isProvisionalReference
     FROM sales s
-    LEFT JOIN (
-      SELECT
-        saleId,
-        CASE
-          WHEN COUNT(DISTINCT method) = 1 THEN MIN(method)
-          WHEN COUNT(DISTINCT method) > 1 THEN 'MIXED'
-          ELSE NULL
-        END AS method,
-        MIN(localPaymentReference) AS localPaymentReference
-      FROM payments
-      WHERE businessId = :businessId
-      GROUP BY saleId
-    ) p ON p.saleId = s.saleId
-    LEFT JOIN (
-      SELECT
-        saleId,
-        COALESCE(SUM(quantity), 0) AS itemCount
-      FROM sale_items
-      WHERE businessId = :businessId
-      GROUP BY saleId
-    ) si ON si.saleId = s.saleId
     WHERE s.businessId = :businessId
       AND s.saleStatus IN ('COMPLETED_LOCAL', 'PENDING_OWNER_SYNC', 'ACCEPTED_BY_OWNER', 'REJECTED_BY_OWNER')
       AND (:includeDebugPreview = 1 OR s.syncStatus != 'BLOCKED_DEBUG_PREVIEW')
@@ -218,8 +207,14 @@ interface SaleDao {
       )
       AND (
         :escapedQuery = ''
+        OR s.localReferenceLower LIKE LOWER(:escapedQuery) || '%' ESCAPE '\'
         OR LOWER(s.localReference) LIKE '%' || LOWER(:escapedQuery) || '%' ESCAPE '\'
-        OR LOWER(COALESCE(p.localPaymentReference, '')) LIKE '%' || LOWER(:escapedQuery) || '%' ESCAPE '\'
+        OR EXISTS (
+          SELECT 1 FROM payments pr
+          WHERE pr.businessId = s.businessId
+            AND pr.saleId = s.saleId
+            AND LOWER(pr.localPaymentReference) LIKE '%' || LOWER(:escapedQuery) || '%' ESCAPE '\'
+        )
         OR LOWER(s.cashierDisplayName) LIKE '%' || LOWER(:escapedQuery) || '%' ESCAPE '\'
         OR LOWER(s.cashierId) LIKE '%' || LOWER(:escapedQuery) || '%' ESCAPE '\'
       )
@@ -246,7 +241,7 @@ interface SaleDao {
     SELECT
       s.saleId AS saleId,
       s.localReference AS localReference,
-      p.localPaymentReference AS paymentReference,
+      (SELECT MIN(pr.localPaymentReference) FROM payments pr WHERE pr.businessId = s.businessId AND pr.saleId = s.saleId) AS paymentReference,
       s.businessId AS businessId,
       s.cashierId AS cashierId,
       s.cashierDisplayName AS cashierDisplayName,
@@ -254,33 +249,22 @@ interface SaleDao {
       s.currencyCode AS currencyCode,
       s.currencyFractionDigits AS currencyFractionDigits,
       s.grandTotalMinor AS grandTotalMinor,
-      p.method AS paymentMethod,
-      COALESCE(si.itemCount, 0) AS itemCount,
+      (
+        SELECT CASE
+          WHEN COUNT(DISTINCT pf.method) = 1 THEN MIN(pf.method)
+          WHEN COUNT(DISTINCT pf.method) > 1 THEN 'MIXED'
+          ELSE NULL
+        END
+        FROM payments pf WHERE pf.businessId = s.businessId AND pf.saleId = s.saleId
+      ) AS paymentMethod,
+      COALESCE(
+        (SELECT SUM(si.quantity) FROM sale_items si WHERE si.businessId = s.businessId AND si.saleId = s.saleId),
+        0
+      ) AS itemCount,
       s.saleStatus AS saleStatus,
       s.syncStatus AS syncStatus,
       s.isProvisionalReference AS isProvisionalReference
     FROM sales s
-    LEFT JOIN (
-      SELECT
-        saleId,
-        CASE
-          WHEN COUNT(DISTINCT method) = 1 THEN MIN(method)
-          WHEN COUNT(DISTINCT method) > 1 THEN 'MIXED'
-          ELSE NULL
-        END AS method,
-        MIN(localPaymentReference) AS localPaymentReference
-      FROM payments
-      WHERE businessId = :businessId
-      GROUP BY saleId
-    ) p ON p.saleId = s.saleId
-    LEFT JOIN (
-      SELECT
-        saleId,
-        COALESCE(SUM(quantity), 0) AS itemCount
-      FROM sale_items
-      WHERE businessId = :businessId
-      GROUP BY saleId
-    ) si ON si.saleId = s.saleId
     WHERE s.businessId = :businessId
       AND s.saleStatus IN ('COMPLETED_LOCAL', 'PENDING_OWNER_SYNC', 'ACCEPTED_BY_OWNER', 'REJECTED_BY_OWNER')
       AND (:includeDebugPreview = 1 OR s.syncStatus != 'BLOCKED_DEBUG_PREVIEW')
@@ -297,8 +281,14 @@ interface SaleDao {
       )
       AND (
         :escapedQuery = ''
+        OR s.localReferenceLower LIKE LOWER(:escapedQuery) || '%' ESCAPE '\'
         OR LOWER(s.localReference) LIKE '%' || LOWER(:escapedQuery) || '%' ESCAPE '\'
-        OR LOWER(COALESCE(p.localPaymentReference, '')) LIKE '%' || LOWER(:escapedQuery) || '%' ESCAPE '\'
+        OR EXISTS (
+          SELECT 1 FROM payments pr
+          WHERE pr.businessId = s.businessId
+            AND pr.saleId = s.saleId
+            AND LOWER(pr.localPaymentReference) LIKE '%' || LOWER(:escapedQuery) || '%' ESCAPE '\'
+        )
         OR LOWER(s.cashierDisplayName) LIKE '%' || LOWER(:escapedQuery) || '%' ESCAPE '\'
         OR LOWER(s.cashierId) LIKE '%' || LOWER(:escapedQuery) || '%' ESCAPE '\'
       )
@@ -327,20 +317,15 @@ interface SaleDao {
     SELECT
       COUNT(*) AS transactionCount,
       COALESCE(SUM(s.grandTotalMinor), 0) AS totalSalesMinor,
-      COALESCE(SUM(MIN(COALESCE(p.cashAmountMinor, 0), MAX(COALESCE(s.grandTotalMinor, 0), 0))), 0) AS cashSalesMinor,
+      COALESCE(SUM(MIN(COALESCE(
+        (SELECT SUM(CASE WHEN pc.method = 'CASH' AND pc.paymentStatus = 'COMPLETED_LOCAL' THEN MAX(pc.amountDueMinor, 0) ELSE 0 END)
+         FROM payments pc WHERE pc.businessId = s.businessId AND pc.saleId = s.saleId),
+        0
+      ), MAX(COALESCE(s.grandTotalMinor, 0), 0))), 0) AS cashSalesMinor,
       COALESCE(SUM(CASE WHEN s.syncStatus IN ('PENDING', 'IN_PROGRESS', 'FAILED') THEN 1 ELSE 0 END), 0) AS pendingSyncCount,
       COALESCE(SUM(CASE WHEN s.saleStatus = 'ACCEPTED_BY_OWNER' AND s.syncStatus = 'SYNCED' THEN 1 ELSE 0 END), 0) AS syncedCount,
       COALESCE(SUM(CASE WHEN s.syncStatus = 'BLOCKED_DEBUG_PREVIEW' THEN 1 ELSE 0 END), 0) AS debugPreviewCount
     FROM sales s
-    LEFT JOIN (
-      SELECT
-        saleId,
-        COALESCE(SUM(CASE WHEN method = 'CASH' AND paymentStatus = 'COMPLETED_LOCAL' THEN MAX(amountDueMinor, 0) ELSE 0 END), 0) AS cashAmountMinor,
-        MIN(localPaymentReference) AS localPaymentReference
-      FROM payments
-      WHERE businessId = :businessId
-      GROUP BY saleId
-    ) p ON p.saleId = s.saleId
     WHERE s.businessId = :businessId
       AND s.saleStatus IN ('COMPLETED_LOCAL', 'PENDING_OWNER_SYNC', 'ACCEPTED_BY_OWNER', 'REJECTED_BY_OWNER')
       AND (:includeDebugPreview = 1 OR s.syncStatus != 'BLOCKED_DEBUG_PREVIEW')
@@ -357,8 +342,14 @@ interface SaleDao {
       )
       AND (
         :escapedQuery = ''
+        OR s.localReferenceLower LIKE LOWER(:escapedQuery) || '%' ESCAPE '\'
         OR LOWER(s.localReference) LIKE '%' || LOWER(:escapedQuery) || '%' ESCAPE '\'
-        OR LOWER(COALESCE(p.localPaymentReference, '')) LIKE '%' || LOWER(:escapedQuery) || '%' ESCAPE '\'
+        OR EXISTS (
+          SELECT 1 FROM payments pr
+          WHERE pr.businessId = s.businessId
+            AND pr.saleId = s.saleId
+            AND LOWER(pr.localPaymentReference) LIKE '%' || LOWER(:escapedQuery) || '%' ESCAPE '\'
+        )
         OR LOWER(s.cashierDisplayName) LIKE '%' || LOWER(:escapedQuery) || '%' ESCAPE '\'
         OR LOWER(s.cashierId) LIKE '%' || LOWER(:escapedQuery) || '%' ESCAPE '\'
       )
@@ -815,7 +806,7 @@ interface SaleDao {
     SELECT
       s.saleId AS saleId,
       s.localReference AS localReference,
-      p.localPaymentReference AS paymentReference,
+      (SELECT MIN(pr.localPaymentReference) FROM payments pr WHERE pr.businessId = s.businessId AND pr.saleId = s.saleId) AS paymentReference,
       s.businessId AS businessId,
       s.cashierId AS cashierId,
       s.cashierDisplayName AS cashierDisplayName,
@@ -823,29 +814,22 @@ interface SaleDao {
       s.currencyCode AS currencyCode,
       s.currencyFractionDigits AS currencyFractionDigits,
       s.grandTotalMinor AS grandTotalMinor,
-      p.paymentMethod AS paymentMethod,
-      COALESCE(si.itemCount, 0) AS itemCount,
+      (
+        SELECT CASE
+          WHEN COUNT(DISTINCT pf.method) = 1 THEN MIN(pf.method)
+          WHEN COUNT(DISTINCT pf.method) > 1 THEN 'MIXED'
+          ELSE NULL
+        END
+        FROM payments pf WHERE pf.businessId = s.businessId AND pf.saleId = s.saleId
+      ) AS paymentMethod,
+      COALESCE(
+        (SELECT SUM(si.quantity) FROM sale_items si WHERE si.businessId = s.businessId AND si.saleId = s.saleId),
+        0
+      ) AS itemCount,
       s.saleStatus AS saleStatus,
       s.syncStatus AS syncStatus,
       s.isProvisionalReference AS isProvisionalReference
     FROM sales s
-    LEFT JOIN (
-      SELECT
-        saleId,
-        MIN(method) AS paymentMethod,
-        MIN(localPaymentReference) AS localPaymentReference
-      FROM payments
-      WHERE businessId = :businessId
-      GROUP BY saleId
-    ) p ON p.saleId = s.saleId
-    LEFT JOIN (
-      SELECT
-        saleId,
-        COALESCE(SUM(quantity), 0) AS itemCount
-      FROM sale_items
-      WHERE businessId = :businessId
-      GROUP BY saleId
-    ) si ON si.saleId = s.saleId
     WHERE s.businessId = :businessId
       AND s.saleStatus IN ('COMPLETED_LOCAL', 'PENDING_OWNER_SYNC', 'ACCEPTED_BY_OWNER', 'REJECTED_BY_OWNER')
       AND (:includeDebugPreview = 1 OR s.syncStatus != 'BLOCKED_DEBUG_PREVIEW')
@@ -867,8 +851,14 @@ interface SaleDao {
       )
       AND (
         :escapedQuery = ''
+        OR s.localReferenceLower LIKE LOWER(:escapedQuery) || '%' ESCAPE '\'
         OR LOWER(s.localReference) LIKE '%' || LOWER(:escapedQuery) || '%' ESCAPE '\'
-        OR LOWER(COALESCE(p.localPaymentReference, '')) LIKE '%' || LOWER(:escapedQuery) || '%' ESCAPE '\'
+        OR EXISTS (
+          SELECT 1 FROM payments pr
+          WHERE pr.businessId = s.businessId
+            AND pr.saleId = s.saleId
+            AND LOWER(pr.localPaymentReference) LIKE '%' || LOWER(:escapedQuery) || '%' ESCAPE '\'
+        )
         OR LOWER(s.cashierDisplayName) LIKE '%' || LOWER(:escapedQuery) || '%' ESCAPE '\'
         OR LOWER(s.cashierId) LIKE '%' || LOWER(:escapedQuery) || '%' ESCAPE '\'
       )
@@ -949,17 +939,12 @@ interface SaleDao {
       MAX(s.currencyFractionDigits) AS currencyFractionDigits,
       COUNT(*) AS transactionCount,
       COALESCE(SUM(s.grandTotalMinor), 0) AS totalSalesMinor,
-      COALESCE(SUM(MIN(COALESCE(p.cashAmountMinor, 0), MAX(COALESCE(s.grandTotalMinor, 0), 0))), 0) AS cashSalesMinor
+      COALESCE(SUM(MIN(COALESCE(
+        (SELECT SUM(CASE WHEN pc.method = 'CASH' AND pc.paymentStatus = 'COMPLETED_LOCAL' THEN MAX(pc.amountDueMinor, 0) ELSE 0 END)
+         FROM payments pc WHERE pc.businessId = s.businessId AND pc.saleId = s.saleId),
+        0
+      ), MAX(COALESCE(s.grandTotalMinor, 0), 0))), 0) AS cashSalesMinor
     FROM sales s
-    LEFT JOIN (
-      SELECT
-        saleId,
-        COALESCE(SUM(CASE WHEN method = 'CASH' AND paymentStatus = 'COMPLETED_LOCAL' THEN MAX(amountDueMinor, 0) ELSE 0 END), 0) AS cashAmountMinor,
-        MIN(localPaymentReference) AS localPaymentReference
-      FROM payments
-      WHERE businessId = :businessId
-      GROUP BY saleId
-    ) p ON p.saleId = s.saleId
     WHERE s.businessId = :businessId
       AND s.saleStatus IN ('COMPLETED_LOCAL', 'PENDING_OWNER_SYNC', 'ACCEPTED_BY_OWNER', 'REJECTED_BY_OWNER')
       AND (:includeDebugPreview = 1 OR s.syncStatus != 'BLOCKED_DEBUG_PREVIEW')
@@ -976,8 +961,14 @@ interface SaleDao {
       )
       AND (
         :escapedQuery = ''
+        OR s.localReferenceLower LIKE LOWER(:escapedQuery) || '%' ESCAPE '\'
         OR LOWER(s.localReference) LIKE '%' || LOWER(:escapedQuery) || '%' ESCAPE '\'
-        OR LOWER(COALESCE(p.localPaymentReference, '')) LIKE '%' || LOWER(:escapedQuery) || '%' ESCAPE '\'
+        OR EXISTS (
+          SELECT 1 FROM payments pr
+          WHERE pr.businessId = s.businessId
+            AND pr.saleId = s.saleId
+            AND LOWER(pr.localPaymentReference) LIKE '%' || LOWER(:escapedQuery) || '%' ESCAPE '\'
+        )
         OR LOWER(s.cashierDisplayName) LIKE '%' || LOWER(:escapedQuery) || '%' ESCAPE '\'
         OR LOWER(s.cashierId) LIKE '%' || LOWER(:escapedQuery) || '%' ESCAPE '\'
       )
@@ -996,13 +987,73 @@ interface SaleDao {
 
   /**
    * Prunes ONLY obsolete, Owner-acknowledged `sync_outbox` metadata entries older than
-   * [cutoffEpochMs] while keeping at least [minRetainCount] newest synced metadata rows.
+   * [cutoffEpochMs] while keeping at least [minRetainCount] newest synced metadata rows per business.
+   * Uses a two-step retain-boundary lookup eliminating the quadratic correlated `NOT IN`.
    * NEVER deletes finalized `sales`, `sale_items`, `payments`, or any unsynced/failed/rejected/debug row.
    */
   @Query(
     """
-    DELETE FROM sync_outbox
+    SELECT DISTINCT businessId FROM sync_outbox
     WHERE (:businessId IS NULL OR businessId = :businessId)
+      AND entityType = 'SALE'
+      AND status = 'SYNCED'
+      AND ownerAckTimestampMs IS NOT NULL
+      AND updatedAtEpochMs < :cutoffEpochMs
+    """,
+  )
+  suspend fun findBusinessesWithPrunableOutbox(
+    cutoffEpochMs: Long,
+    businessId: String?,
+  ): List<String>
+
+  @Query(
+    """
+    SELECT updatedAtEpochMs, outboxId FROM sync_outbox
+    WHERE businessId = :businessId
+      AND entityType = 'SALE'
+      AND status = 'SYNCED'
+      AND ownerAckTimestampMs IS NOT NULL
+    ORDER BY updatedAtEpochMs DESC, outboxId DESC
+    LIMIT 1 OFFSET :retainOffset
+    """,
+  )
+  suspend fun getSyncedOutboxRetainBoundary(
+    businessId: String,
+    retainOffset: Int,
+  ): OutboxRetainBoundary?
+
+  @Query(
+    """
+    DELETE FROM sync_outbox
+    WHERE businessId = :businessId
+      AND entityType = 'SALE'
+      AND status = 'SYNCED'
+      AND ownerAckTimestampMs IS NOT NULL
+      AND updatedAtEpochMs < :cutoffEpochMs
+      AND (
+        updatedAtEpochMs < :boundaryUpdatedAtMs
+        OR (updatedAtEpochMs = :boundaryUpdatedAtMs AND outboxId < :boundaryOutboxId)
+      )
+      AND EXISTS (
+        SELECT 1 FROM sales s
+        WHERE s.businessId = sync_outbox.businessId
+          AND s.saleId = sync_outbox.entityId
+          AND s.syncStatus = 'SYNCED'
+          AND s.saleStatus = 'ACCEPTED_BY_OWNER'
+      )
+    """,
+  )
+  suspend fun deleteSyncedOutboxStrictlyBeforeBoundary(
+    businessId: String,
+    cutoffEpochMs: Long,
+    boundaryUpdatedAtMs: Long,
+    boundaryOutboxId: String,
+  ): Int
+
+  @Query(
+    """
+    DELETE FROM sync_outbox
+    WHERE businessId = :businessId
       AND entityType = 'SALE'
       AND status = 'SYNCED'
       AND ownerAckTimestampMs IS NOT NULL
@@ -1014,20 +1065,44 @@ interface SaleDao {
           AND s.syncStatus = 'SYNCED'
           AND s.saleStatus = 'ACCEPTED_BY_OWNER'
       )
-      AND outboxId NOT IN (
-        SELECT keep.outboxId FROM sync_outbox keep
-        WHERE keep.businessId = sync_outbox.businessId
-          AND keep.entityType = 'SALE'
-          AND keep.status = 'SYNCED'
-          AND keep.ownerAckTimestampMs IS NOT NULL
-        ORDER BY keep.updatedAtEpochMs DESC, keep.outboxId DESC
-        LIMIT :minRetainCount
-      )
     """,
   )
+  suspend fun deleteAllSyncedOutboxBefore(
+    businessId: String,
+    cutoffEpochMs: Long,
+  ): Int
+
+  @Transaction
   suspend fun pruneSyncedOutboxBefore(
     cutoffEpochMs: Long,
     minRetainCount: Int = 500,
     businessId: String? = null,
-  ): Int
+  ): Int {
+    val safeRetain = minRetainCount.coerceAtLeast(0)
+    val targets = if (businessId != null) {
+      listOf(businessId)
+    } else {
+      findBusinessesWithPrunableOutbox(cutoffEpochMs, null)
+    }
+    var deletedTotal = 0
+    for (biz in targets) {
+      if (safeRetain == 0) {
+        deletedTotal += deleteAllSyncedOutboxBefore(biz, cutoffEpochMs)
+      } else {
+        val boundary = getSyncedOutboxRetainBoundary(biz, safeRetain - 1) ?: continue
+        deletedTotal += deleteSyncedOutboxStrictlyBeforeBoundary(
+          businessId = biz,
+          cutoffEpochMs = cutoffEpochMs,
+          boundaryUpdatedAtMs = boundary.updatedAtEpochMs,
+          boundaryOutboxId = boundary.outboxId,
+        )
+      }
+    }
+    return deletedTotal
+  }
 }
+
+data class OutboxRetainBoundary(
+  val updatedAtEpochMs: Long,
+  val outboxId: String,
+)

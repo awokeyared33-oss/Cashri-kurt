@@ -93,6 +93,7 @@ fun ProfileScreen(
   onOpenReports: (() -> Unit)? = null,
   onOpenSystemHealth: (() -> Unit)? = null,
   onOpenQrOrdering: (() -> Unit)? = null,
+  onOpenOperations: (() -> Unit)? = null,
   pendingQrOrdersCount: Int = 0,
 ) {
   val session = uiState.activeSession
@@ -620,6 +621,17 @@ fun ProfileScreen(
               tone = KJStatusTone.NEUTRAL,
             )
           }
+        }
+
+        if (onOpenOperations != null) {
+          KJSecondaryButton(
+            text = "Business Operations (Refunds, Transfers, Audit)",
+            onClick = onOpenOperations,
+            leadingIcon = Icons.Rounded.VerifiedUser,
+            modifier = Modifier
+              .fillMaxWidth()
+              .testTag("profile_operations_hub_button"),
+          )
         }
 
         if (onOpenSystemHealth != null) {

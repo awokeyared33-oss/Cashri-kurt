@@ -98,7 +98,12 @@ object EncryptedBackupCrypto {
     require(iterations in BackupEnvelopeHeader.MIN_ITERATIONS..BackupEnvelopeHeader.MAX_ITERATIONS) {
       "KDF iteration count out of safe bounds."
     }
-    val normalizedManifest = manifest.copy(formatVersion = PortableBackupManifest.CHUNKED_AEAD_FORMAT_VERSION_V2)
+    val targetManifestVersion = if (manifest.formatVersion == PortableBackupManifest.MULTIDB_ZIP_FORMAT_VERSION_V3) {
+      PortableBackupManifest.MULTIDB_ZIP_FORMAT_VERSION_V3
+    } else {
+      PortableBackupManifest.CHUNKED_AEAD_FORMAT_VERSION_V2
+    }
+    val normalizedManifest = manifest.copy(formatVersion = targetManifestVersion)
     val manifestBytes = normalizedManifest.toJsonString().toByteArray(Charsets.UTF_8)
     require(manifestBytes.size <= MAX_MANIFEST_BYTES) { "Backup manifest exceeds safe limit." }
 
@@ -291,9 +296,11 @@ object EncryptedBackupCrypto {
               } catch (_: Exception) {
                 throw BackupFormatException("Backup manifest could not be parsed.")
               }
-              if (parsedManifest.formatVersion != PortableBackupManifest.CHUNKED_AEAD_FORMAT_VERSION_V2) {
+              if (parsedManifest.formatVersion != PortableBackupManifest.CHUNKED_AEAD_FORMAT_VERSION_V2 &&
+                parsedManifest.formatVersion != PortableBackupManifest.MULTIDB_ZIP_FORMAT_VERSION_V3
+              ) {
                 throw BackupFormatException(
-                  "Backup manifest format version (${parsedManifest.formatVersion}) does not match v2 envelope.",
+                  "Backup manifest format version (${parsedManifest.formatVersion}) does not match v2/v3 envelope.",
                 )
               }
               val declaredDbLen = pdis.readLong()

@@ -36,6 +36,10 @@ data class DatabaseMaintenanceReport(
   val deletedTempFiles: Int,
   val availableStorageBytes: Long,
   val deferredReason: String? = null,
+  val secondaryDbSizeBytes: Long = 0L,
+  val secondaryWalSizeBytes: Long = 0L,
+  val secondaryDbHealthy: Boolean = true,
+  val secondaryQuickCheckDetail: String? = null,
 ) {
   val wasDeferred: Boolean
     get() = deferredReason != null
@@ -65,6 +69,8 @@ class DatabaseMaintenanceManager(
   private val prefs: SharedPreferences? = null,
   private val clockMs: () -> Long = { System.currentTimeMillis() },
   private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
+  private val secondaryDbFile: File? = null,
+  private val secondaryDbProvider: (() -> SupportSQLiteDatabase)? = null,
 ) {
 
   /**
@@ -193,6 +199,24 @@ class DatabaseMaintenanceManager(
       }
     }
 
+    var secDbSize = secondaryDbFile?.takeIf { it.exists() }?.length() ?: 0L
+    var secWalSize = secondaryDbFile?.let { File(it.path + "-wal").takeIf { f -> f.exists() }?.length() } ?: 0L
+    var secHealthy = true
+    var secDetail: String? = null
+    val secDb = runCatching { secondaryDbProvider?.invoke() }.getOrNull()
+    if (secDb != null) {
+      runWalCheckpoint(secDb, checkpointMode)
+      runCatching { secDb.execSQL("PRAGMA optimize") }
+      val secCheck = DatabaseDurabilityHelper.runQuickCheck(secDb)
+      secHealthy = secCheck is IntegrityCheckResult.Healthy
+      secDetail = when (secCheck) {
+        IntegrityCheckResult.Healthy -> "ok"
+        is IntegrityCheckResult.Corrupted -> secCheck.detail
+      }
+      secDbSize = secondaryDbFile?.takeIf { it.exists() }?.length() ?: secDbSize
+      secWalSize = secondaryDbFile?.let { File(it.path + "-wal").takeIf { f -> f.exists() }?.length() } ?: secWalSize
+    }
+
     return DatabaseMaintenanceReport(
       executedAtEpochMs = now,
       dbSizeBytes = dbFile.takeIf { it.exists() }?.length() ?: 0L,
@@ -215,6 +239,10 @@ class DatabaseMaintenanceManager(
       deletedTempFiles = deletedTemps,
       availableStorageBytes = readFreeBytes(dbDir),
       deferredReason = null,
+      secondaryDbSizeBytes = secDbSize,
+      secondaryWalSizeBytes = secWalSize,
+      secondaryDbHealthy = secHealthy,
+      secondaryQuickCheckDetail = secDetail,
     )
   }
 

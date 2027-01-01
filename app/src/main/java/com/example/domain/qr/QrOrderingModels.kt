@@ -305,6 +305,7 @@ data class CustomerOrderItem(
   val cookingStyle: String = "",
   val specialNotes: String = "",
   val isTaxable: Boolean = true,
+  val weightGrams: Long? = null,
 )
 
 data class CustomerOrder(
@@ -340,6 +341,10 @@ data class CustomerOrder(
   val createdAtEpochMs: Long,
   val updatedAtEpochMs: Long,
   val items: List<CustomerOrderItem> = emptyList(),
+  val taxAmountMinor: Long = 0L,
+  val taxMode: String? = null,
+  val taxRateBasisPoints: Int = 0,
+  val taxLabel: String? = null,
 )
 
 data class QrOrderAuditEvent(

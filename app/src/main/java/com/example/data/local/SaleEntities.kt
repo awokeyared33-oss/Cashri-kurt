@@ -18,6 +18,9 @@ import androidx.room.PrimaryKey
     Index(value = ["businessId", "syncStatus"]),
     Index(value = ["businessId", "cashierId", "createdAtEpochMs"]),
     Index(value = ["businessId", "currencyCode", "createdAtEpochMs"]),
+    Index(value = ["businessId", "shiftId", "createdAtEpochMs"]),
+    Index(value = ["businessId", "customerId", "createdAtEpochMs"]),
+    Index(value = ["businessId", "localReferenceLower"]),
   ],
 )
 data class LocalSaleEntity(
@@ -46,6 +49,9 @@ data class LocalSaleEntity(
   val isProvisionalReference: Boolean,
   val receiptCreatedAtEpochMs: Long,
   val ownerReference: String? = null,
+  val shiftId: String? = null,
+  val customerId: String? = null,
+  val localReferenceLower: String? = null,
 )
 
 /**
@@ -84,6 +90,11 @@ data class LocalSaleItemEntity(
   val taxAllocationMinor: Long,
   val finalLineTotalMinor: Long,
   val isTaxable: Boolean,
+  val costPriceSnapshotMinor: Long? = null,
+  @androidx.room.ColumnInfo(defaultValue = "0")
+  val isWeightBased: Boolean = false,
+  val weightGrams: Long? = null,
+  val weightLabel: String? = null,
 )
 
 /**

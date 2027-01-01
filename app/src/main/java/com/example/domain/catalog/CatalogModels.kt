@@ -144,6 +144,9 @@ data class CatalogProduct(
   val isTaxable: Boolean = true,
   val modifierGroups: List<ProductModifierGroup> = emptyList(),
   val updatedAtEpochMs: Long? = null,
+  val costPriceMinor: Long? = null,
+  val isWeightBased: Boolean = false,
+  val unit: String = "PIECE",
 ) {
   val formattedPrice: String
     get() = MoneyFormatter.formatMinorUnits(unitPriceMinor)

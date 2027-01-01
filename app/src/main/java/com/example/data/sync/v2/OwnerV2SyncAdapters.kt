@@ -1642,6 +1642,11 @@ class LanV2OwnerSyncTransport(
       }
       val unitPriceMinor = LanV2SecureChannel.wireDoubleToMinorUnitsOrNull(p.price, fractionDigits)
         ?: return CatalogSyncResult.Failed("Invalid price received from Owner for product $cleanId.")
+      val costPriceMinor = if (p.costPrice.isFinite() && p.costPrice > 0.0) {
+        LanV2SecureChannel.wireDoubleToMinorUnitsOrNull(p.costPrice, fractionDigits)
+      } else {
+        null
+      }
       val name = p.nameEnglish.trim().ifBlank { p.nameAmharic.trim() }.ifBlank { cleanId }
       val catId = p.categoryId.trim()
       val catName = categoryNameById[catId] ?: catId.ifBlank { "General" }
@@ -1664,6 +1669,9 @@ class LanV2OwnerSyncTransport(
           stockQuantity = stockInt,
           isTaxable = isProductTaxable,
           updatedAtEpochMs = p.updatedAtEpochMs,
+          costPriceMinor = costPriceMinor,
+          isWeightBased = p.isWeightBased,
+          unit = p.unit.trim().ifBlank { "PIECE" },
         ),
       )
 
@@ -1839,9 +1847,33 @@ class LanV2OwnerSyncTransport(
     val cashAmount = if (ownerWireMethod == "cash") total else 0.0
     val creditAmount = if (ownerWireMethod == "credit") total else 0.0
 
+    var totalCostMinor = 0L
     val wireItems = payload.items.map { item ->
       val unitPrice = LanV2SecureChannel.minorUnitsToWireDouble(item.unitPriceSnapshotMinor, fd)
       val lineTotal = LanV2SecureChannel.minorUnitsToWireDouble(item.finalLineTotalMinor, fd)
+      val itemCostMinor = item.costPriceSnapshotMinor?.takeIf { it >= 0L }
+      val costPrice = if (itemCostMinor != null) {
+        val lineCostMinor = if (item.isWeightBased && item.weightGrams != null && item.weightGrams > 0L) {
+          com.example.domain.finance.FinancialEngine.multiplyDivideRounded(
+            value = itemCostMinor,
+            multiplier = item.weightGrams,
+            divisor = 1000L,
+            roundingMode = com.example.domain.finance.FinancialRoundingMode.HALF_UP,
+          )
+        } else {
+          runCatching { Math.multiplyExact(itemCostMinor, item.quantity.toLong()) }.getOrDefault(0L)
+        }
+        totalCostMinor = runCatching { Math.addExact(totalCostMinor, lineCostMinor) }.getOrDefault(totalCostMinor)
+        LanV2SecureChannel.minorUnitsToWireDouble(itemCostMinor, fd)
+      } else {
+        0.0
+      }
+      val isWeight = item.isWeightBased
+      val weightKg = if (isWeight && item.weightGrams != null && item.weightGrams > 0L) {
+        BigDecimal.valueOf(item.weightGrams, 3).toDouble()
+      } else {
+        0.0
+      }
       val resolvedCategoryId = categoryIdByProductId[item.productId]?.takeIf { it.isNotBlank() }
         ?: item.categoryNameSnapshot
       SyncCartItemWireDto(
@@ -1851,17 +1883,18 @@ class LanV2OwnerSyncTransport(
         productNameEnglish = item.productNameSnapshot,
         productCategoryId = resolvedCategoryId,
         unitPrice = unitPrice,
-        costPrice = 0.0,
-        unit = "PIECE",
-        isWeightBased = false,
+        costPrice = costPrice,
+        unit = if (isWeight) "KG" else "PIECE",
+        isWeightBased = isWeight,
         quantity = item.quantity,
-        weightKg = 0.0,
+        weightKg = weightKg,
         servingLabel = item.configurationSummary,
         cookingStyle = "",
         customPriceMultiplier = 1.0,
         totalPrice = lineTotal,
       )
     }
+    val totalCost = LanV2SecureChannel.minorUnitsToWireDouble(totalCostMinor, fd)
 
     val expectedTaxRate = payload.taxRateBasisPoints?.let { bps ->
       BigDecimal.valueOf(bps.toLong(), 4).toDouble()
@@ -1883,7 +1916,7 @@ class LanV2OwnerSyncTransport(
         subtotal = subtotal,
         tax = tax,
         total = total,
-        totalCost = 0.0,
+        totalCost = totalCost,
         paymentMethod = ownerWireMethod,
         amountTendered = tendered,
         changeDue = changeDue,

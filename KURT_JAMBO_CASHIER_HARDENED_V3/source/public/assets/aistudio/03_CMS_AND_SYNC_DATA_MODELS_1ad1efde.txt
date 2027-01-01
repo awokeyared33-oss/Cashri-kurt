@@ -1,0 +1,440 @@
+// VERBATIM EXCERPT FROM: app/src/main/java/com/example/sync/SyncPayloadModels.kt
+// Package: com.example.sync
+//
+// NOTE: `SyncContractV2Models.kt` is NOT wired to the live LAN v2 endpoints.
+// Use ONLY the Moshi DTOs below for LAN v2 & Customer Menu CMS compatibility.
+// Copy/adapt into the Cashier workspace.
+
+package com.example.sync
+
+import com.squareup.moshi.JsonClass
+
+// ---- Lines 124-131: CategorySyncDto ----
+
+@JsonClass(generateAdapter = true)
+data class CategorySyncDto(
+  val id: String,
+  val amharicName: String,
+  val englishName: String,
+  val emojiIcon: String,
+  val displayOrder: Int
+)
+
+// ---- Lines 34-61: ProductSyncDto (fields) ----
+
+@JsonClass(generateAdapter = true)
+data class ProductSyncDto(
+  val id: String,
+  val nameAmharic: String,
+  val nameEnglish: String,
+  val categoryId: String,
+  val price: Double,
+  val unit: String,
+  val isWeightBased: Boolean,
+  val stockQty: Double,
+  val sku: String,
+  val emojiIcon: String,
+  val badge: String? = null,
+  val requiresCrateReturn: Boolean = false,
+  val customUnitName: String? = null,
+  val packagingUnitName: String? = null,
+  val packagingFactor: Double = 0.0,
+  val imageId: String? = null,
+  val imageMimeType: String? = null,
+  val imageSizeBytes: Long? = null,
+  val imageSha256: String? = null,
+  val imageVersion: Long = 0L,
+  val imageUpdatedAtMs: Long = 0L,
+  val imageRemoved: Boolean = false,
+  val isAvailable: Boolean = true,
+  val isActive: Boolean = true,
+  val updatedAtEpochMs: Long = 0L
+)
+
+// ---- Lines 196-227: CatalogSyncResponse ----
+
+@JsonClass(generateAdapter = true)
+data class CatalogSyncResponse(
+  val businessId: String,
+  val businessNameEnglish: String,
+  val businessNameAmharic: String,
+  val branch: String,
+  val taxRate: Double,
+  val currencyCode: String,
+  val currencySymbol: String,
+  val serverPublicKey: String = "",
+  val products: List<ProductSyncDto>,
+  val categories: List<CategorySyncDto>,
+  val timestamp: Long,
+  val currencyFractionDigits: Int = SyncContractV2Constants.CURRENCY_FRACTION_DIGITS,
+  val taxPolicy: ContractV2TaxPolicyDto = ContractV2TaxPolicyDto(),
+  val discountPolicy: ContractV2DiscountPolicyDto = ContractV2DiscountPolicyDto(),
+  val roundingMode: String = AuthoritativeFinancialPolicy.ROUNDING_HALF_UP,
+  val taxMode: String = "UNCONFIGURED",
+  val taxRateBasisPoints: Int = 0,
+  val taxCalculationMode: String = AuthoritativeFinancialPolicy.CALCULATION_EXCLUSIVE,
+  val financialConfigComplete: Boolean = false,
+  val catalogVersion: Long = 0L,
+  val productsVersion: Long = 0L,
+  val categoriesVersion: Long = 0L,
+  val imagesVersion: Long = 0L,
+  val settingsVersion: Long = 0L,
+  val deletedProductIds: List<String> = emptyList(),
+  val upToDate: Boolean = false,
+  val tablesVersion: Long = 0L,
+  val tables: List<SmartBusinessTableSyncDto> = emptyList(),
+  val tableSecretsIncluded: Boolean = false
+)
+
+// ---- Lines 311-361: Registration & Handshake DTOs ----
+
+@JsonClass(generateAdapter = true)
+data class DeviceRegistrationRequest(
+  val deviceId: String,
+  val deviceName: String,
+  val cashierName: String,
+  val pin: String,
+  val businessId: String = "",
+  val publicKey: String = "",
+  val signature: String = "",
+  val pairingNonce: String = ""
+)
+
+@JsonClass(generateAdapter = true)
+data class DeviceRegistrationResponse(
+  val status: String, // APPROVED, PENDING_APPROVAL, REJECTED
+  val authToken: String,
+  val businessName: String,
+  val businessId: String = "",
+  val serverPublicKey: String = "",
+  val message: String
+)
+
+@JsonClass(generateAdapter = true)
+data class AuthChallengeResponse(
+  val nonce: String,
+  val serverTimestamp: Long,
+  val serverPublicKey: String,
+  val businessId: String,
+  val businessName: String,
+  val serverSignature: String = "",
+  val serverEphemeralPublicKey: String = ""
+)
+
+@JsonClass(generateAdapter = true)
+data class AuthChallengeVerifyRequest(
+  val deviceId: String,
+  val businessId: String,
+  val nonce: String,
+  val signature: String,
+  val publicKey: String = ""
+)
+
+@JsonClass(generateAdapter = true)
+data class AuthChallengeVerifyResponse(
+  val authorized: Boolean,
+  val authToken: String = "",
+  val message: String,
+  val serverTimestamp: Long = 0L,
+  val sessionExpiresAtMs: Long = 0L,
+  val clockOffsetMs: Long = 0L
+)
+
+// ---- Lines 379-428: Encrypted Frame Envelopes & Catalog Request ----
+
+@JsonClass(generateAdapter = true)
+data class SecureFrameEnvelope(
+  val protocolVersion: Int,
+  val sessionId: String,
+  val deviceId: String,
+  val businessId: String,
+  val endpoint: String,
+  val seq: Long,
+  val frameNonce: String,
+  val ciphertextB64: String
+)
+
+@JsonClass(generateAdapter = true)
+data class EncryptedRegisterEnvelope(
+  val protocolVersion: Int,
+  val challengeNonce: String,
+  val deviceId: String,
+  val businessId: String,
+  val clientPublicKey: String,
+  val clientEphemeralPublicKey: String,
+  val clientSignature: String,
+  val frameNonce: String,
+  val ciphertextB64: String
+)
+
+@JsonClass(generateAdapter = true)
+data class EncryptedHandshakeCompleteRequest(
+  val protocolVersion: Int,
+  val challengeNonce: String,
+  val deviceId: String,
+  val businessId: String,
+  val clientPublicKey: String,
+  val clientEphemeralPublicKey: String,
+  val clientSignature: String,
+  val clientTimestamp: Long
+)
+
+@JsonClass(generateAdapter = true)
+data class CatalogSyncRequestDto(
+  val deviceId: String,
+  val businessId: String,
+  val clientTimestamp: Long = 0L,
+  val timestamp: Long = 0L,
+  val sinceCatalogVersion: Long = 0L,
+  val includeUnchanged: Boolean = true,
+  val sinceTablesVersion: Long = 0L,
+  val includeQrSecrets: Boolean = false
+) {
+  fun effectiveTimestamp(): Long = if (clientTimestamp > 0L) clientTimestamp else timestamp
+}
+
+// ---- Lines 455-544: Session Refresh, Sync State & Product Image Chunks ----
+
+@JsonClass(generateAdapter = true)
+data class SessionRefreshRequestDto(
+  val deviceId: String,
+  val businessId: String,
+  val clientTimestamp: Long,
+  val oldSessionId: String = "",
+  val refreshNonce: String = "",
+  val clientEphemeralPublicKey: String = "",
+  val clientSignature: String = ""
+)
+
+@JsonClass(generateAdapter = true)
+data class SessionRefreshResponseDto(
+  val authorized: Boolean,
+  val authToken: String = "",
+  val message: String,
+  val serverTimestamp: Long = 0L,
+  val sessionExpiresAtMs: Long = 0L,
+  val clockOffsetMs: Long = 0L,
+  val refreshNonce: String = "",
+  val serverNonce: String = "",
+  val serverEphemeralPublicKey: String = "",
+  val serverSignature: String = ""
+)
+
+@JsonClass(generateAdapter = true)
+data class SyncStateRequestDto(
+  val deviceId: String,
+  val businessId: String,
+  val clientTimestamp: Long,
+  val lastKnownCatalogVersion: Long = 0L,
+  val lastKnownProductsVersion: Long = 0L,
+  val lastKnownCategoriesVersion: Long = 0L,
+  val lastKnownImagesVersion: Long = 0L,
+  val lastKnownSettingsVersion: Long = 0L,
+  val lastKnownTablesVersion: Long = 0L,
+  val lastKnownMenuCmsVersion: Long = 0L
+)
+
+@JsonClass(generateAdapter = true)
+data class SyncStateResponseDto(
+  val businessId: String,
+  val serverTimestamp: Long,
+  val catalogVersion: Long,
+  val productsVersion: Long,
+  val categoriesVersion: Long,
+  val imagesVersion: Long,
+  val settingsVersion: Long,
+  val hasCatalogChanges: Boolean,
+  val hasProductChanges: Boolean,
+  val hasCategoryChanges: Boolean,
+  val hasImageChanges: Boolean,
+  val hasSettingsChanges: Boolean,
+  val deletedProductIds: List<String> = emptyList(),
+  val recoveryInProgress: Boolean = false,
+  val sessionExpiresAtMs: Long = 0L,
+  val refreshRecommended: Boolean = false,
+  val tablesVersion: Long = 0L,
+  val hasTableChanges: Boolean = false,
+  val menuCmsVersion: Long = 0L,
+  val hasMenuCmsChanges: Boolean = false
+)
+
+@JsonClass(generateAdapter = true)
+data class ProductImageChunkRequestDto(
+  val deviceId: String,
+  val businessId: String,
+  val clientTimestamp: Long,
+  val productId: String,
+  val imageId: String = "",
+  val offsetBytes: Long = 0L,
+  val maxChunkBytes: Int = ProductImageStore.DEFAULT_CHUNK_BYTES
+)
+
+@JsonClass(generateAdapter = true)
+data class ProductImageChunkResponseDto(
+  val businessId: String,
+  val productId: String,
+  val imageId: String,
+  val mimeType: String,
+  val totalSizeBytes: Long,
+  val sha256: String,
+  val version: Long,
+  val offsetBytes: Long,
+  val chunkSizeBytes: Int,
+  val hasMore: Boolean,
+  val nextOffsetBytes: Long,
+  val dataB64: String,
+  val serverTimestamp: Long
+)
+
+// ---- Lines 698-849: Customer Menu CMS Sync Models (strictly public-safe: no QR secrets, PINs, TIN, or cost prices) ----
+
+@JsonClass(generateAdapter = true)
+data class SmartBusinessMenuConfigSyncDto(
+  val businessId: String,
+  val restaurantNameEnglish: String,
+  val restaurantNameAmharic: String,
+  val restaurantSubtitleEnglish: String,
+  val restaurantSubtitleAmharic: String,
+  val welcomeHeadlineAmharic: String,
+  val welcomeHeadlineEnglish: String,
+  val welcomeDescriptionAmharic: String,
+  val welcomeDescriptionEnglish: String,
+  val contactPhone: String = "",
+  val contactAddress: String = "",
+  val contactHours: String = "",
+  val contactEmail: String = "",
+  val contactSocial: String = "",
+  val logoAssetKey: String = "",
+  val logoImageId: String = "",
+  val logoImageVersion: Long = 0L,
+  val logoSha256: String = "",
+  val coverAssetKey: String = "",
+  val coverImageId: String = "",
+  val coverImageVersion: Long = 0L,
+  val coverSha256: String = "",
+  val defaultLanguage: String = "AM",
+  val secondaryLanguage: String = "EN",
+  val showBanners: Boolean = true,
+  val showPrices: Boolean = true,
+  val showIngredients: Boolean = true,
+  val showAllergens: Boolean = true,
+  val showPrepTime: Boolean = true,
+  val showCalories: Boolean = false,
+  val showFeaturedSection: Boolean = true,
+  val orderingInstructionsAmharic: String = "",
+  val orderingInstructionsEnglish: String = "",
+  val currencySymbol: String = "ብር",
+  val contentVersion: Long = 1L,
+  val updatedAtMs: Long = 0L
+)
+
+@JsonClass(generateAdapter = true)
+data class SmartBusinessBannerSyncDto(
+  val bannerId: String,
+  val businessId: String,
+  val headlineAmharic: String,
+  val headlineEnglish: String,
+  val subtitleAmharic: String,
+  val subtitleEnglish: String,
+  val buttonTextAmharic: String,
+  val buttonTextEnglish: String,
+  val targetCategoryId: String = "",
+  val assetKey: String = "",
+  val imageId: String = "",
+  val imageVersion: Long = 0L,
+  val imageSha256: String = "",
+  val isEnabled: Boolean = true,
+  val displayOrder: Int = 0,
+  val updatedAtMs: Long = 0L
+)
+
+@JsonClass(generateAdapter = true)
+data class SmartBusinessCategorySyncDto(
+  val categoryId: String,
+  val businessId: String,
+  val nameAmharic: String,
+  val nameEnglish: String,
+  val iconEmoji: String = "🍽️",
+  val displayOrder: Int = 0,
+  val isVisible: Boolean = true,
+  val isBuiltIn: Boolean = false,
+  val updatedAtMs: Long = 0L
+)
+
+@JsonClass(generateAdapter = true)
+data class SmartBusinessMenuItemMetaSyncDto(
+  val productId: String,
+  val businessId: String,
+  val descriptionEnglish: String = "",
+  val descriptionAmharic: String = "",
+  val ingredients: String = "",
+  val allergens: String = "",
+  val caloriesKcal: Int? = null,
+  val proteinGrams: Double? = null,
+  val carbsGrams: Double? = null,
+  val fatGrams: Double? = null,
+  val nutritionNotes: String = "",
+  val prepTimeMinutes: Int = 0,
+  val prepNotes: String = "",
+  val servingSizeLabel: String = "",
+  val isAvailableOnDigitalMenu: Boolean = true,
+  val isFeatured: Boolean = false,
+  val isPopular: Boolean = false,
+  val ratingScore: Double? = null,
+  val customCategoryId: String = "",
+  val currencyOverride: String = "",
+  val displayOrder: Int = 0,
+  val status: String = "ACTIVE",
+  val imageId: String = "",
+  val imageVersion: Long = 0L,
+  val updatedAtMs: Long = 0L
+)
+
+@JsonClass(generateAdapter = true)
+data class SmartBusinessMenuCmsSyncRequestDto(
+  val deviceId: String,
+  val businessId: String,
+  val clientTimestamp: Long,
+  val sinceMenuCmsVersion: Long = 0L,
+  val includeUnchanged: Boolean = true
+)
+
+@JsonClass(generateAdapter = true)
+data class SmartBusinessMenuCmsSyncResponseDto(
+  val businessId: String,
+  val serverTimestamp: Long,
+  val menuCmsVersion: Long,
+  val upToDate: Boolean = false,
+  val config: SmartBusinessMenuConfigSyncDto? = null,
+  val banners: List<SmartBusinessBannerSyncDto> = emptyList(),
+  val categories: List<SmartBusinessCategorySyncDto> = emptyList(),
+  val itemDetails: List<SmartBusinessMenuItemMetaSyncDto> = emptyList()
+)
+
+@JsonClass(generateAdapter = true)
+data class SmartBusinessAssetChunkRequestDto(
+  val deviceId: String,
+  val businessId: String,
+  val clientTimestamp: Long,
+  val assetKey: String,
+  val imageId: String = "",
+  val offsetBytes: Long = 0L,
+  val maxChunkBytes: Int = ProductImageStore.DEFAULT_CHUNK_BYTES
+)
+
+@JsonClass(generateAdapter = true)
+data class SmartBusinessAssetChunkResponseDto(
+  val businessId: String,
+  val assetKey: String,
+  val imageId: String,
+  val mimeType: String,
+  val totalSizeBytes: Long,
+  val sha256: String,
+  val version: Long,
+  val offsetBytes: Long,
+  val chunkSizeBytes: Int,
+  val hasMore: Boolean,
+  val nextOffsetBytes: Long,
+  val dataB64: String,
+  val serverTimestamp: Long
+)

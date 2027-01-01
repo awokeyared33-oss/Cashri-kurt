@@ -431,6 +431,23 @@ fun TransactionHistoryScreen(
                 )
               }
             }
+          } else if (state.isDisplayCapped) {
+            item(key = "history_display_capped") {
+              Surface(
+                color = KJColors.WarningContainer,
+                shape = RoundedCornerShape(KJCornerRadius.Small),
+                modifier = Modifier
+                  .fillMaxWidth()
+                  .padding(horizontal = KJSpacing.Lg, vertical = KJSpacing.Sm)
+                  .testTag("history_display_capped_banner"),
+              ) {
+                Text(
+                  text = stringResource(R.string.history_display_capped_notice),
+                  style = MaterialTheme.typography.bodySmall.copy(color = KJColors.DeepNavy),
+                  modifier = Modifier.padding(KJSpacing.Md),
+                )
+              }
+            }
           }
         }
       }

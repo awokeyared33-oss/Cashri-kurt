@@ -311,14 +311,26 @@ class RoomReportingRepository(
     val boundedLimit = limit.coerceIn(1, ReportingRepository.MAX_PAGE_SIZE)
     val safeOffset = offset.coerceAtLeast(0)
     val currencyRes = resolveCurrency(cleanBiz, dateRange)
-    val rows = reportingDao.getShiftPerformancePage(
-      businessId = cleanBiz,
-      currencyCode = currencyRes.primary.code,
-      startEpochMs = dateRange.startEpochMsInclusive,
-      endEpochMsExclusive = dateRange.endEpochMsExclusive,
-      limit = boundedLimit + 1,
-      offset = safeOffset,
-    )
+    val rows = if (safeOffset == 0) {
+      reportingDao.getShiftPerformanceKeysetPage(
+        businessId = cleanBiz,
+        currencyCode = currencyRes.primary.code,
+        startEpochMs = dateRange.startEpochMsInclusive,
+        endEpochMsExclusive = dateRange.endEpochMsExclusive,
+        beforeStartedAtEpochMs = null,
+        beforeShiftId = "",
+        limit = boundedLimit + 1,
+      )
+    } else {
+      reportingDao.getShiftPerformancePage(
+        businessId = cleanBiz,
+        currencyCode = currencyRes.primary.code,
+        startEpochMs = dateRange.startEpochMsInclusive,
+        endEpochMsExclusive = dateRange.endEpochMsExclusive,
+        limit = boundedLimit + 1,
+        offset = safeOffset,
+      )
+    }
     val hasMore = rows.size > boundedLimit
     val visible = if (hasMore) rows.take(boundedLimit) else rows
     ShiftPerformancePage(

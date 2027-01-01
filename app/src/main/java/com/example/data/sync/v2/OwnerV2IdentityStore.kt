@@ -782,3 +782,121 @@ class KeystoreOwnerV2IdentityStore internal constructor(
     }
   }
 }
+
+/**
+ * Room-backed pending sequence adapter wrapping the encrypted [OwnerV2IdentityStore].
+ * - Keeps EC P-256 keys, Owner public key pinning, and pairing metadata inside Android Keystore.
+ * - Moves unbounded `pendingSaleSequences` into the indexed Room table `owner_v2_pending_sequences`
+ *   so encrypted SharedPreferences never hit payload bloat during multi-year offline backlogs.
+ * - Performs a one-time idempotent migration preserving every reserved sequence number.
+ */
+class RoomBackedOwnerV2IdentityStore(
+  private val delegate: OwnerV2IdentityStore,
+  private val syncMetadataDao: com.example.data.local.SyncMetadataDao,
+) : OwnerV2IdentityStore by delegate {
+
+  @Volatile
+  private var migratedBusinesses = HashSet<String>()
+
+  private fun businessKey(config: OwnerV2ConnectionConfig): String =
+    config.businessId.trim().ifBlank { "_default_" }
+
+  private fun ensureMigrated(config: OwnerV2ConnectionConfig) {
+    val biz = businessKey(config)
+    if (biz in migratedBusinesses) return
+    synchronized(this) {
+      if (biz in migratedBusinesses) return
+      if (config.pendingSaleSequences.isNotEmpty()) {
+        val now = System.currentTimeMillis()
+        runCatching {
+          kotlinx.coroutines.runBlocking(kotlinx.coroutines.Dispatchers.IO) {
+            for ((txId, seq) in config.pendingSaleSequences) {
+              if (txId.isNotBlank() && seq >= 1L) {
+                syncMetadataDao.upsertPendingSequence(
+                  com.example.data.local.OwnerV2PendingSequenceEntity(
+                    businessId = biz,
+                    clientTransactionId = txId.trim(),
+                    sequenceNumber = seq,
+                    createdAtEpochMs = now,
+                  ),
+                )
+              }
+            }
+          }
+        }
+      }
+      migratedBusinesses.add(biz)
+    }
+  }
+
+  override fun loadConfig(): OwnerV2ConnectionConfig {
+    val base = delegate.loadConfig()
+    ensureMigrated(base)
+    val biz = businessKey(base)
+    val roomMap = runCatching {
+      kotlinx.coroutines.runBlocking(kotlinx.coroutines.Dispatchers.IO) {
+        syncMetadataDao.getAllPendingSequences(biz)
+          .associate { it.clientTransactionId to it.sequenceNumber }
+      }
+    }.getOrNull() ?: return base
+    if (roomMap.isEmpty() && base.pendingSaleSequences.isEmpty()) return base
+    val merged = LinkedHashMap<String, Long>(base.pendingSaleSequences)
+    merged.putAll(roomMap)
+    return base.copy(pendingSaleSequences = merged)
+  }
+
+  override fun reserveSequenceForSales(saleIds: List<String>): Map<String, Long> {
+    if (saleIds.isEmpty()) return emptyMap()
+    val assigned = delegate.reserveSequenceForSales(saleIds)
+    if (assigned.isNotEmpty()) {
+      val cfg = delegate.loadConfig()
+      val biz = businessKey(cfg)
+      val now = System.currentTimeMillis()
+      runCatching {
+        kotlinx.coroutines.runBlocking(kotlinx.coroutines.Dispatchers.IO) {
+          for ((txId, seq) in assigned) {
+            syncMetadataDao.upsertPendingSequence(
+              com.example.data.local.OwnerV2PendingSequenceEntity(
+                businessId = biz,
+                clientTransactionId = txId,
+                sequenceNumber = seq,
+                createdAtEpochMs = now,
+              ),
+            )
+          }
+        }
+      }
+    }
+    return assigned
+  }
+
+  override fun releaseSequenceForSales(saleIds: Collection<String>) {
+    if (saleIds.isEmpty()) return
+    val cfg = delegate.loadConfig()
+    val biz = businessKey(cfg)
+    delegate.releaseSequenceForSales(saleIds)
+    runCatching {
+      kotlinx.coroutines.runBlocking(kotlinx.coroutines.Dispatchers.IO) {
+        for (raw in saleIds) {
+          val clean = raw.trim()
+          if (clean.isNotEmpty()) {
+            syncMetadataDao.deletePendingSequence(biz, clean)
+          }
+        }
+      }
+    }
+  }
+
+  override fun clearPairing() {
+    val biz = runCatching { businessKey(delegate.loadConfig()) }.getOrNull()
+    delegate.clearPairing()
+    if (!biz.isNullOrBlank()) {
+      runCatching {
+        kotlinx.coroutines.runBlocking(kotlinx.coroutines.Dispatchers.IO) {
+          syncMetadataDao.clearPendingSequences(biz)
+        }
+      }
+    }
+  }
+}
+

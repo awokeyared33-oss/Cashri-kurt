@@ -1,7 +1,11 @@
 package com.example.data.qr
 
 import com.example.data.local.CatalogDao
+import com.example.data.local.InventoryMovementDao
+import com.example.data.local.InventoryMovementEntity
+import com.example.data.local.InventoryMovementType
 import com.example.data.local.SaleDao
+import com.example.data.local.SecurityAuditLogger
 import com.example.data.payment.SaleFinalizerRepository
 import com.example.data.security.FinancialConfigStorage
 import com.example.data.security.PinHashVerifier
@@ -41,6 +45,10 @@ import com.example.domain.qr.PublicMenuBundle
 import com.example.domain.qr.PublicMenuCategoryDto
 import com.example.domain.qr.QrMenuBanner
 import com.example.domain.qr.QrMenuCmsSnapshot
+import com.example.data.local.PhoneNormalizer
+import com.example.domain.finance.FinancialCalculationResult
+import com.example.domain.finance.FinancialEngine
+import com.example.domain.finance.FinancialLineInput
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
@@ -49,8 +57,9 @@ import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import java.math.BigDecimal
+import java.math.RoundingMode
 import java.util.UUID
-import kotlin.math.roundToLong
 
 sealed class QrRepoResult<out T> {
   data class Success<T>(val value: T, val httpStatus: Int = 200) : QrRepoResult<T>()
@@ -105,6 +114,8 @@ class QrOrderingRepository(
   private val clockMs: () -> Long = { System.currentTimeMillis() },
   private val onSaleSettled: (() -> Unit)? = null,
   private val menuCmsStore: QrMenuCmsStore? = null,
+  private val inventoryMovementDao: InventoryMovementDao? = null,
+  private val auditLogger: SecurityAuditLogger? = null,
 ) {
   private val settlementMutex = Mutex()
 
@@ -148,6 +159,9 @@ class QrOrderingRepository(
     val expected = tokenStorage.getStaffToken(businessId.trim()) ?: return false
     return QrCryptoHelper.constantTimeEquals(expected, providedToken.trim())
   }
+
+  internal fun getStaffTokenForBusiness(businessId: String): String? =
+    tokenStorage.getStaffToken(businessId.trim())
 
   suspend fun buildBeacon(
     businessId: String,
@@ -770,7 +784,7 @@ class QrOrderingRepository(
     val cms = if (roomCms == null) menuCmsStore?.load(cleanBiz) else null
 
     val dbCategories = runCatching { catalogDao.observeCategories(cleanBiz).first() }.getOrDefault(emptyList())
-    val products = catalogDao.getAllActiveProducts(cleanBiz)
+    val products = catalogDao.getAllActiveProductsBatched(cleanBiz)
     val effectiveCurrency = resolveCurrencyConfig(cleanBiz)
     val fractionDigits = effectiveCurrency.fractionDigits
     val divisor = pow10(fractionDigits).toDouble()
@@ -1064,6 +1078,7 @@ class QrOrderingRepository(
     val now = clockMs()
     val cleanName = QrCryptoHelper.sanitizeCustomerText(req.customerName, 60)
     val cleanPhone = QrCryptoHelper.sanitizePhone(req.customerPhone)
+    val normalizedPhone = PhoneNormalizer.normalize(cleanPhone)
 
     // Attempt returning session by opaque token hash first
     val existingToken = req.existingSessionToken?.trim().orEmpty()
@@ -1074,11 +1089,13 @@ class QrOrderingRepository(
         val count = qrDao.countOrdersByCustomer(cleanBiz, existing.customerId)
         val refreshedName = cleanName.ifBlank { existing.customerName }
         val refreshedPhone = cleanPhone.ifBlank { existing.customerPhone }
+        val refreshedNormalized = PhoneNormalizer.normalize(refreshedPhone)
         val newExpires = now + QrOrderingContract.CUSTOMER_SESSION_TTL_MS
         qrDao.upsertCustomerSession(
           existing.copy(
             customerName = refreshedName,
             customerPhone = refreshedPhone,
+            customerPhoneNormalized = refreshedNormalized,
             lastTableId = req.tableId.trim(),
             previousOrderCount = count,
             expiresAtEpochMs = newExpires,
@@ -1100,8 +1117,11 @@ class QrOrderingRepository(
       }
     }
 
-    // Check returning customer by phone number (scoped strictly to this business)
-    val byPhone = if (cleanPhone.length >= 7) {
+    // Check returning customer by normalized phone number (scoped strictly to this business)
+    val byPhone = if (normalizedPhone.length >= 7) {
+      qrDao.findLatestCustomerSessionByNormalizedPhone(cleanBiz, normalizedPhone)
+        ?: qrDao.findLatestCustomerSessionByPhone(cleanBiz, cleanPhone)
+    } else if (cleanPhone.length >= 7) {
       qrDao.findLatestCustomerSessionByPhone(cleanBiz, cleanPhone)
     } else {
       null
@@ -1125,6 +1145,7 @@ class QrOrderingRepository(
       createdAtEpochMs = now,
       expiresAtEpochMs = expiresAt,
       lastActiveAtEpochMs = now,
+      customerPhoneNormalized = normalizedPhone,
     )
     qrDao.upsertCustomerSession(entity)
     QrRepoResult.Success(
@@ -1184,10 +1205,15 @@ class QrOrderingRepository(
       }
 
       // Build authoritative line snapshots strictly from local CatalogDao (NEVER trust client prices!)
+      val storedFin = financialConfigStorage?.load(cleanBiz)
+      val currencyCfg = storedFin?.currencyConfig ?: CurrencyConfig.ETB
+      val taxCfg = storedFin?.toTaxConfiguration() ?: TaxConfiguration.ZeroTax
+      val rounding = storedFin?.roundingMode ?: FinancialRoundingMode.HALF_UP
+
       val orderId = "qro_${UUID.randomUUID().toString().replace("-", "").take(14)}"
       val itemEntities = ArrayList<QrCustomerOrderItemEntity>(req.items.size)
-      var subtotalMinor = 0L
-      var currencyCode = "ETB"
+      val finLines = ArrayList<FinancialLineInput>(req.items.size)
+      var currencyCode = currencyCfg.code
 
       for ((idx, line) in req.items.withIndex()) {
         val prodId = line.productId.trim()
@@ -1206,33 +1232,86 @@ class QrOrderingRepository(
             "Only ${product.stockQuantity} of ${product.name} remaining in stock.",
           )
         }
-        if (idx == 0) currencyCode = product.currencyCode.ifBlank { "ETB" }
+        if (idx == 0) currencyCode = product.currencyCode.ifBlank { currencyCfg.code }
         val unitMinor = product.unitPriceMinor.coerceAtLeast(0L)
-        val lineTotalMinor = if (line.weightKg > 0.0) {
-          (unitMinor.toDouble() * line.weightKg * line.quantity).roundToLong().coerceAtLeast(0L)
-        } else {
-          Math.multiplyExact(unitMinor, line.quantity.toLong())
+        if (!line.weightKg.isFinite() || line.weightKg < 0.0 || line.weightKg > 1000.0) {
+          return@withContext QrRepoResult.Error(400, QrApiErrorCodes.INVALID_REQUEST, "Invalid item weight for ${product.name}.")
         }
-        subtotalMinor = Math.addExact(subtotalMinor, lineTotalMinor)
+        val isWeighted = line.weightKg > 0.0
+        val exactWeightGrams: Long? = if (isWeighted) {
+          BigDecimal.valueOf(line.weightKg)
+            .movePointRight(3)
+            .setScale(0, RoundingMode.HALF_UP)
+            .longValueExact()
+            .also { g ->
+              if (g <= 0L || g > FinancialEngine.MAX_WEIGHT_GRAMS) {
+                return@withContext QrRepoResult.Error(400, QrApiErrorCodes.INVALID_REQUEST, "Item weight out of range for ${product.name}.")
+              }
+            }
+        } else null
+
+        val lineId = "$orderId-${idx.toString().padStart(3, '0')}"
+        val lineTotalMinor = if (isWeighted && exactWeightGrams != null) {
+          FinancialEngine.calculateWeightedLineSubtotal(unitMinor, line.quantity, exactWeightGrams, rounding)
+            .getOrElse {
+              return@withContext QrRepoResult.Error(400, QrApiErrorCodes.INVALID_REQUEST, it.message ?: "Invalid weighted line total.")
+            }
+        } else {
+          FinancialEngine.calculateLineSubtotal(unitMinor, line.quantity)
+            .getOrElse {
+              return@withContext QrRepoResult.Error(400, QrApiErrorCodes.INVALID_REQUEST, it.message ?: "Invalid line total.")
+            }
+        }
+        finLines.add(
+          FinancialLineInput(
+            lineId = lineId,
+            unitPriceMinor = unitMinor,
+            quantity = line.quantity,
+            currencyCode = currencyCode,
+            isTaxable = product.isTaxable,
+            isWeightBased = isWeighted,
+            weightGrams = exactWeightGrams,
+          ),
+        )
         itemEntities.add(
           QrCustomerOrderItemEntity(
-            itemId = "$orderId-${idx.toString().padStart(3, '0')}",
+            itemId = lineId,
             orderId = orderId,
             businessId = cleanBiz,
             productId = product.id,
             productNameSnapshot = product.name,
             categoryIdSnapshot = product.categoryId,
-            unitLabelSnapshot = "item",
-            isWeightBased = line.weightKg > 0.0,
+            unitLabelSnapshot = if (isWeighted) "kg" else "item",
+            isWeightBased = isWeighted,
             quantity = line.quantity,
-            weightKg = if (line.weightKg > 0.0) line.weightKg else 0.0,
+            weightKg = if (isWeighted && exactWeightGrams != null) exactWeightGrams / 1000.0 else 0.0,
             unitPriceSnapshotMinor = unitMinor,
             lineTotalMinor = lineTotalMinor,
             cookingStyle = QrCryptoHelper.sanitizeCustomerText(line.cookingStyle, 80),
             specialNotes = QrCryptoHelper.sanitizeCustomerText(line.specialNotes, 140),
             isTaxable = product.isTaxable,
+            weightGrams = exactWeightGrams,
           ),
         )
+      }
+
+      // Compute authoritative subtotal + tax preview through FinancialEngine (zero Double math, no double-tax on settlement)
+      val orderCurrencyCfg = if (currencyCode == currencyCfg.code) currencyCfg else currencyCfg.copy(code = currencyCode)
+      val calc = FinancialEngine.calculateOrder(
+        lines = finLines,
+        currencyConfig = orderCurrencyCfg,
+        taxConfiguration = taxCfg,
+        defaultRoundingMode = rounding,
+      )
+      val breakdown = when (calc) {
+        is FinancialCalculationResult.Success -> calc.breakdown
+        is FinancialCalculationResult.Failure ->
+          return@withContext QrRepoResult.Error(400, QrApiErrorCodes.INVALID_REQUEST, calc.message)
+      }
+      val (taxModeName, taxRateBps, taxLabelVal) = when (val t = breakdown.taxConfiguration) {
+        is TaxConfiguration.Configured -> Triple(t.mode.name, t.rateBasisPoints, t.label)
+        TaxConfiguration.ZeroTax -> Triple(null, 0, "Tax")
+        TaxConfiguration.Unconfigured -> Triple(null, 0, null)
       }
 
       // Server ALWAYS forces status = PENDING and paymentStatus = UNPAID
@@ -1250,8 +1329,8 @@ class QrOrderingRepository(
         status = QrOrderStatus.PENDING.name,
         paymentStatus = QrPaymentStatus.UNPAID.name,
         currencyCode = currencyCode,
-        subtotalMinor = subtotalMinor,
-        totalMinor = subtotalMinor,
+        subtotalMinor = breakdown.subtotalMinor,
+        totalMinor = breakdown.grandTotalMinor,
         notes = QrCryptoHelper.sanitizeCustomerText(req.notes, 200),
         assignedWaiterId = table.assignedWaiterId,
         paymentReportedByWaiter = false,
@@ -1268,6 +1347,10 @@ class QrOrderingRepository(
         lastUpdatedByDeviceId = null,
         createdAtEpochMs = now,
         updatedAtEpochMs = now,
+        taxAmountMinor = breakdown.taxAmountMinor ?: 0L,
+        taxMode = taxModeName,
+        taxRateBasisPoints = taxRateBps,
+        taxLabel = taxLabelVal,
       )
       val audit = QrOrderAuditEventEntity(
         eventId = "evt_${UUID.randomUUID().toString().replace("-", "").take(14)}",
@@ -1307,6 +1390,9 @@ class QrOrderingRepository(
     }
     val sess = qrDao.findCustomerSessionByTokenHash(cleanBiz, QrCryptoHelper.sha256Hex(rawSess))
       ?: return@withContext QrRepoResult.Error(401, QrApiErrorCodes.INVALID_SESSION, "Invalid customer session token.")
+    if (sess.expiresAtEpochMs <= clockMs()) {
+      return@withContext QrRepoResult.Error(401, QrApiErrorCodes.INVALID_SESSION, "Customer session has expired. Please scan the table QR again.")
+    }
     val order = qrDao.getOrder(cleanBiz, orderId.trim())
       ?: return@withContext QrRepoResult.Error(404, QrApiErrorCodes.ORDER_NOT_FOUND, "Order not found.")
     if (order.sessionId != sess.sessionId && order.customerId != sess.customerId) {
@@ -1325,14 +1411,14 @@ class QrOrderingRepository(
     limit: Int = 200,
   ): List<CustomerOrder> = withContext(ioDispatcher) {
     val cleanBiz = businessId.trim()
-    val entities = qrDao.getOrders(cleanBiz, limit.coerceIn(1, 500))
-      .filter { e ->
-        val statusOk = statusFilter.isEmpty() || QrOrderStatus.fromWireOrNull(e.status) in statusFilter
-        val waiterOk = waiterFilterId.isNullOrBlank() ||
-          e.assignedWaiterId == null ||
-          e.assignedWaiterId == waiterFilterId.trim()
-        statusOk && waiterOk
-      }
+    val statusNames = statusFilter.map { it.name }
+    val entities = qrDao.getOrdersFiltered(
+      businessId = cleanBiz,
+      filterByStatus = statusNames.isNotEmpty(),
+      statuses = if (statusNames.isEmpty()) listOf("__NONE__") else statusNames,
+      waiterFilterId = waiterFilterId?.trim()?.takeIf { it.isNotEmpty() },
+      limit = limit.coerceIn(1, 500),
+    )
     if (entities.isEmpty()) return@withContext emptyList()
     val itemsByOrder = entities.map { it.orderId }.chunked(500)
       .flatMap { qrDao.getOrderItemsByOrderIds(cleanBiz, it) }
@@ -1554,6 +1640,19 @@ class QrOrderingRepository(
       val rounding = overrideRoundingMode ?: storedFin?.roundingMode ?: FinancialRoundingMode.HALF_UP
 
       val cartLines = orderItems.mapIndexed { idx, item ->
+        val resolvedGrams: Long? = when {
+          item.weightGrams != null && item.weightGrams > 0L -> item.weightGrams
+          item.isWeightBased && item.weightKg > 0.0 -> BigDecimal.valueOf(item.weightKg)
+            .movePointRight(3)
+            .setScale(0, RoundingMode.HALF_UP)
+            .longValueExact()
+          else -> null
+        }
+        val productSnapshot = runCatching { catalogDao.getProductById(cleanBiz, item.productId) }.getOrNull()
+        val weightLabel = if (item.isWeightBased && resolvedGrams != null) {
+          val kg = BigDecimal.valueOf(resolvedGrams).movePointLeft(3).stripTrailingZeros().toPlainString()
+          "$kg kg"
+        } else null
         CartLineItem(
           lineId = "qro-line-${existing.orderId}-$idx",
           cartId = "qro-cart-${existing.orderId}",
@@ -1569,9 +1668,12 @@ class QrOrderingRepository(
           currentCatalogPriceMinor = item.unitPriceSnapshotMinor,
           quantity = item.quantity,
           isAvailableInCatalog = true,
-          trackStock = false,
-          stockQuantity = null,
+          trackStock = productSnapshot?.trackStock ?: false,
+          stockQuantity = productSnapshot?.stockQuantity,
           isTaxable = item.isTaxable,
+          isWeightBased = item.isWeightBased && resolvedGrams != null,
+          weightGrams = resolvedGrams,
+          weightLabel = weightLabel,
         )
       }
 
@@ -1586,6 +1688,9 @@ class QrOrderingRepository(
         paymentMethod = PaymentMethod.CASH,
         cashReceivedMinor = cashReceivedMinor,
         clearCartOnSuccess = false,
+        deductTrackedInventory = false, // Handled below with QR exact-once CAS flag to prevent double deduction
+        sourceType = "QR_ORDER_SETTLEMENT",
+        deviceId = deviceId,
       )
 
       val saleRes = saleFinalizer.finalizeCashSale(finalizationRequest)
@@ -1630,14 +1735,87 @@ class QrOrderingRepository(
         )
       }
 
-      // Deduct tracked inventory EXACTLY ONCE via atomic CAS flag
+      // Cross-database settlement between kj_qr_ordering.db and kurt_jambo_cashier.db is durable
+      // and idempotent (not single-SQLite-atomic). Never mark inventoryDeducted = 1 before every
+      // tracked item decrement succeeds; each item uses a deterministic ledger idempotency key so
+      // retries after restocking never double-decrement an already-decremented line.
+      val latestOrderBeforeInv = qrDao.getOrder(cleanBiz, existing.orderId) ?: existing
       var deductedNow = false
-      val claimed = qrDao.claimInventoryDeduction(cleanBiz, existing.orderId, now)
-      if (claimed == 1) {
+      if (!latestOrderBeforeInv.inventoryDeducted) {
+        val shortageProducts = ArrayList<String>()
+        var anyTrackedDecremented = false
         for (item in orderItems) {
-          catalogDao.decrementStockIfTracked(cleanBiz, item.productId, item.quantity, now)
+          val lineKey = "qro-inv:$cleanBiz:${existing.orderId}:${item.itemId}"
+          val existingMovement = inventoryMovementDao?.findByIdempotencyKey(cleanBiz, lineKey)
+          if (existingMovement != null) {
+            continue
+          }
+          val prod = catalogDao.getProductById(cleanBiz, item.productId) ?: continue
+          if (prod.trackStock) {
+            val beforeQty = (prod.stockQuantity ?: 0).coerceAtLeast(0)
+            val rows = catalogDao.decrementStockIfTracked(cleanBiz, item.productId, item.quantity, now)
+            if (rows == 1) {
+              anyTrackedDecremented = true
+              val afterQty = (beforeQty - item.quantity).coerceAtLeast(0)
+              inventoryMovementDao?.insertIgnore(
+                InventoryMovementEntity(
+                  movementId = "mov_${UUID.randomUUID()}",
+                  businessId = cleanBiz,
+                  productId = item.productId,
+                  movementType = InventoryMovementType.QR_ORDER_SETTLEMENT,
+                  quantityDelta = -item.quantity,
+                  quantityBefore = beforeQty,
+                  quantityAfter = afterQty,
+                  unitLabel = if (item.isWeightBased) "kg" else "unit",
+                  sourceTransactionType = "QR_ORDER",
+                  sourceTransactionId = existing.orderId,
+                  staffId = cashier.cashierId,
+                  staffName = cashier.displayName,
+                  reason = "QR order ${existing.orderId} settlement (${success.sale.localReference})",
+                  idempotencyKey = lineKey,
+                  createdAtEpochMs = now,
+                ),
+              )
+            } else {
+              shortageProducts.add("${item.productNameSnapshot} (req=${item.quantity}, avail=${prod.stockQuantity})")
+            }
+          }
         }
-        deductedNow = true
+        if (shortageProducts.isNotEmpty()) {
+          val shortageNote = "STOCK SHORTAGE on settlement: ${shortageProducts.joinToString(", ").take(120)}"
+          qrDao.insertAuditEvent(
+            QrOrderAuditEventEntity(
+              eventId = "evt_${UUID.randomUUID().toString().replace("-", "").take(14)}",
+              orderId = existing.orderId,
+              businessId = cleanBiz,
+              fromStatus = QrOrderStatus.COMPLETED.name,
+              toStatus = QrOrderStatus.COMPLETED.name,
+              actorRole = "SYSTEM",
+              actorStaffId = "INVENTORY",
+              actorName = "Inventory Guard",
+              deviceId = deviceId,
+              note = shortageNote,
+              createdAtEpochMs = now,
+            ),
+          )
+          runCatching {
+            auditLogger?.record(
+              businessId = cleanBiz,
+              actorStaffId = cashier.cashierId,
+              actorRole = StaffRole.CASHIER.wireName,
+              actorName = cashier.displayName,
+              deviceId = deviceId,
+              actionType = "QR_INVENTORY_SHORTAGE",
+              outcome = "DENIED",
+              sourceEntityType = "QR_ORDER",
+              sourceEntityId = existing.orderId,
+              details = shortageNote,
+            )
+          }
+        } else {
+          val claimed = qrDao.claimInventoryDeduction(cleanBiz, existing.orderId, now)
+          deductedNow = claimed == 1 || anyTrackedDecremented
+        }
       }
 
       if (!success.wasDuplicate) {
@@ -1657,32 +1835,110 @@ class QrOrderingRepository(
   }
 
   /**
-   * Process-restart recovery helper: reconciles any QR order whose SaleTransaction already committed
-   * before a crash, finishing linkage and exact-once stock deduction without double-charging.
+   * Process-restart recovery helper: scans ALL unpaid active QR orders via keyset pagination
+   * (no 500-row blind spot!) and finishes linkage + exact-once stock deduction for any order
+   * whose POS SaleTransaction already committed before a crash.
    */
   suspend fun reconcilePendingSettlements(businessId: String): Int = withContext(ioDispatcher) {
     val cleanBiz = businessId.trim()
-    val unpaid = qrDao.getOrders(cleanBiz, 500)
-      .filter { it.paymentStatus == QrPaymentStatus.UNPAID.name && it.status != QrOrderStatus.CANCELLED.name }
     var reconciled = 0
     val now = clockMs()
-    for (order in unpaid) {
-      val sale = saleDao.findSaleByIdempotencyKey("qro-sale:$cleanBiz:${order.orderId}") ?: continue
-      val marked = qrDao.markOrderPaidAndCompleted(
+    var beforeTs: Long? = null
+    var beforeId = ""
+    while (true) {
+      val page = qrDao.getUnpaidActiveOrdersKeyset(
         businessId = cleanBiz,
-        orderId = order.orderId,
-        saleId = sale.saleId,
-        localReference = sale.localReference,
-        staffName = sale.cashierDisplayName,
-        deviceId = "RECOVERY",
-        updatedAtEpochMs = now,
+        beforeCreatedAtEpochMs = beforeTs,
+        beforeOrderId = beforeId,
+        limit = 500,
       )
-      if (qrDao.claimInventoryDeduction(cleanBiz, order.orderId, now) == 1) {
-        for (item in qrDao.getOrderItems(cleanBiz, order.orderId)) {
-          catalogDao.decrementStockIfTracked(cleanBiz, item.productId, item.quantity, now)
+      if (page.isEmpty()) break
+      for (order in page) {
+        val sale = saleDao.findSaleByIdempotencyKey("qro-sale:$cleanBiz:${order.orderId}") ?: continue
+        val marked = qrDao.markOrderPaidAndCompleted(
+          businessId = cleanBiz,
+          orderId = order.orderId,
+          saleId = sale.saleId,
+          localReference = sale.localReference,
+          staffName = sale.cashierDisplayName,
+          deviceId = "RECOVERY",
+          updatedAtEpochMs = now,
+        )
+        if (!order.inventoryDeducted) {
+          val shortages = ArrayList<String>()
+          for (item in qrDao.getOrderItems(cleanBiz, order.orderId)) {
+            val lineKey = "qro-inv:$cleanBiz:${order.orderId}:${item.itemId}"
+            if (inventoryMovementDao?.findByIdempotencyKey(cleanBiz, lineKey) != null) continue
+            val prod = catalogDao.getProductById(cleanBiz, item.productId) ?: continue
+            if (prod.trackStock) {
+              val beforeQty = (prod.stockQuantity ?: 0).coerceAtLeast(0)
+              val rows = catalogDao.decrementStockIfTracked(cleanBiz, item.productId, item.quantity, now)
+              if (rows == 1) {
+                val afterQty = (beforeQty - item.quantity).coerceAtLeast(0)
+                inventoryMovementDao?.insertIgnore(
+                  InventoryMovementEntity(
+                    movementId = "mov_${UUID.randomUUID()}",
+                    businessId = cleanBiz,
+                    productId = item.productId,
+                    movementType = InventoryMovementType.QR_ORDER_SETTLEMENT,
+                    quantityDelta = -item.quantity,
+                    quantityBefore = beforeQty,
+                    quantityAfter = afterQty,
+                    unitLabel = if (item.isWeightBased) "kg" else "unit",
+                    sourceTransactionType = "QR_ORDER",
+                    sourceTransactionId = order.orderId,
+                    staffId = sale.cashierId,
+                    staffName = sale.cashierDisplayName,
+                    reason = "QR order ${order.orderId} recovery settlement (${sale.localReference})",
+                    idempotencyKey = lineKey,
+                    createdAtEpochMs = now,
+                  ),
+                )
+              } else {
+                shortages.add(item.productNameSnapshot)
+              }
+            }
+          }
+          if (shortages.isNotEmpty()) {
+            val shortageNote = "Recovery stock shortage: ${shortages.joinToString(", ").take(120)}"
+            qrDao.insertAuditEvent(
+              QrOrderAuditEventEntity(
+                eventId = "evt_${UUID.randomUUID().toString().replace("-", "").take(14)}",
+                orderId = order.orderId,
+                businessId = cleanBiz,
+                fromStatus = QrOrderStatus.COMPLETED.name,
+                toStatus = QrOrderStatus.COMPLETED.name,
+                actorRole = "SYSTEM",
+                actorStaffId = "INVENTORY",
+                actorName = "Recovery Guard",
+                deviceId = "RECOVERY",
+                note = shortageNote,
+                createdAtEpochMs = now,
+              ),
+            )
+            runCatching {
+              auditLogger?.record(
+                businessId = cleanBiz,
+                actorStaffId = "RECOVERY",
+                actorRole = "SYSTEM",
+                actorName = "Recovery Guard",
+                deviceId = "RECOVERY",
+                actionType = "QR_INVENTORY_SHORTAGE",
+                outcome = "DENIED",
+                sourceEntityType = "QR_ORDER",
+                sourceEntityId = order.orderId,
+                details = shortageNote,
+              )
+            }
+          } else {
+            qrDao.claimInventoryDeduction(cleanBiz, order.orderId, now)
+          }
         }
+        if (marked == 1) reconciled++
       }
-      if (marked == 1) reconciled++
+      if (page.size < 500) break
+      beforeTs = page.last().createdAtEpochMs
+      beforeId = page.last().orderId
     }
     reconciled
   }
@@ -1748,6 +2004,7 @@ class QrOrderingRepository(
     cookingStyle = cookingStyle,
     specialNotes = specialNotes,
     isTaxable = isTaxable,
+    weightGrams = weightGrams,
   )
 
   private fun QrCustomerOrderEntity.toDomain(items: List<QrCustomerOrderItemEntity>) = CustomerOrder(
@@ -1783,6 +2040,10 @@ class QrOrderingRepository(
     createdAtEpochMs = createdAtEpochMs,
     updatedAtEpochMs = updatedAtEpochMs,
     items = items.map { it.toDomain() },
+    taxAmountMinor = taxAmountMinor,
+    taxMode = taxMode,
+    taxRateBasisPoints = taxRateBasisPoints,
+    taxLabel = taxLabel,
   )
 
   companion object {

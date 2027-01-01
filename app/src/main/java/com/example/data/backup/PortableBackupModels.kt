@@ -59,6 +59,7 @@ data class PortableBackupManifest(
   companion object {
     const val LEGACY_FORMAT_VERSION_V1 = 1
     const val CHUNKED_AEAD_FORMAT_VERSION_V2 = 2
+    const val MULTIDB_ZIP_FORMAT_VERSION_V3 = 3
     const val CURRENT_FORMAT_VERSION = CHUNKED_AEAD_FORMAT_VERSION_V2
     const val DEFAULT_PORTABLE_NOTE =
       "Independent Kurt & Jambo Cashier encrypted backup. Device Keystore keys, PINs, and Owner pairing tokens are excluded; re-pair with Owner on a new device."

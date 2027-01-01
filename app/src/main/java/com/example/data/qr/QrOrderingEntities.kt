@@ -30,6 +30,7 @@ data class QrDiningTableEntity(
   indices = [
     Index(value = ["tokenHashSha256"], unique = true),
     Index(value = ["businessId", "customerPhone"]),
+    Index(value = ["businessId", "customerPhoneNormalized"]),
     Index(value = ["businessId", "expiresAtEpochMs"]),
   ],
 )
@@ -46,6 +47,8 @@ data class QrCustomerSessionEntity(
   val createdAtEpochMs: Long,
   val expiresAtEpochMs: Long,
   val lastActiveAtEpochMs: Long,
+  @androidx.room.ColumnInfo(defaultValue = "")
+  val customerPhoneNormalized: String = "",
 )
 
 @Entity(
@@ -56,6 +59,7 @@ data class QrCustomerSessionEntity(
     Index(value = ["businessId", "tableId", "createdAtEpochMs"]),
     Index(value = ["businessId", "sessionId", "createdAtEpochMs"]),
     Index(value = ["businessId", "assignedWaiterId", "status"]),
+    Index(value = ["businessId", "paymentStatus", "status", "createdAtEpochMs"]),
   ],
 )
 data class QrCustomerOrderEntity(
@@ -90,6 +94,12 @@ data class QrCustomerOrderEntity(
   val lastUpdatedByDeviceId: String?,
   val createdAtEpochMs: Long,
   val updatedAtEpochMs: Long,
+  @androidx.room.ColumnInfo(defaultValue = "0")
+  val taxAmountMinor: Long = 0L,
+  val taxMode: String? = null,
+  @androidx.room.ColumnInfo(defaultValue = "0")
+  val taxRateBasisPoints: Int = 0,
+  val taxLabel: String? = null,
 )
 
 @Entity(
@@ -123,6 +133,7 @@ data class QrCustomerOrderItemEntity(
   val cookingStyle: String,
   val specialNotes: String,
   val isTaxable: Boolean,
+  val weightGrams: Long? = null,
 )
 
 @Entity(

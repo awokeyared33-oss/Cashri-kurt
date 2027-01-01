@@ -292,17 +292,17 @@ class KJRemediationConcurrencyTest {
         version = 6
         close()
       }
-      // Calling prepareAppDatabase without specifying targetVersion MUST default to SCHEMA_VERSION (7).
+      // Calling prepareAppDatabase without specifying targetVersion MUST default to SCHEMA_VERSION (8).
       val outcome = DatabaseMigrationGuard.prepareAppDatabase(
         context = context,
         dbName = dbName,
         guard = DatabaseMigrationGuard(storageGuard = StorageGuard { 500L * 1024L * 1024L }),
       )
-      assertTrue("Expected SnapshotReady(6 -> 7) when targetVersion defaults to SCHEMA_VERSION, got $outcome", outcome is com.example.data.local.MigrationPrepResult.SnapshotReady)
+      assertTrue("Expected SnapshotReady(6 -> 8) when targetVersion defaults to SCHEMA_VERSION, got $outcome", outcome is com.example.data.local.MigrationPrepResult.SnapshotReady)
       val ready = outcome as com.example.data.local.MigrationPrepResult.SnapshotReady
       assertEquals(6, ready.info.fromVersion)
       assertEquals(KurtJamboDatabase.SCHEMA_VERSION, ready.info.toVersion)
-      assertEquals(7, KurtJamboDatabase.SCHEMA_VERSION)
+      assertEquals(8, KurtJamboDatabase.SCHEMA_VERSION)
     } finally {
       runCatching { dbFile.delete() }
       runCatching { File("${dbFile.absolutePath}-wal").delete() }

@@ -72,6 +72,7 @@ fun TransactionDetailsScreen(
   onPrintReceipt: () -> Unit,
   onShareReceipt: () -> Unit,
   modifier: Modifier = Modifier,
+  onRefundSale: ((String) -> Unit)? = null,
 ) {
   BackHandler(onBack = onBack)
 
@@ -409,6 +410,16 @@ fun TransactionDetailsScreen(
                 modifier = Modifier
                   .weight(1f)
                   .testTag("tx_detail_share_button"),
+              )
+            }
+            val currentDetail = uiState.detail
+            if (onRefundSale != null && currentDetail != null) {
+              com.example.ui.components.KJDangerOutlineButton(
+                text = "Refund / Void Sale",
+                onClick = { onRefundSale(currentDetail.sale.saleId) },
+                modifier = Modifier
+                  .widthIn(max = KJSpacing.ContentMaxWidth)
+                  .testTag("tx_detail_refund_button"),
               )
             }
           }

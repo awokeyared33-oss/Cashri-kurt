@@ -77,6 +77,10 @@ data class SaleSyncPayload(
             taxAllocationMinor = item.taxAllocationMinor,
             finalLineTotalMinor = item.finalLineTotalMinor,
             isTaxable = item.isTaxable,
+            isWeightBased = item.isWeightBased,
+            weightGrams = item.weightGrams,
+            weightLabel = item.weightLabel,
+            costPriceSnapshotMinor = item.costPriceSnapshotMinor,
           )
         },
         cashierDisplayName = sale.cashierDisplayName,
@@ -98,6 +102,10 @@ data class SaleSyncLineItemPayload(
   val taxAllocationMinor: Long,
   val finalLineTotalMinor: Long,
   val isTaxable: Boolean,
+  val isWeightBased: Boolean = false,
+  val weightGrams: Long? = null,
+  val weightLabel: String? = null,
+  val costPriceSnapshotMinor: Long? = null,
 )
 
 /**

@@ -655,13 +655,13 @@ class KJFinalSafeBatchRegressionTest {
       )
     }
 
-    // Room v5 schema remains intact (11 entities, expected identity hash, no unauthorized deviceId migration)
+    // Room v5 historical schema file remains intact, while active hardened DB is v8 (22 tables)
     val schemaFile = File("schemas/com.example.data.local.KurtJamboDatabase/5.json")
     assertTrue("Expected Room v5 schema at ${schemaFile.path}", schemaFile.exists())
     val json = schemaFile.readText()
     assertTrue(json.contains("\"version\": 5"))
     assertTrue(json.contains("4a3a47cf7f63878e49884771f47ce6bd"))
-    assertEquals(11, db.openHelper.readableDatabase.let { sqlDb ->
+    assertEquals(22, db.openHelper.readableDatabase.let { sqlDb ->
       sqlDb.query(
         "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name NOT IN ('android_metadata','sqlite_sequence','room_master_table')",
       ).use { cursor ->

@@ -1,5 +1,15 @@
 package com.example.data.payment
 
+import androidx.room.withTransaction
+import com.example.data.local.AuditAndEventDao
+import com.example.data.local.BusinessEventEntity
+import com.example.data.local.CatalogDao
+import com.example.data.local.CustomerDao
+import com.example.data.local.DayKeyFormatter
+import com.example.data.local.InventoryMovementDao
+import com.example.data.local.InventoryMovementEntity
+import com.example.data.local.InventoryMovementType
+import com.example.data.local.KurtJamboDatabase
 import com.example.data.local.LocalPaymentEntity
 import com.example.data.local.LocalSaleEntity
 import com.example.data.local.LocalSaleItemEntity
@@ -8,6 +18,7 @@ import com.example.data.local.LocalSyncOutboxEntity
 import com.example.data.local.SaleDao
 import com.example.data.local.StorageCheckResult
 import com.example.data.local.StorageGuard
+import com.example.data.local.SyncMetadataDao
 import com.example.domain.auth.SessionSource
 import com.example.domain.cart.CartRepository
 import com.example.domain.cart.SelectedOptionsCodec
@@ -40,6 +51,8 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import org.json.JSONObject
+import java.util.Locale
 import java.util.UUID
 
 /**
@@ -72,7 +85,15 @@ class RoomSaleRepository(
   private val referenceGenerator: (Long) -> String = { LocalTransactionReference.generate(it) },
   private val storageGuard: StorageGuard? = null,
   private val storageDir: java.io.File? = null,
+  private val catalogDao: CatalogDao? = null,
+  private val inventoryMovementDao: InventoryMovementDao? = null,
+  private val auditAndEventDao: AuditAndEventDao? = null,
+  private val syncMetadataDao: SyncMetadataDao? = null,
+  private val customerDao: CustomerDao? = null,
+  private val database: KurtJamboDatabase? = null,
 ) : SaleFinalizerRepository {
+
+  private class AtomicStockShortageException(message: String) : RuntimeException(message)
 
   private val finalizationMutex = Mutex()
 
@@ -325,28 +346,38 @@ class RoomSaleRepository(
         syncStatus = targetSyncStatus.name,
         isProvisionalReference = true,
         receiptCreatedAtEpochMs = now,
+        shiftId = request.shiftId,
+        customerId = request.customerId,
+        localReferenceLower = localRef.lowercase(Locale.US),
       )
 
-      val itemEntities = request.cartItems.mapIndexed { index, cartItem ->
-        val lineBreakdown = breakdown.lineBreakdowns[index]
-        LocalSaleItemEntity(
-          saleItemId = "$saleId-${index.toString().padStart(3, '0')}",
-          saleId = saleId,
-          businessId = businessId,
-          productId = cartItem.productId,
-          productNameSnapshot = cartItem.productName,
-          productCodeSnapshot = null,
-          categoryNameSnapshot = cartItem.categoryName,
-          configurationSummary = cartItem.configurationSummary,
-          encodedSelectedOptions = SelectedOptionsCodec.encode(cartItem.selectedOptions),
-          quantity = cartItem.quantity,
-          unitPriceSnapshotMinor = cartItem.capturedUnitPriceMinor,
-          lineSubtotalMinor = lineBreakdown.lineSubtotalMinor,
-          discountAllocationMinor = lineBreakdown.discountAllocationMinor,
-          taxAllocationMinor = lineBreakdown.taxAllocationMinor,
-          finalLineTotalMinor = lineBreakdown.finalLineTotalMinor,
-          isTaxable = cartItem.isTaxable,
-        )
+      val itemEntities = withContext(ioDispatcher) {
+        request.cartItems.mapIndexed { index, cartItem ->
+          val lineBreakdown = breakdown.lineBreakdowns[index]
+          val costSnapshot = catalogDao?.getProductById(businessId, cartItem.productId)?.costPriceMinor
+          LocalSaleItemEntity(
+            saleItemId = "$saleId-${index.toString().padStart(3, '0')}",
+            saleId = saleId,
+            businessId = businessId,
+            productId = cartItem.productId,
+            productNameSnapshot = cartItem.productName,
+            productCodeSnapshot = null,
+            categoryNameSnapshot = cartItem.categoryName,
+            configurationSummary = cartItem.configurationSummary,
+            encodedSelectedOptions = SelectedOptionsCodec.encode(cartItem.selectedOptions),
+            quantity = cartItem.quantity,
+            unitPriceSnapshotMinor = cartItem.capturedUnitPriceMinor,
+            lineSubtotalMinor = lineBreakdown.lineSubtotalMinor,
+            discountAllocationMinor = lineBreakdown.discountAllocationMinor,
+            taxAllocationMinor = lineBreakdown.taxAllocationMinor,
+            finalLineTotalMinor = lineBreakdown.finalLineTotalMinor,
+            isTaxable = cartItem.isTaxable,
+            costPriceSnapshotMinor = costSnapshot,
+            isWeightBased = cartItem.isWeightBased,
+            weightGrams = cartItem.weightGrams,
+            weightLabel = cartItem.weightLabel,
+          )
+        }
       }
 
       val paymentEntity = LocalPaymentEntity(
@@ -399,18 +430,114 @@ class RoomSaleRepository(
         }
       }
 
-      // 8. Commit EVERYTHING atomically (including clearing active cart tables)
+      // 8. Commit sale, items, payment, summary, outbox, stock deduction, inventory ledger,
+      // customer spend, daily rollup (Africa/Addis_Ababa), business event, and cart clear
+      // ATOMICALLY inside ONE Room transaction (zero silent runCatching on critical writes).
       val inserted = try {
         val gateResult = com.example.data.local.DatabaseRecoveryGate.runWithCheckoutAccess {
           withContext(ioDispatcher) {
-            saleDao.finalizeSaleAtomically(
-              sale = saleEntity,
-              items = itemEntities,
-              payment = paymentEntity,
-              saleSummary = summaryEntity,
-              outboxEntry = outboxEntity,
-              clearCart = request.clearCartOnSuccess,
-            )
+            val commitBlock: suspend () -> Boolean = {
+              val didInsert = saleDao.finalizeSaleAtomically(
+                sale = saleEntity,
+                items = itemEntities,
+                payment = paymentEntity,
+                saleSummary = summaryEntity,
+                outboxEntry = outboxEntity,
+                clearCart = request.clearCartOnSuccess,
+              )
+              if (didInsert) {
+                val activeCatalogDao = catalogDao ?: database?.catalogDao()
+                val activeMovementDao = inventoryMovementDao ?: database?.inventoryMovementDao()
+                val activeSyncMetaDao = syncMetadataDao ?: database?.syncMetadataDao()
+                val activeCustomerDao = customerDao ?: database?.customerDao()
+                val activeAuditEventDao = auditAndEventDao ?: database?.auditAndEventDao()
+
+                if (request.deductTrackedInventory && activeCatalogDao != null && !session.isDevelopmentSession) {
+                  for (item in itemEntities) {
+                    val prod = activeCatalogDao.getProductById(businessId, item.productId) ?: continue
+                    if (prod.trackStock && prod.stockQuantity != null) {
+                      val dec = activeCatalogDao.decrementStockIfTracked(businessId, prod.id, item.quantity, now)
+                      if (dec != 1) {
+                        throw AtomicStockShortageException(
+                          "Insufficient stock for ${item.productNameSnapshot}. Sale was not completed.",
+                        )
+                      }
+                      activeMovementDao?.insertIgnore(
+                        InventoryMovementEntity(
+                          movementId = "inv_${UUID.randomUUID()}",
+                          businessId = businessId,
+                          productId = prod.id,
+                          movementType = if (request.sourceType == "QR_ORDER_SETTLEMENT") {
+                            InventoryMovementType.QR_ORDER_SETTLEMENT
+                          } else {
+                            InventoryMovementType.POS_SALE
+                          },
+                          quantityDelta = -item.quantity,
+                          quantityBefore = prod.stockQuantity,
+                          quantityAfter = prod.stockQuantity - item.quantity,
+                          sourceTransactionType = request.sourceType,
+                          sourceTransactionId = saleId,
+                          staffId = session.cashierId,
+                          staffName = session.displayName,
+                          reason = "Sale $localRef",
+                          idempotencyKey = "sale-inv:$businessId:${item.saleItemId}",
+                          createdAtEpochMs = now,
+                        ),
+                      )
+                    }
+                  }
+                }
+                if (!session.isDevelopmentSession) {
+                  activeSyncMetaDao?.incrementDailySaleRollup(
+                    businessId = businessId,
+                    dayKey = DayKeyFormatter.formatBusinessDay(now),
+                    currencyCode = breakdown.currencyConfig.code,
+                    grossMinor = breakdown.grandTotalMinor,
+                    discountMinor = breakdown.discountAmountMinor,
+                    taxMinor = breakdown.taxAmountMinor ?: 0L,
+                    itemsSold = itemEntities.sumOf { it.quantity.toLong() },
+                    updatedAtEpochMs = now,
+                  )
+                  if (request.customerId != null && activeCustomerDao != null) {
+                    activeCustomerDao.recordVisitAndSpend(
+                      businessId = businessId,
+                      customerId = request.customerId,
+                      spentDeltaMinor = breakdown.grandTotalMinor,
+                      visitDelta = 1,
+                      visitAtEpochMs = now,
+                      updatedAtEpochMs = now,
+                    )
+                  }
+                }
+                activeAuditEventDao?.insertBusinessEvent(
+                  BusinessEventEntity(
+                    eventId = "evt_${UUID.randomUUID()}",
+                    businessId = businessId,
+                    deviceId = request.deviceId,
+                    eventType = "SALE_COMPLETED",
+                    sourceTransactionId = saleId,
+                    idempotencyKey = "evt-sale:$businessId:${request.idempotencyKey}",
+                    schemaVersion = 1,
+                    payloadJson = JSONObject()
+                      .put("saleId", saleId)
+                      .put("localReference", localRef)
+                      .put("grandTotalMinor", breakdown.grandTotalMinor)
+                      .put("currencyCode", breakdown.currencyConfig.code)
+                      .put("itemCount", itemEntities.size)
+                      .put("sourceType", request.sourceType)
+                      .toString(),
+                    syncStatus = if (session.isDevelopmentSession) "BLOCKED_DEBUG_PREVIEW" else "PENDING",
+                    createdAtEpochMs = now,
+                  ),
+                )
+              }
+              didInsert
+            }
+            if (database != null) {
+              database.withTransaction { commitBlock() }
+            } else {
+              commitBlock()
+            }
           }
         }
         if (gateResult == null) {
@@ -420,6 +547,11 @@ class RoomSaleRepository(
           )
         }
         gateResult
+      } catch (e: AtomicStockShortageException) {
+        return@withLock SaleFinalizationResult.Failure(
+          SaleFinalizationFailureReason.INVALID_CART_ITEM,
+          e.message ?: "Insufficient stock to complete this sale. Your cart was kept safely.",
+        )
       } catch (e: Exception) {
         return@withLock SaleFinalizationResult.Failure(
           SaleFinalizationFailureReason.PERSISTENCE_FAILED,
@@ -542,6 +674,8 @@ class RoomSaleRepository(
       syncStatus = syncStatus,
       isProvisionalReference = sale.isProvisionalReference,
       receiptCreatedAtEpochMs = sale.receiptCreatedAtEpochMs,
+      shiftId = sale.shiftId,
+      customerId = sale.customerId,
       items = items.map { item ->
         FinalizedSaleItem(
           saleItemId = item.saleItemId,
@@ -560,6 +694,10 @@ class RoomSaleRepository(
           taxAllocationMinor = item.taxAllocationMinor,
           finalLineTotalMinor = item.finalLineTotalMinor,
           isTaxable = item.isTaxable,
+          isWeightBased = item.isWeightBased,
+          weightGrams = item.weightGrams,
+          weightLabel = item.weightLabel,
+          costPriceSnapshotMinor = item.costPriceSnapshotMinor,
         )
       },
       payment = FinalizedPayment(

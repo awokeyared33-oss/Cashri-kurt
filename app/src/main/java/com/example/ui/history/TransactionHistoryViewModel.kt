@@ -41,6 +41,7 @@ sealed class HistoryContentState {
   data class Ready(
     val items: List<TransactionHistoryItem>,
     val hasMore: Boolean,
+    val isDisplayCapped: Boolean = false,
   ) : HistoryContentState()
 }
 
@@ -113,6 +114,7 @@ class TransactionHistoryViewModel(
     val items: List<TransactionHistoryItem> = emptyList(),
     val nextCursor: TransactionHistoryCursor? = null,
     val hasMore: Boolean = false,
+    val isDisplayCapped: Boolean = false,
     val isLoadingMore: Boolean = false,
   )
 
@@ -214,9 +216,11 @@ class TransactionHistoryViewModel(
               merged
             }
             val effectiveHasMore = if (extra.items.isEmpty()) page.hasMore else extra.hasMore
+            val isDisplayCapped = extra.isDisplayCapped
             HistoryBundle(
               items = combinedItems,
               hasMore = effectiveHasMore,
+              isDisplayCapped = isDisplayCapped,
               summary = summary,
               params = params,
               errorMessage = null,
@@ -239,6 +243,7 @@ class TransactionHistoryViewModel(
             bundle.items.isNotEmpty() -> HistoryContentState.Ready(
               items = bundle.items,
               hasMore = bundle.hasMore,
+              isDisplayCapped = bundle.isDisplayCapped,
             )
             bundle.params.query.isNotBlank() ||
               bundle.params.paymentMethodFilter.method != null ||
@@ -405,10 +410,12 @@ class TransactionHistoryViewModel(
         if (queryParams.value != snapshotParams) return@launch
         extraPages.update { prev ->
           val merged = (prev.items + nextPage.items).distinctBy { it.saleId }
+          val capped = nextPage.hasMore && merged.size >= TransactionHistoryRepository.MAX_PAGE_LIMIT
           ExtraPagedState(
             items = merged,
             nextCursor = nextPage.nextCursor,
-            hasMore = nextPage.hasMore && merged.size < TransactionHistoryRepository.MAX_PAGE_LIMIT,
+            hasMore = nextPage.hasMore && !capped,
+            isDisplayCapped = capped,
             isLoadingMore = false,
           )
         }
@@ -427,6 +434,7 @@ class TransactionHistoryViewModel(
   private data class HistoryBundle(
     val items: List<TransactionHistoryItem>,
     val hasMore: Boolean,
+    val isDisplayCapped: Boolean = false,
     val summary: TransactionHistorySummary,
     val params: QueryParams,
     val errorMessage: String?,

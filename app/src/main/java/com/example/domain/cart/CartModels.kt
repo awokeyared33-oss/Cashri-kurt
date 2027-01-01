@@ -48,6 +48,9 @@ data class CartLineItem(
   val isTaxable: Boolean = true,
   val createdAtEpochMs: Long = 0L,
   val updatedAtEpochMs: Long = 0L,
+  val isWeightBased: Boolean = false,
+  val weightGrams: Long? = null,
+  val weightLabel: String? = null,
 ) {
   val capturedUnitPriceMinor: Long
     get() = runCatching {
@@ -58,8 +61,13 @@ data class CartLineItem(
     get() = SelectedProductOption.summary(selectedOptions)
 
   val lineTotalMinor: Long
-    get() = FinancialEngine.calculateLineSubtotal(capturedUnitPriceMinor, quantity)
-      .getOrDefault(0L)
+    get() = if (isWeightBased && weightGrams != null && weightGrams > 0L) {
+      FinancialEngine.calculateWeightedLineSubtotal(capturedUnitPriceMinor, quantity, weightGrams)
+        .getOrDefault(0L)
+    } else {
+      FinancialEngine.calculateLineSubtotal(capturedUnitPriceMinor, quantity)
+        .getOrDefault(0L)
+    }
 
   val formattedUnitPrice: String
     get() = MoneyFormatter.formatMinorUnits(capturedUnitPriceMinor)
@@ -97,6 +105,8 @@ data class CartLineItem(
     quantity = quantity,
     currencyCode = currencyCode,
     isTaxable = isTaxable,
+    isWeightBased = isWeightBased,
+    weightGrams = weightGrams,
   )
 
   fun toDraft(): CartItemDraft = CartItemDraft(

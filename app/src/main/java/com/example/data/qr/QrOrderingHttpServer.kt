@@ -17,6 +17,8 @@ import org.json.JSONObject
 import java.io.BufferedInputStream
 import java.io.ByteArrayOutputStream
 import java.io.File
+import java.io.FileInputStream
+import java.math.BigDecimal
 import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.ServerSocket
@@ -44,12 +46,15 @@ class QrOrderingHttpServer(
   private val productImageStorage: ProductImageStorage? = null,
   private val bindAddress: InetAddress? = null,
   private val clockMs: () -> Long = { System.currentTimeMillis() },
+  private val requireEncryptedRemoteStaffLan: Boolean = true,
+  private val onStaffAuthEvent: ((businessId: String, action: String, outcome: String, actorId: String, details: String) -> Unit)? = null,
 ) {
   private val running = AtomicBoolean(false)
   private var serverSocket: ServerSocket? = null
   private var acceptThread: Thread? = null
   private var workerPool: ExecutorService? = null
   private val rateLimitMap = ConcurrentHashMap<String, IpWindow>()
+  private val replayGuard = StaffReplayGuard()
 
   @Volatile
   var boundPort: Int = -1
@@ -124,7 +129,8 @@ class QrOrderingHttpServer(
           writeError(socket, 400, QrApiErrorCodes.INVALID_REQUEST, "Malformed HTTP request.")
           return
         }
-      route(socket, request)
+      val isLoopback = socket.inetAddress?.isLoopbackAddress == true
+      route(socket, request, isLoopback)
     } catch (_: Exception) {
       runCatching {
         writeError(socket, 500, QrApiErrorCodes.INTERNAL_ERROR, "Internal server error.")
@@ -134,10 +140,86 @@ class QrOrderingHttpServer(
     }
   }
 
-  private fun route(socket: Socket, req: ParsedHttpRequest) {
+  private fun interface StaffResponseSink {
+    fun send(statusCode: Int, jsonBody: String)
+  }
+
+  private fun route(socket: Socket, req: ParsedHttpRequest, isLoopback: Boolean = true) {
     val activeBiz = businessIdProvider().trim()
     val path = req.path
     val method = req.method
+
+    // 0. Encrypted, replay-protected Staff/Waiter LAN envelope endpoint
+    if (method == "POST" && path == StaffLanSecurity.SECURE_ENDPOINT) {
+      val staffToken = repository.getStaffTokenForBusiness(activeBiz).orEmpty()
+      if (staffToken.isBlank()) {
+        writeError(socket, 401, QrApiErrorCodes.UNAUTHORIZED, "Staff LAN token is not configured.")
+        return
+      }
+      val opened = StaffLanSecurity.openRequest(
+        staffToken = staffToken,
+        businessId = activeBiz,
+        envelopeJson = req.body,
+        replayGuard = replayGuard,
+        nowMs = clockMs(),
+      )
+      if (opened.isFailure) {
+        onStaffAuthEvent?.invoke(
+          activeBiz,
+          "STAFF_ENVELOPE_REJECTED",
+          "DENIED",
+          "REMOTE_LAN",
+          opened.exceptionOrNull()?.message?.take(120) ?: "Invalid encrypted staff envelope",
+        )
+        writeError(socket, 401, QrApiErrorCodes.UNAUTHORIZED, opened.exceptionOrNull()?.message ?: "Invalid encrypted staff envelope.")
+        return
+      }
+      val dec = opened.getOrThrow()
+      val innerMethod = dec.payload.optString("method", "").uppercase(Locale.ROOT)
+      val rawInnerPath = dec.payload.optString("path", "")
+      val qIdx = rawInnerPath.indexOf('?')
+      val innerPath = if (qIdx >= 0) rawInnerPath.substring(0, qIdx) else rawInnerPath
+      val innerQuery = if (qIdx >= 0) QrCryptoHelper.parseQueryParams(rawInnerPath.substring(qIdx + 1)) else emptyMap()
+      val innerHeaders = HashMap<String, String>()
+      dec.payload.optJSONObject("headers")?.let { hObj ->
+        val keys = hObj.keys()
+        while (keys.hasNext()) {
+          val k = keys.next()
+          innerHeaders[k.lowercase(Locale.ROOT)] = hObj.optString(k, "")
+        }
+      }
+      val innerBody = dec.payload.optString("body", "")
+      val innerReq = ParsedHttpRequest(innerMethod, innerPath, innerQuery, innerHeaders, innerBody)
+      var capturedStatus = 500
+      var capturedBody = JSONObject()
+        .put("error", QrApiErrorCodes.INTERNAL_ERROR)
+        .put("message", "Unhandled staff route.")
+        .toString()
+      val sink = StaffResponseSink { code, json ->
+        capturedStatus = code
+        capturedBody = json
+      }
+      val handled = routeStaffRequest(activeBiz, innerReq, sink)
+      if (!handled) {
+        capturedStatus = 404
+        capturedBody = JSONObject()
+          .put("error", QrApiErrorCodes.INVALID_REQUEST)
+          .put("message", "Staff endpoint not found.")
+          .put("contractVersion", QrOrderingContract.QR_CONTRACT_VERSION)
+          .toString()
+      }
+      val sealedResponse = StaffLanSecurity.sealResponse(
+        staffToken = staffToken,
+        businessId = activeBiz,
+        requestNonce = dec.nonce,
+        statusCode = capturedStatus,
+        contentType = "application/json; charset=utf-8",
+        bodyUtf8 = capturedBody,
+        timestampMs = clockMs(),
+      )
+      writeJson(socket, 200, sealedResponse)
+      return
+    }
 
     // 1. Public LAN Discovery Beacon
     if (method == "GET" && path == "/api/qr/v1/beacon") {
@@ -465,11 +547,13 @@ class QrOrderingHttpServer(
       return
     }
 
-    // 7. Customer Order Status (Session-Scoped)
+    // 7. Customer Order Status (Session-Scoped; prefer header over URL query param)
     if (method == "GET" && path == "/api/qr/v1/orders/status") {
       val biz = req.query["biz"].orEmpty().trim()
       val orderId = req.query["orderId"].orEmpty().trim()
-      val sessionToken = req.query["sessionToken"].orEmpty().trim()
+      val sessionToken = req.header("x-kj-customer-session")?.trim()
+        ?.takeIf { it.isNotEmpty() }
+        ?: req.query["sessionToken"].orEmpty().trim()
       if (biz != activeBiz) {
         writeError(socket, 403, QrApiErrorCodes.BUSINESS_MISMATCH, "Business mismatch.")
         return
@@ -482,27 +566,90 @@ class QrOrderingHttpServer(
       return
     }
 
+    // Staff LAN endpoints (/api/qr/v1/staff/*): block plaintext remote Wi-Fi traffic
+    if (path.startsWith("/api/qr/v1/staff/")) {
+      if (requireEncryptedRemoteStaffLan && !isLoopback) {
+        writeError(
+          socket,
+          426,
+          QrApiErrorCodes.FORBIDDEN,
+          "Encrypted staff LAN envelope (/api/qr/v1/staff/secure) is required for remote devices.",
+        )
+        return
+      }
+      val sink = StaffResponseSink { code, json -> writeJson(socket, code, json) }
+      if (routeStaffRequest(activeBiz, req, sink)) {
+        return
+      }
+    }
+
+    // Explicit fail-closed block if any client attempts direct settlement via QR HTTP server
+    if (path.contains("/settle") || path.contains("/mark-paid") || path.contains("/payment/approve")) {
+      writeError(
+        socket,
+        403,
+        QrApiErrorCodes.FORBIDDEN,
+        "Direct payment settlement over QR HTTP is prohibited. Payments must be approved inside the Cashier POS workflow.",
+      )
+      return
+    }
+
+    writeError(socket, 404, QrApiErrorCodes.INVALID_REQUEST, "Endpoint not found.")
+  }
+
+  private fun writeSinkError(sink: StaffResponseSink, code: Int, errorCode: String, message: String) {
+    val json = JSONObject().apply {
+      put("error", errorCode)
+      put("message", message)
+      put("contractVersion", QrOrderingContract.QR_CONTRACT_VERSION)
+    }.toString()
+    sink.send(code, json)
+  }
+
+  private fun routeStaffRequest(
+    activeBiz: String,
+    req: ParsedHttpRequest,
+    sink: StaffResponseSink,
+  ): Boolean {
+    val method = req.method
+    val path = req.path
+
+    // Explicit fail-closed block if any client attempts direct settlement via QR HTTP server
+    if (path.contains("/settle") || path.contains("/mark-paid") || path.contains("/payment/approve")) {
+      writeSinkError(
+        sink,
+        403,
+        QrApiErrorCodes.FORBIDDEN,
+        "Direct payment settlement over QR HTTP is prohibited. Payments must be approved inside the Cashier POS workflow.",
+      )
+      return true
+    }
+
     // 8. Remote Waiter / Staff PIN Login (same APK connecting over LAN/hotspot)
     if (method == "POST" && path == "/api/qr/v1/staff/auth/login") {
       val staffHeader = req.header(QrOrderingContract.STAFF_TOKEN_HEADER)
       if (!repository.verifyStaffToken(activeBiz, staffHeader)) {
-        writeError(socket, 401, QrApiErrorCodes.UNAUTHORIZED, "Missing or invalid X-KJ-Staff-Token.")
-        return
+        onStaffAuthEvent?.invoke(activeBiz, "STAFF_LOGIN", "DENIED", "REMOTE_LAN", "Invalid staff LAN token")
+        writeSinkError(sink, 401, QrApiErrorCodes.UNAUTHORIZED, "Missing or invalid X-KJ-Staff-Token.")
+        return true
       }
       val json = parseJsonBody(req.body) ?: run {
-        writeError(socket, 400, QrApiErrorCodes.INVALID_REQUEST, "Invalid JSON payload.")
-        return
+        writeSinkError(sink, 400, QrApiErrorCodes.INVALID_REQUEST, "Invalid JSON payload.")
+        return true
       }
       val staffId = json.optString("staffId", "").trim()
       val pin = json.optString("pin", "").toCharArray()
       val deviceId = json.optString("deviceId", "WAITER-DEVICE").trim()
       val res = runBlocking { repository.authenticateLocalStaff(activeBiz, staffId, pin, deviceId) }
       when (res) {
-        is QrRepoResult.Error -> writeError(socket, res.httpStatus, res.code, res.message)
+        is QrRepoResult.Error -> {
+          onStaffAuthEvent?.invoke(activeBiz, "STAFF_LOGIN", "DENIED", staffId.ifBlank { "UNKNOWN" }, "Login rejected (${res.code})")
+          writeSinkError(sink, res.httpStatus, res.code, res.message)
+        }
         is QrRepoResult.Success -> {
           val (sess, rawToken) = res.value
-          writeJson(
-            socket,
+          onStaffAuthEvent?.invoke(activeBiz, "STAFF_LOGIN", "ALLOWED", sess.cashierId, "Role=${sess.role} device=$deviceId")
+          sink.send(
             200,
             JSONObject().apply {
               put("contractVersion", QrOrderingContract.QR_CONTRACT_VERSION)
@@ -517,34 +664,34 @@ class QrOrderingHttpServer(
           )
         }
       }
-      return
+      return true
     }
 
-    // 9. Staff — List Order Queue (requires valid X-KJ-Staff-Token)
+    // 9. Staff — List Order Queue (requires BOTH X-KJ-Staff-Token AND individual X-KJ-Staff-Session)
     if (method == "GET" && path == "/api/qr/v1/staff/orders") {
       val auth = authorizeStaffRequest(activeBiz, req) ?: run {
-        writeError(socket, 401, QrApiErrorCodes.UNAUTHORIZED, "Missing or invalid X-KJ-Staff-Token.")
-        return
+        writeSinkError(sink, 401, QrApiErrorCodes.UNAUTHORIZED, "Missing or invalid staff session credentials.")
+        return true
       }
       val statusFilter = req.query["status"].orEmpty()
         .split(',')
         .mapNotNull { QrOrderStatus.fromWireOrNull(it) }
         .toSet()
-      val waiterFilter = if (auth.role == StaffRole.WAITER && !auth.isSharedToken) auth.staffId else null
+      val waiterFilter = if (auth.role == StaffRole.WAITER) auth.staffId else null
       val orders = runBlocking {
         repository.listOrdersForStaff(activeBiz, statusFilter, waiterFilter)
       }
       val arr = JSONArray()
       orders.forEach { arr.put(encodeOrder(it)) }
-      writeJson(socket, 200, arr.toString())
-      return
+      sink.send(200, arr.toString())
+      return true
     }
 
     // 9b. Staff — List Synchronized Dining Table Identities (never exposes qrTokenSecret)
     if (method == "GET" && path == "/api/qr/v1/staff/tables") {
       authorizeStaffRequest(activeBiz, req) ?: run {
-        writeError(socket, 401, QrApiErrorCodes.UNAUTHORIZED, "Missing or invalid X-KJ-Staff-Token.")
-        return
+        writeSinkError(sink, 401, QrApiErrorCodes.UNAUTHORIZED, "Missing or invalid staff session credentials.")
+        return true
       }
       val tables = runBlocking { repository.listTablesForStaff(activeBiz) }
       val arr = JSONArray()
@@ -562,25 +709,25 @@ class QrOrderingHttpServer(
           },
         )
       }
-      writeJson(socket, 200, arr.toString())
-      return
+      sink.send(200, arr.toString())
+      return true
     }
 
     // 10. Staff — Advance Order Status (enforces state machine + RBAC)
     if (method == "POST" && path == "/api/qr/v1/staff/orders/status") {
       val auth = authorizeStaffRequest(activeBiz, req) ?: run {
-        writeError(socket, 401, QrApiErrorCodes.UNAUTHORIZED, "Missing or invalid X-KJ-Staff-Token.")
-        return
+        writeSinkError(sink, 401, QrApiErrorCodes.UNAUTHORIZED, "Missing or invalid staff session credentials.")
+        return true
       }
       val json = parseJsonBody(req.body) ?: run {
-        writeError(socket, 400, QrApiErrorCodes.INVALID_REQUEST, "Invalid JSON payload.")
-        return
+        writeSinkError(sink, 400, QrApiErrorCodes.INVALID_REQUEST, "Invalid JSON payload.")
+        return true
       }
       val orderId = json.optString("orderId", "").trim()
       val newStatus = QrOrderStatus.fromWireOrNull(json.optString("newStatus", ""))
         ?: run {
-          writeError(socket, 400, QrApiErrorCodes.INVALID_REQUEST, "Invalid newStatus value.")
-          return
+          writeSinkError(sink, 400, QrApiErrorCodes.INVALID_REQUEST, "Invalid newStatus value.")
+          return true
         }
       val staffName = json.optString("staffName", auth.displayName).ifBlank { auth.displayName }
       val deviceId = json.optString("deviceId", auth.deviceId).ifBlank { auth.deviceId }
@@ -598,21 +745,21 @@ class QrOrderingHttpServer(
         )
       }
       when (res) {
-        is QrRepoResult.Error -> writeError(socket, res.httpStatus, res.code, res.message)
-        is QrRepoResult.Success -> writeJson(socket, 200, encodeOrder(res.value).toString())
+        is QrRepoResult.Error -> writeSinkError(sink, res.httpStatus, res.code, res.message)
+        is QrRepoResult.Success -> sink.send(200, encodeOrder(res.value).toString())
       }
-      return
+      return true
     }
 
     // 11. Waiter — Report Collected Payment to Cashier (NEVER marks order PAID!)
     if (method == "POST" && path == "/api/qr/v1/staff/orders/report-payment") {
       val auth = authorizeStaffRequest(activeBiz, req) ?: run {
-        writeError(socket, 401, QrApiErrorCodes.UNAUTHORIZED, "Missing or invalid X-KJ-Staff-Token.")
-        return
+        writeSinkError(sink, 401, QrApiErrorCodes.UNAUTHORIZED, "Missing or invalid staff session credentials.")
+        return true
       }
       val json = parseJsonBody(req.body) ?: run {
-        writeError(socket, 400, QrApiErrorCodes.INVALID_REQUEST, "Invalid JSON payload.")
-        return
+        writeSinkError(sink, 400, QrApiErrorCodes.INVALID_REQUEST, "Invalid JSON payload.")
+        return true
       }
       val orderId = json.optString("orderId", "").trim()
       val methodLabel = json.optString("paymentMethod", "CASH")
@@ -631,24 +778,13 @@ class QrOrderingHttpServer(
         )
       }
       when (res) {
-        is QrRepoResult.Error -> writeError(socket, res.httpStatus, res.code, res.message)
-        is QrRepoResult.Success -> writeJson(socket, 200, encodeOrder(res.value).toString())
+        is QrRepoResult.Error -> writeSinkError(sink, res.httpStatus, res.code, res.message)
+        is QrRepoResult.Success -> sink.send(200, encodeOrder(res.value).toString())
       }
-      return
+      return true
     }
 
-    // Explicit fail-closed block if any client attempts direct settlement via QR HTTP server
-    if (path.contains("/settle") || path.contains("/mark-paid") || path.contains("/payment/approve")) {
-      writeError(
-        socket,
-        403,
-        QrApiErrorCodes.FORBIDDEN,
-        "Direct payment settlement over QR HTTP is prohibited. Payments must be approved inside the Cashier POS workflow.",
-      )
-      return
-    }
-
-    writeError(socket, 404, QrApiErrorCodes.INVALID_REQUEST, "Endpoint not found.")
+    return false
   }
 
   private data class RequestAuth(
@@ -656,33 +792,34 @@ class QrOrderingHttpServer(
     val displayName: String,
     val role: StaffRole,
     val deviceId: String,
-    val isSharedToken: Boolean,
   )
 
+  /**
+   * Fail-closed staff authentication: BOTH the per-business `X-KJ-Staff-Token` AND a valid,
+   * unexpired individual `X-KJ-Staff-Session` are mandatory. Shared tokens can NEVER elevate
+   * a caller to `StaffRole.CASHIER`.
+   */
   private fun authorizeStaffRequest(activeBiz: String, req: ParsedHttpRequest): RequestAuth? {
     val staffToken = req.header(QrOrderingContract.STAFF_TOKEN_HEADER)
     val sessionToken = req.header(QrOrderingContract.STAFF_SESSION_HEADER)
     if (!repository.verifyStaffToken(activeBiz, staffToken)) {
+      onStaffAuthEvent?.invoke(activeBiz, "STAFF_AUTH", "DENIED", "REMOTE_LAN", "Invalid staff LAN token")
       return null
     }
-    if (!sessionToken.isNullOrBlank()) {
-      val resolved = runBlocking { repository.resolveStaffSessionToken(activeBiz, sessionToken) }
-        ?: return null
-      return RequestAuth(
-        staffId = resolved.staffId,
-        displayName = resolved.displayName,
-        role = resolved.role,
-        deviceId = resolved.deviceId,
-        isSharedToken = false,
-      )
+    if (sessionToken.isNullOrBlank()) {
+      onStaffAuthEvent?.invoke(activeBiz, "STAFF_AUTH", "DENIED", "REMOTE_LAN", "Missing staff session header")
+      return null
     }
-    // Shared per-business X-KJ-Staff-Token per contract v1 (e.g., Owner/Cashier terminal)
+    val resolved = runBlocking { repository.resolveStaffSessionToken(activeBiz, sessionToken) }
+      ?: run {
+        onStaffAuthEvent?.invoke(activeBiz, "STAFF_AUTH", "DENIED", "REMOTE_LAN", "Invalid or expired staff session")
+        return null
+      }
     return RequestAuth(
-      staffId = "STAFF-TOKEN",
-      displayName = "Authorized Staff",
-      role = StaffRole.CASHIER,
-      deviceId = "LAN-STAFF",
-      isSharedToken = true,
+      staffId = resolved.staffId,
+      displayName = resolved.displayName,
+      role = resolved.role,
+      deviceId = resolved.deviceId,
     )
   }
 
@@ -739,19 +876,29 @@ class QrOrderingHttpServer(
       writeNotModified(socket, etag, "private, max-age=3600")
       return
     }
-    val bytes = runCatching { targetFile.readBytes() }.getOrNull()
-    if (bytes == null || bytes.isEmpty() || bytes.size > MAX_IMAGE_SERVE_BYTES) {
+    val fileLength = targetFile.length()
+    if (fileLength <= 0L || fileLength > MAX_IMAGE_SERVE_BYTES) {
       writeError(socket, 404, QrApiErrorCodes.PRODUCT_NOT_FOUND, "Image unavailable.")
       return
     }
-    writeBytes(
-      socket = socket,
-      statusCode = 200,
-      contentType = mime,
-      body = bytes,
-      cacheControl = "private, max-age=3600",
-      etag = etag,
-    )
+    val headers = "HTTP/1.1 200 OK\r\n" +
+      "Content-Type: $mime\r\n" +
+      "Content-Length: $fileLength\r\n" +
+      "Connection: close\r\n" +
+      "X-Content-Type-Options: nosniff\r\n" +
+      "ETag: $etag\r\n" +
+      "Cache-Control: private, max-age=3600\r\n\r\n"
+    val out = socket.getOutputStream()
+    out.write(headers.toByteArray(Charsets.US_ASCII))
+    FileInputStream(targetFile).use { fis ->
+      val buf = ByteArray(STREAM_BUFFER_BYTES)
+      while (true) {
+        val n = fis.read(buf)
+        if (n < 0) break
+        out.write(buf, 0, n)
+      }
+    }
+    out.flush()
   }
 
   private fun encodeOrder(o: CustomerOrder): JSONObject = JSONObject().apply {
@@ -767,8 +914,12 @@ class QrOrderingHttpServer(
     put("paymentStatus", o.paymentStatus.name)
     put("currencyCode", o.currencyCode)
     put("subtotalMinor", o.subtotalMinor)
+    put("taxAmountMinor", o.taxAmountMinor)
+    put("taxMode", o.taxMode)
+    put("taxRateBasisPoints", o.taxRateBasisPoints)
+    put("taxLabel", o.taxLabel)
     put("totalMinor", o.totalMinor)
-    put("totalEtb", o.totalMinor.toDouble() / 100.0)
+    put("totalEtb", BigDecimal.valueOf(o.totalMinor, 2))
     put("notes", o.notes)
     put("assignedWaiterId", o.assignedWaiterId ?: JSONObject.NULL)
     put("paymentReportedByWaiter", o.paymentReportedByWaiter)
@@ -793,6 +944,7 @@ class QrOrderingHttpServer(
           put("isWeightBased", item.isWeightBased)
           put("quantity", item.quantity)
           put("weightKg", item.weightKg)
+          put("weightGrams", item.weightGrams ?: JSONObject.NULL)
           put("unitPriceSnapshotMinor", item.unitPriceSnapshotMinor)
           put("lineTotalMinor", item.lineTotalMinor)
           put("cookingStyle", item.cookingStyle)
@@ -844,6 +996,7 @@ class QrOrderingHttpServer(
       403 -> "Forbidden"
       404 -> "Not Found"
       409 -> "Conflict"
+      426 -> "Upgrade Required"
       429 -> "Too Many Requests"
       else -> "Internal Server Error"
     }
@@ -901,27 +1054,39 @@ class QrOrderingHttpServer(
 
     val headers = HashMap<String, String>()
     var headerBytes = 0
+    var headerCount = 0
+    var contentLengthSeen = false
+    var contentLength = 0
     while (true) {
-      val line = readAsciiLine(input, MAX_HEADER_LINE_BYTES) ?: break
+      val line = readAsciiLine(input, MAX_HEADER_LINE_BYTES) ?: return null
       headerBytes += line.length
       if (headerBytes > MAX_TOTAL_HEADERS_BYTES) return null
       if (line.isEmpty()) break
+      headerCount++
+      if (headerCount > MAX_HEADERS) return null
       val colon = line.indexOf(':')
       if (colon > 0) {
         val k = line.substring(0, colon).trim().lowercase(Locale.ROOT)
         val v = line.substring(colon + 1).trim()
+        if (k == "content-length") {
+          // Reject duplicate or malformed Content-Length headers fail-closed (smuggling guard).
+          if (contentLengthSeen) return null
+          if (!STRICT_DIGITS_REGEX.matches(v)) return null
+          val parsed = v.toIntOrNull() ?: return null
+          if (parsed < 0 || parsed > MAX_BODY_BYTES) return null
+          contentLength = parsed
+          contentLengthSeen = true
+        }
         headers[k] = v
       }
     }
 
-    val contentLength = headers["content-length"]?.toIntOrNull()?.coerceAtLeast(0) ?: 0
-    if (contentLength > MAX_BODY_BYTES) return null
     val body = if (contentLength > 0) {
       val buf = ByteArray(contentLength)
       var read = 0
       while (read < contentLength) {
         val n = input.read(buf, read, contentLength - read)
-        if (n < 0) break
+        if (n < 0) return null // Reject truncated body fail-closed
         read += n
       }
       String(buf, 0, read, Charsets.UTF_8)
@@ -933,11 +1098,14 @@ class QrOrderingHttpServer(
 
   private fun readAsciiLine(input: BufferedInputStream, maxBytes: Int): String? {
     val out = ByteArrayOutputStream(128)
-    while (out.size() < maxBytes) {
+    while (true) {
       val b = input.read()
       if (b < 0) return if (out.size() == 0) null else out.toString("US-ASCII")
       if (b == '\n'.code) break
-      if (b != '\r'.code) out.write(b)
+      if (b != '\r'.code) {
+        if (out.size() >= maxBytes) return null // Reject oversized header/request line fail-closed
+        out.write(b)
+      }
     }
     return out.toString("US-ASCII")
   }
@@ -945,11 +1113,14 @@ class QrOrderingHttpServer(
   private companion object {
     const val MAX_WORKER_THREADS = 8
     const val SOCKET_READ_TIMEOUT_MS = 5_000
+    const val MAX_HEADERS = 64
     const val MAX_HEADER_LINE_BYTES = 8 * 1024
     const val MAX_TOTAL_HEADERS_BYTES = 16 * 1024
     const val MAX_BODY_BYTES = 256 * 1024
     const val MAX_IMAGE_SERVE_BYTES = 4 * 1024 * 1024
+    const val STREAM_BUFFER_BYTES = 16 * 1024
     const val RATE_WINDOW_MS = 10_000L
     const val MAX_REQUESTS_PER_WINDOW = 60
+    val STRICT_DIGITS_REGEX = Regex("^[0-9]+$")
   }
 }

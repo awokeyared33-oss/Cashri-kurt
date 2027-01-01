@@ -101,6 +101,7 @@ class KJStage2DatabaseScalabilityTest {
         KurtJamboDatabase.MIGRATION_4_5,
         KurtJamboDatabase.MIGRATION_5_6,
         KurtJamboDatabase.MIGRATION_6_7,
+        KurtJamboDatabase.MIGRATION_7_8,
       )
       .allowMainThreadQueries()
       .build()
@@ -163,12 +164,13 @@ class KJStage2DatabaseScalabilityTest {
         KurtJamboDatabase.MIGRATION_4_5,
         KurtJamboDatabase.MIGRATION_5_6,
         KurtJamboDatabase.MIGRATION_6_7,
+        KurtJamboDatabase.MIGRATION_7_8,
       )
       .allowMainThreadQueries()
       .build()
     try {
       val sqlite = migrated.openHelper.readableDatabase
-      assertEquals(7, sqlite.version)
+      assertEquals(8, sqlite.version)
       val indexes = HashSet<String>()
       sqlite.query("SELECT name FROM sqlite_master WHERE type = 'index'").use { c ->
         while (c.moveToNext()) indexes.add(c.getString(0))

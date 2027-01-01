@@ -146,19 +146,15 @@ interface ReportingDao {
     SELECT
       COUNT(*) AS transactionCount,
       COALESCE(SUM(s.grandTotalMinor), 0) AS grossSalesMinor,
-      COALESCE(SUM(MIN(COALESCE(p.cashAmountMinor, 0), MAX(COALESCE(s.grandTotalMinor, 0), 0))), 0) AS cashSalesMinor,
+      COALESCE(SUM(MIN(COALESCE(
+        (SELECT SUM(CASE WHEN pc.method = 'CASH' AND pc.paymentStatus = 'COMPLETED_LOCAL' THEN MAX(pc.amountDueMinor, 0) ELSE 0 END)
+         FROM payments pc WHERE pc.businessId = s.businessId AND pc.saleId = s.saleId),
+        0
+      ), MAX(COALESCE(s.grandTotalMinor, 0), 0))), 0) AS cashSalesMinor,
       COALESCE(SUM(CASE WHEN s.syncStatus IN ('PENDING', 'IN_PROGRESS', 'FAILED') THEN 1 ELSE 0 END), 0) AS pendingSyncCount,
       COALESCE(SUM(CASE WHEN s.saleStatus = 'ACCEPTED_BY_OWNER' AND s.syncStatus = 'SYNCED' THEN 1 ELSE 0 END), 0) AS syncedCount,
       COALESCE(SUM(CASE WHEN s.saleStatus = 'REJECTED_BY_OWNER' THEN 1 ELSE 0 END), 0) AS rejectedSyncCount
     FROM sales s
-    LEFT JOIN (
-      SELECT
-        saleId,
-        COALESCE(SUM(CASE WHEN method = 'CASH' AND paymentStatus = 'COMPLETED_LOCAL' THEN MAX(amountDueMinor, 0) ELSE 0 END), 0) AS cashAmountMinor
-      FROM payments
-      WHERE businessId = :businessId
-      GROUP BY saleId
-    ) p ON p.saleId = s.saleId
     WHERE s.businessId = :businessId
       AND s.currencyCode = :currencyCode
       AND s.saleStatus IN ('COMPLETED_LOCAL', 'PENDING_OWNER_SYNC', 'ACCEPTED_BY_OWNER', 'REJECTED_BY_OWNER')
@@ -180,16 +176,12 @@ interface ReportingDao {
     SELECT
       s.createdAtEpochMs AS createdAtEpochMs,
       s.grandTotalMinor AS grandTotalMinor,
-      MIN(COALESCE(p.cashAmountMinor, 0), MAX(COALESCE(s.grandTotalMinor, 0), 0)) AS cashSalesMinor
+      MIN(COALESCE(
+        (SELECT SUM(CASE WHEN pc.method = 'CASH' AND pc.paymentStatus = 'COMPLETED_LOCAL' THEN MAX(pc.amountDueMinor, 0) ELSE 0 END)
+         FROM payments pc WHERE pc.businessId = s.businessId AND pc.saleId = s.saleId),
+        0
+      ), MAX(COALESCE(s.grandTotalMinor, 0), 0)) AS cashSalesMinor
     FROM sales s
-    LEFT JOIN (
-      SELECT
-        saleId,
-        COALESCE(SUM(CASE WHEN method = 'CASH' AND paymentStatus = 'COMPLETED_LOCAL' THEN MAX(amountDueMinor, 0) ELSE 0 END), 0) AS cashAmountMinor
-      FROM payments
-      WHERE businessId = :businessId
-      GROUP BY saleId
-    ) p ON p.saleId = s.saleId
     WHERE s.businessId = :businessId
       AND s.currencyCode = :currencyCode
       AND s.saleStatus IN ('COMPLETED_LOCAL', 'PENDING_OWNER_SYNC', 'ACCEPTED_BY_OWNER', 'REJECTED_BY_OWNER')
@@ -270,7 +262,11 @@ interface ReportingDao {
       sh.endedAtEpochMs AS endedAtEpochMs,
       COUNT(s.saleId) AS transactionCount,
       COALESCE(SUM(s.grandTotalMinor), 0) AS grossSalesMinor,
-      COALESCE(SUM(MIN(COALESCE(p.cashAmountMinor, 0), MAX(COALESCE(s.grandTotalMinor, 0), 0))), 0) AS cashSalesMinor,
+      COALESCE(SUM(CASE WHEN s.saleId IS NULL THEN 0 ELSE MIN(COALESCE(
+        (SELECT SUM(CASE WHEN pc.method = 'CASH' AND pc.paymentStatus = 'COMPLETED_LOCAL' THEN MAX(pc.amountDueMinor, 0) ELSE 0 END)
+         FROM payments pc WHERE pc.businessId = s.businessId AND pc.saleId = s.saleId),
+        0
+      ), MAX(COALESCE(s.grandTotalMinor, 0), 0)) END), 0) AS cashSalesMinor,
       COALESCE(SUM(CASE WHEN s.syncStatus IN ('PENDING', 'IN_PROGRESS', 'FAILED') THEN 1 ELSE 0 END), 0) AS pendingSyncCount,
       COALESCE(SUM(CASE WHEN s.saleStatus = 'ACCEPTED_BY_OWNER' AND s.syncStatus = 'SYNCED' THEN 1 ELSE 0 END), 0) AS syncedCount
     FROM (
@@ -292,14 +288,6 @@ interface ReportingDao {
       AND s.syncStatus != 'BLOCKED_DEBUG_PREVIEW'
       AND s.createdAtEpochMs >= sh.startedAtEpochMs
       AND (sh.endedAtEpochMs IS NULL OR s.createdAtEpochMs <= sh.endedAtEpochMs)
-    LEFT JOIN (
-      SELECT
-        saleId,
-        COALESCE(SUM(CASE WHEN method = 'CASH' AND paymentStatus = 'COMPLETED_LOCAL' THEN MAX(amountDueMinor, 0) ELSE 0 END), 0) AS cashAmountMinor
-      FROM payments
-      WHERE businessId = :businessId
-      GROUP BY saleId
-    ) p ON p.saleId = s.saleId
     GROUP BY sh.shiftId
     ORDER BY sh.startedAtEpochMs DESC, sh.shiftId DESC
     """,
@@ -337,10 +325,25 @@ interface ReportingDao {
       COALESCE(latestName.cashierDisplayName, s.cashierId) AS cashierDisplayNameSnapshot,
       COUNT(*) AS transactionCount,
       COALESCE(SUM(s.grandTotalMinor), 0) AS grossSalesMinor,
-      COALESCE(SUM(MIN(COALESCE(p.cashAmountMinor, 0), MAX(COALESCE(s.grandTotalMinor, 0), 0))), 0) AS cashSalesMinor,
+      COALESCE(SUM(MIN(COALESCE(p.cashPaidMinor, 0), MAX(COALESCE(s.grandTotalMinor, 0), 0))), 0) AS cashSalesMinor,
       COALESCE(SUM(CASE WHEN s.syncStatus IN ('PENDING', 'IN_PROGRESS', 'FAILED') THEN 1 ELSE 0 END), 0) AS pendingSyncCount,
       COALESCE(SUM(CASE WHEN s.saleStatus = 'ACCEPTED_BY_OWNER' AND s.syncStatus = 'SYNCED' THEN 1 ELSE 0 END), 0) AS syncedCount
     FROM sales s
+    LEFT JOIN (
+      SELECT
+        pc.saleId AS saleId,
+        SUM(CASE WHEN pc.method = 'CASH' AND pc.paymentStatus = 'COMPLETED_LOCAL' THEN MAX(pc.amountDueMinor, 0) ELSE 0 END) AS cashPaidMinor
+      FROM payments pc
+      INNER JOIN sales sf ON sf.saleId = pc.saleId AND sf.businessId = pc.businessId
+      WHERE sf.businessId = :businessId
+        AND sf.currencyCode = :currencyCode
+        AND sf.saleStatus IN ('COMPLETED_LOCAL', 'PENDING_OWNER_SYNC', 'ACCEPTED_BY_OWNER', 'REJECTED_BY_OWNER')
+        AND sf.sessionSource = 'OWNER_AUTHENTICATED'
+        AND sf.syncStatus != 'BLOCKED_DEBUG_PREVIEW'
+        AND (:startEpochMs IS NULL OR sf.createdAtEpochMs >= :startEpochMs)
+        AND (:endEpochMsExclusive IS NULL OR sf.createdAtEpochMs < :endEpochMsExclusive)
+      GROUP BY pc.saleId
+    ) p ON p.saleId = s.saleId
     LEFT JOIN (
       SELECT
         latestTie.cashierId AS cashierId,
@@ -376,14 +379,6 @@ interface ReportingDao {
       ) latestTie
       INNER JOIN sales s_name ON s_name.saleId = latestTie.maxSaleId
     ) latestName ON latestName.cashierId = s.cashierId
-    LEFT JOIN (
-      SELECT
-        saleId,
-        COALESCE(SUM(CASE WHEN method = 'CASH' AND paymentStatus = 'COMPLETED_LOCAL' THEN MAX(amountDueMinor, 0) ELSE 0 END), 0) AS cashAmountMinor
-      FROM payments
-      WHERE businessId = :businessId
-      GROUP BY saleId
-    ) p ON p.saleId = s.saleId
     WHERE s.businessId = :businessId
       AND s.currencyCode = :currencyCode
       AND s.saleStatus IN ('COMPLETED_LOCAL', 'PENDING_OWNER_SYNC', 'ACCEPTED_BY_OWNER', 'REJECTED_BY_OWNER')
@@ -410,7 +405,11 @@ interface ReportingDao {
       sh.endedAtEpochMs AS endedAtEpochMs,
       COUNT(s.saleId) AS transactionCount,
       COALESCE(SUM(s.grandTotalMinor), 0) AS grossSalesMinor,
-      COALESCE(SUM(MIN(COALESCE(p.cashAmountMinor, 0), MAX(COALESCE(s.grandTotalMinor, 0), 0))), 0) AS cashSalesMinor,
+      COALESCE(SUM(CASE WHEN s.saleId IS NULL THEN 0 ELSE MIN(COALESCE(
+        (SELECT SUM(CASE WHEN pc.method = 'CASH' AND pc.paymentStatus = 'COMPLETED_LOCAL' THEN MAX(pc.amountDueMinor, 0) ELSE 0 END)
+         FROM payments pc WHERE pc.businessId = s.businessId AND pc.saleId = s.saleId),
+        0
+      ), MAX(COALESCE(s.grandTotalMinor, 0), 0)) END), 0) AS cashSalesMinor,
       COALESCE(SUM(CASE WHEN s.syncStatus IN ('PENDING', 'IN_PROGRESS', 'FAILED') THEN 1 ELSE 0 END), 0) AS pendingSyncCount,
       COALESCE(SUM(CASE WHEN s.saleStatus = 'ACCEPTED_BY_OWNER' AND s.syncStatus = 'SYNCED' THEN 1 ELSE 0 END), 0) AS syncedCount
     FROM (
@@ -437,14 +436,6 @@ interface ReportingDao {
       AND s.syncStatus != 'BLOCKED_DEBUG_PREVIEW'
       AND s.createdAtEpochMs >= sh.startedAtEpochMs
       AND (sh.endedAtEpochMs IS NULL OR s.createdAtEpochMs <= sh.endedAtEpochMs)
-    LEFT JOIN (
-      SELECT
-        saleId,
-        COALESCE(SUM(CASE WHEN method = 'CASH' AND paymentStatus = 'COMPLETED_LOCAL' THEN MAX(amountDueMinor, 0) ELSE 0 END), 0) AS cashAmountMinor
-      FROM payments
-      WHERE businessId = :businessId
-      GROUP BY saleId
-    ) p ON p.saleId = s.saleId
     GROUP BY sh.shiftId
     ORDER BY sh.startedAtEpochMs DESC, sh.shiftId DESC
     """
@@ -454,12 +445,22 @@ interface ReportingDao {
     """
     SELECT
       s.localReference AS localReference,
-      p.localPaymentReference AS paymentReference,
+      (SELECT MIN(pr.localPaymentReference) FROM payments pr WHERE pr.businessId = s.businessId AND pr.saleId = s.saleId) AS paymentReference,
       s.createdAtEpochMs AS createdAtEpochMs,
       s.cashierId AS cashierId,
       s.cashierDisplayName AS cashierDisplayName,
-      p.method AS paymentMethod,
-      COALESCE(si.itemCount, 0) AS itemCount,
+      (
+        SELECT CASE
+          WHEN COUNT(DISTINCT pf.method) = 1 THEN MIN(pf.method)
+          WHEN COUNT(DISTINCT pf.method) > 1 THEN 'MIXED'
+          ELSE NULL
+        END
+        FROM payments pf WHERE pf.businessId = s.businessId AND pf.saleId = s.saleId
+      ) AS paymentMethod,
+      COALESCE(
+        (SELECT SUM(si.quantity) FROM sale_items si WHERE si.businessId = s.businessId AND si.saleId = s.saleId),
+        0
+      ) AS itemCount,
       s.subtotalMinor AS subtotalMinor,
       s.discountAmountMinor AS discountAmountMinor,
       s.grandTotalMinor AS grandTotalMinor,
@@ -468,27 +469,6 @@ interface ReportingDao {
       s.saleStatus AS saleStatus,
       s.syncStatus AS syncStatus
     FROM sales s
-    LEFT JOIN (
-      SELECT
-        saleId,
-        CASE
-          WHEN COUNT(DISTINCT method) = 1 THEN MIN(method)
-          WHEN COUNT(DISTINCT method) > 1 THEN 'MIXED'
-          ELSE NULL
-        END AS method,
-        MIN(localPaymentReference) AS localPaymentReference
-      FROM payments
-      WHERE businessId = :businessId
-      GROUP BY saleId
-    ) p ON p.saleId = s.saleId
-    LEFT JOIN (
-      SELECT
-        saleId,
-        COALESCE(SUM(quantity), 0) AS itemCount
-      FROM sale_items
-      WHERE businessId = :businessId
-      GROUP BY saleId
-    ) si ON si.saleId = s.saleId
     WHERE s.businessId = :businessId
       AND s.saleStatus IN ('COMPLETED_LOCAL', 'PENDING_OWNER_SYNC', 'ACCEPTED_BY_OWNER', 'REJECTED_BY_OWNER')
       AND s.sessionSource = 'OWNER_AUTHENTICATED'

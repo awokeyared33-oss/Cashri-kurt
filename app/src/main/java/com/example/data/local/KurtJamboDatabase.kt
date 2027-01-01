@@ -20,8 +20,19 @@ import androidx.sqlite.db.SupportSQLiteDatabase
     LocalSyncOutboxEntity::class,
     LocalStaffProfileEntity::class,
     LocalShiftEntity::class,
+    CustomerEntity::class,
+    InventoryMovementEntity::class,
+    StockTransferEntity::class,
+    StockTransferItemEntity::class,
+    RefundEntity::class,
+    RefundItemEntity::class,
+    SecurityAuditLogEntity::class,
+    BusinessEventEntity::class,
+    OwnerV2PendingSequenceEntity::class,
+    ProductImageSyncMetaEntity::class,
+    DailySalesRollupEntity::class,
   ],
-  version = 7,
+  version = 8,
   exportSchema = true,
 )
 abstract class KurtJamboDatabase : RoomDatabase() {
@@ -30,6 +41,12 @@ abstract class KurtJamboDatabase : RoomDatabase() {
   abstract fun saleDao(): SaleDao
   abstract fun staffShiftDao(): StaffShiftDao
   abstract fun reportingDao(): ReportingDao
+  abstract fun customerDao(): CustomerDao
+  abstract fun inventoryMovementDao(): InventoryMovementDao
+  abstract fun stockTransferDao(): StockTransferDao
+  abstract fun refundDao(): RefundDao
+  abstract fun auditAndEventDao(): AuditAndEventDao
+  abstract fun syncMetadataDao(): SyncMetadataDao
 
   companion object {
     const val DATABASE_NAME = "kurt_jambo_cashier.db"
@@ -339,7 +356,308 @@ abstract class KurtJamboDatabase : RoomDatabase() {
       }
     }
 
-    const val SCHEMA_VERSION = 7
+    /**
+     * Explicit non-destructive migration from v7 to v8 for 3-year high-volume production hardening.
+     * Adds:
+     * - nullable/defaulted columns on `sales`, `sale_items`, and `products` (zero row loss)
+     * - lowercase search helper columns backfilled cleanly for API 24+ prefix index scans
+     * - `customers`, `inventory_movements`, `stock_transfers`, `stock_transfer_items`,
+     *   `refunds`, `refund_items`, `security_audit_logs`, `business_events`,
+     *   `owner_v2_pending_sequences`, `product_image_sync_meta`, and `daily_sales_rollups`
+     */
+    val MIGRATION_7_8: Migration = object : Migration(7, 8) {
+      override fun migrate(db: SupportSQLiteDatabase) {
+        // Additive columns on existing tables
+        db.execSQL("ALTER TABLE `sales` ADD COLUMN `shiftId` TEXT")
+        db.execSQL("ALTER TABLE `sales` ADD COLUMN `customerId` TEXT")
+        db.execSQL("ALTER TABLE `sales` ADD COLUMN `localReferenceLower` TEXT")
+        db.execSQL("UPDATE `sales` SET `localReferenceLower` = LOWER(`localReference`) WHERE `localReferenceLower` IS NULL")
+        db.execSQL(
+          "CREATE INDEX IF NOT EXISTS `index_sales_businessId_shiftId_createdAtEpochMs` ON `sales` (`businessId`, `shiftId`, `createdAtEpochMs`)",
+        )
+        db.execSQL(
+          "CREATE INDEX IF NOT EXISTS `index_sales_businessId_customerId_createdAtEpochMs` ON `sales` (`businessId`, `customerId`, `createdAtEpochMs`)",
+        )
+        db.execSQL(
+          "CREATE INDEX IF NOT EXISTS `index_sales_businessId_localReferenceLower` ON `sales` (`businessId`, `localReferenceLower`)",
+        )
+
+        db.execSQL("ALTER TABLE `sale_items` ADD COLUMN `costPriceSnapshotMinor` INTEGER")
+        db.execSQL("ALTER TABLE `sale_items` ADD COLUMN `isWeightBased` INTEGER NOT NULL DEFAULT 0")
+        db.execSQL("ALTER TABLE `sale_items` ADD COLUMN `weightGrams` INTEGER")
+        db.execSQL("ALTER TABLE `sale_items` ADD COLUMN `weightLabel` TEXT")
+
+        db.execSQL("ALTER TABLE `products` ADD COLUMN `costPriceMinor` INTEGER")
+        db.execSQL("ALTER TABLE `products` ADD COLUMN `nameLower` TEXT")
+        db.execSQL("UPDATE `products` SET `nameLower` = LOWER(`name`) WHERE `nameLower` IS NULL")
+        db.execSQL(
+          "CREATE INDEX IF NOT EXISTS `index_products_businessId_nameLower` ON `products` (`businessId`, `nameLower`)",
+        )
+
+        // 1. customers
+        db.execSQL(
+          """
+          CREATE TABLE IF NOT EXISTS `customers` (
+            `customerId` TEXT NOT NULL,
+            `businessId` TEXT NOT NULL,
+            `fullName` TEXT NOT NULL,
+            `nameLower` TEXT NOT NULL,
+            `phoneRaw` TEXT NOT NULL,
+            `phoneNormalized` TEXT NOT NULL,
+            `email` TEXT,
+            `notes` TEXT,
+            `totalSpentMinor` INTEGER NOT NULL,
+            `visitCount` INTEGER NOT NULL,
+            `lastVisitAtEpochMs` INTEGER,
+            `status` TEXT NOT NULL,
+            `mergedIntoCustomerId` TEXT,
+            `createdAtEpochMs` INTEGER NOT NULL,
+            `updatedAtEpochMs` INTEGER NOT NULL,
+            PRIMARY KEY(`customerId`)
+          )
+          """.trimIndent(),
+        )
+        db.execSQL("CREATE INDEX IF NOT EXISTS `index_customers_businessId_phoneNormalized` ON `customers` (`businessId`, `phoneNormalized`)")
+        db.execSQL("CREATE INDEX IF NOT EXISTS `index_customers_businessId_nameLower` ON `customers` (`businessId`, `nameLower`)")
+        db.execSQL("CREATE INDEX IF NOT EXISTS `index_customers_businessId_lastVisitAtEpochMs` ON `customers` (`businessId`, `lastVisitAtEpochMs`)")
+        db.execSQL("CREATE INDEX IF NOT EXISTS `index_customers_businessId_status` ON `customers` (`businessId`, `status`)")
+
+        // 2. inventory_movements
+        db.execSQL(
+          """
+          CREATE TABLE IF NOT EXISTS `inventory_movements` (
+            `movementId` TEXT NOT NULL,
+            `businessId` TEXT NOT NULL,
+            `productId` TEXT NOT NULL,
+            `movementType` TEXT NOT NULL,
+            `quantityDelta` INTEGER NOT NULL,
+            `quantityBefore` INTEGER NOT NULL,
+            `quantityAfter` INTEGER NOT NULL,
+            `unitLabel` TEXT NOT NULL,
+            `sourceTransactionType` TEXT NOT NULL,
+            `sourceTransactionId` TEXT NOT NULL,
+            `staffId` TEXT NOT NULL,
+            `staffName` TEXT NOT NULL,
+            `reason` TEXT NOT NULL,
+            `idempotencyKey` TEXT NOT NULL,
+            `createdAtEpochMs` INTEGER NOT NULL,
+            PRIMARY KEY(`movementId`)
+          )
+          """.trimIndent(),
+        )
+        db.execSQL("CREATE UNIQUE INDEX IF NOT EXISTS `index_inventory_movements_businessId_idempotencyKey` ON `inventory_movements` (`businessId`, `idempotencyKey`)")
+        db.execSQL("CREATE INDEX IF NOT EXISTS `index_inventory_movements_businessId_productId_createdAtEpochMs` ON `inventory_movements` (`businessId`, `productId`, `createdAtEpochMs`)")
+        db.execSQL("CREATE INDEX IF NOT EXISTS `index_inventory_movements_businessId_movementType_createdAtEpochMs` ON `inventory_movements` (`businessId`, `movementType`, `createdAtEpochMs`)")
+        db.execSQL("CREATE INDEX IF NOT EXISTS `index_inventory_movements_businessId_sourceTransactionId` ON `inventory_movements` (`businessId`, `sourceTransactionId`)")
+
+        // 3. stock_transfers & stock_transfer_items
+        db.execSQL(
+          """
+          CREATE TABLE IF NOT EXISTS `stock_transfers` (
+            `transferId` TEXT NOT NULL,
+            `transferReference` TEXT NOT NULL,
+            `businessId` TEXT NOT NULL,
+            `idempotencyKey` TEXT NOT NULL,
+            `sourceLocationId` TEXT NOT NULL,
+            `destinationLocationId` TEXT NOT NULL,
+            `status` TEXT NOT NULL,
+            `requestedByStaffId` TEXT NOT NULL,
+            `requestedByStaffName` TEXT NOT NULL,
+            `authorizedByStaffId` TEXT,
+            `authorizedByStaffName` TEXT,
+            `dispatchedByStaffId` TEXT,
+            `receivedByStaffId` TEXT,
+            `notes` TEXT NOT NULL,
+            `rejectionReason` TEXT,
+            `createdAtEpochMs` INTEGER NOT NULL,
+            `authorizedAtEpochMs` INTEGER,
+            `dispatchedAtEpochMs` INTEGER,
+            `receivedAtEpochMs` INTEGER,
+            `updatedAtEpochMs` INTEGER NOT NULL,
+            PRIMARY KEY(`transferId`)
+          )
+          """.trimIndent(),
+        )
+        db.execSQL("CREATE UNIQUE INDEX IF NOT EXISTS `index_stock_transfers_businessId_idempotencyKey` ON `stock_transfers` (`businessId`, `idempotencyKey`)")
+        db.execSQL("CREATE INDEX IF NOT EXISTS `index_stock_transfers_businessId_status_createdAtEpochMs` ON `stock_transfers` (`businessId`, `status`, `createdAtEpochMs`)")
+        db.execSQL("CREATE UNIQUE INDEX IF NOT EXISTS `index_stock_transfers_businessId_transferReference` ON `stock_transfers` (`businessId`, `transferReference`)")
+
+        db.execSQL(
+          """
+          CREATE TABLE IF NOT EXISTS `stock_transfer_items` (
+            `transferItemId` TEXT NOT NULL,
+            `transferId` TEXT NOT NULL,
+            `businessId` TEXT NOT NULL,
+            `productId` TEXT NOT NULL,
+            `productNameSnapshot` TEXT NOT NULL,
+            `requestedQuantity` INTEGER NOT NULL,
+            `dispatchedQuantity` INTEGER NOT NULL,
+            `receivedQuantity` INTEGER NOT NULL,
+            `discrepancyQuantity` INTEGER NOT NULL,
+            `unitLabel` TEXT NOT NULL,
+            `notes` TEXT NOT NULL,
+            PRIMARY KEY(`transferItemId`),
+            FOREIGN KEY(`transferId`) REFERENCES `stock_transfers`(`transferId`) ON UPDATE NO ACTION ON DELETE RESTRICT
+          )
+          """.trimIndent(),
+        )
+        db.execSQL("CREATE INDEX IF NOT EXISTS `index_stock_transfer_items_transferId` ON `stock_transfer_items` (`transferId`)")
+        db.execSQL("CREATE INDEX IF NOT EXISTS `index_stock_transfer_items_businessId_transferId` ON `stock_transfer_items` (`businessId`, `transferId`)")
+        db.execSQL("CREATE INDEX IF NOT EXISTS `index_stock_transfer_items_businessId_productId` ON `stock_transfer_items` (`businessId`, `productId`)")
+
+        // 4. refunds & refund_items
+        db.execSQL(
+          """
+          CREATE TABLE IF NOT EXISTS `refunds` (
+            `refundId` TEXT NOT NULL,
+            `refundReference` TEXT NOT NULL,
+            `businessId` TEXT NOT NULL,
+            `idempotencyKey` TEXT NOT NULL,
+            `originalSaleId` TEXT NOT NULL,
+            `originalPaymentId` TEXT NOT NULL,
+            `recordType` TEXT NOT NULL,
+            `currencyCode` TEXT NOT NULL,
+            `totalRefundMinor` INTEGER NOT NULL,
+            `taxRefundMinor` INTEGER NOT NULL,
+            `reason` TEXT NOT NULL,
+            `authorizedByStaffId` TEXT NOT NULL,
+            `authorizedByStaffName` TEXT NOT NULL,
+            `deviceId` TEXT NOT NULL,
+            `syncStatus` TEXT NOT NULL,
+            `createdAtEpochMs` INTEGER NOT NULL,
+            PRIMARY KEY(`refundId`),
+            FOREIGN KEY(`originalSaleId`) REFERENCES `sales`(`saleId`) ON UPDATE NO ACTION ON DELETE RESTRICT
+          )
+          """.trimIndent(),
+        )
+        db.execSQL("CREATE UNIQUE INDEX IF NOT EXISTS `index_refunds_businessId_idempotencyKey` ON `refunds` (`businessId`, `idempotencyKey`)")
+        db.execSQL("CREATE INDEX IF NOT EXISTS `index_refunds_businessId_originalSaleId_createdAtEpochMs` ON `refunds` (`businessId`, `originalSaleId`, `createdAtEpochMs`)")
+        db.execSQL("CREATE INDEX IF NOT EXISTS `index_refunds_businessId_createdAtEpochMs` ON `refunds` (`businessId`, `createdAtEpochMs`)")
+        db.execSQL("CREATE INDEX IF NOT EXISTS `index_refunds_businessId_recordType` ON `refunds` (`businessId`, `recordType`)")
+        db.execSQL("CREATE INDEX IF NOT EXISTS `index_refunds_originalSaleId` ON `refunds` (`originalSaleId`)")
+
+        db.execSQL(
+          """
+          CREATE TABLE IF NOT EXISTS `refund_items` (
+            `refundItemId` TEXT NOT NULL,
+            `refundId` TEXT NOT NULL,
+            `businessId` TEXT NOT NULL,
+            `originalSaleItemId` TEXT NOT NULL,
+            `productId` TEXT NOT NULL,
+            `productNameSnapshot` TEXT NOT NULL,
+            `refundedQuantity` INTEGER NOT NULL,
+            `refundedAmountMinor` INTEGER NOT NULL,
+            `taxAllocationRefundMinor` INTEGER NOT NULL,
+            `restoreStock` INTEGER NOT NULL,
+            PRIMARY KEY(`refundItemId`),
+            FOREIGN KEY(`refundId`) REFERENCES `refunds`(`refundId`) ON UPDATE NO ACTION ON DELETE RESTRICT
+          )
+          """.trimIndent(),
+        )
+        db.execSQL("CREATE INDEX IF NOT EXISTS `index_refund_items_refundId` ON `refund_items` (`refundId`)")
+        db.execSQL("CREATE INDEX IF NOT EXISTS `index_refund_items_businessId_originalSaleItemId` ON `refund_items` (`businessId`, `originalSaleItemId`)")
+
+        // 5. security_audit_logs
+        db.execSQL(
+          """
+          CREATE TABLE IF NOT EXISTS `security_audit_logs` (
+            `auditId` TEXT NOT NULL,
+            `businessId` TEXT NOT NULL,
+            `actorStaffId` TEXT NOT NULL,
+            `actorRole` TEXT NOT NULL,
+            `actorName` TEXT NOT NULL,
+            `deviceId` TEXT NOT NULL,
+            `actionType` TEXT NOT NULL,
+            `outcome` TEXT NOT NULL,
+            `sourceEntityType` TEXT NOT NULL,
+            `sourceEntityId` TEXT NOT NULL,
+            `redactedDetails` TEXT NOT NULL,
+            `createdAtEpochMs` INTEGER NOT NULL,
+            PRIMARY KEY(`auditId`)
+          )
+          """.trimIndent(),
+        )
+        db.execSQL("CREATE INDEX IF NOT EXISTS `index_security_audit_logs_businessId_createdAtEpochMs` ON `security_audit_logs` (`businessId`, `createdAtEpochMs`)")
+        db.execSQL("CREATE INDEX IF NOT EXISTS `index_security_audit_logs_businessId_actionType_createdAtEpochMs` ON `security_audit_logs` (`businessId`, `actionType`, `createdAtEpochMs`)")
+        db.execSQL("CREATE INDEX IF NOT EXISTS `index_security_audit_logs_businessId_actorStaffId_createdAtEpochMs` ON `security_audit_logs` (`businessId`, `actorStaffId`, `createdAtEpochMs`)")
+
+        // 6. business_events
+        db.execSQL(
+          """
+          CREATE TABLE IF NOT EXISTS `business_events` (
+            `eventId` TEXT NOT NULL,
+            `businessId` TEXT NOT NULL,
+            `deviceId` TEXT NOT NULL,
+            `eventType` TEXT NOT NULL,
+            `sourceTransactionId` TEXT NOT NULL,
+            `idempotencyKey` TEXT NOT NULL,
+            `schemaVersion` INTEGER NOT NULL,
+            `payloadJson` TEXT NOT NULL,
+            `syncStatus` TEXT NOT NULL,
+            `createdAtEpochMs` INTEGER NOT NULL,
+            PRIMARY KEY(`eventId`)
+          )
+          """.trimIndent(),
+        )
+        db.execSQL("CREATE UNIQUE INDEX IF NOT EXISTS `index_business_events_businessId_idempotencyKey` ON `business_events` (`businessId`, `idempotencyKey`)")
+        db.execSQL("CREATE INDEX IF NOT EXISTS `index_business_events_businessId_eventType_createdAtEpochMs` ON `business_events` (`businessId`, `eventType`, `createdAtEpochMs`)")
+        db.execSQL("CREATE INDEX IF NOT EXISTS `index_business_events_businessId_sourceTransactionId` ON `business_events` (`businessId`, `sourceTransactionId`)")
+        db.execSQL("CREATE INDEX IF NOT EXISTS `index_business_events_businessId_createdAtEpochMs` ON `business_events` (`businessId`, `createdAtEpochMs`)")
+
+        // 7. owner_v2_pending_sequences
+        db.execSQL(
+          """
+          CREATE TABLE IF NOT EXISTS `owner_v2_pending_sequences` (
+            `clientTransactionId` TEXT NOT NULL,
+            `businessId` TEXT NOT NULL,
+            `sequenceNumber` INTEGER NOT NULL,
+            `createdAtEpochMs` INTEGER NOT NULL,
+            PRIMARY KEY(`clientTransactionId`)
+          )
+          """.trimIndent(),
+        )
+        db.execSQL("CREATE INDEX IF NOT EXISTS `index_owner_v2_pending_sequences_businessId_createdAtEpochMs` ON `owner_v2_pending_sequences` (`businessId`, `createdAtEpochMs`)")
+
+        // 8. product_image_sync_meta
+        db.execSQL(
+          """
+          CREATE TABLE IF NOT EXISTS `product_image_sync_meta` (
+            `businessId` TEXT NOT NULL,
+            `productId` TEXT NOT NULL,
+            `imageUpdatedAtMs` INTEGER NOT NULL,
+            `contentSha256` TEXT,
+            `updatedAtMs` INTEGER NOT NULL,
+            PRIMARY KEY(`businessId`, `productId`)
+          )
+          """.trimIndent(),
+        )
+        db.execSQL("CREATE INDEX IF NOT EXISTS `index_product_image_sync_meta_businessId_updatedAtMs` ON `product_image_sync_meta` (`businessId`, `updatedAtMs`)")
+
+        // 9. daily_sales_rollups
+        db.execSQL(
+          """
+          CREATE TABLE IF NOT EXISTS `daily_sales_rollups` (
+            `businessId` TEXT NOT NULL,
+            `dayKey` TEXT NOT NULL,
+            `currencyCode` TEXT NOT NULL,
+            `transactionCount` INTEGER NOT NULL,
+            `grossSalesMinor` INTEGER NOT NULL,
+            `discountTotalMinor` INTEGER NOT NULL,
+            `taxTotalMinor` INTEGER NOT NULL,
+            `refundCount` INTEGER NOT NULL,
+            `refundTotalMinor` INTEGER NOT NULL,
+            `netSalesMinor` INTEGER NOT NULL,
+            `totalItemsSold` INTEGER NOT NULL DEFAULT 0,
+            `updatedAtEpochMs` INTEGER NOT NULL,
+            PRIMARY KEY(`businessId`, `dayKey`, `currencyCode`)
+          )
+          """.trimIndent(),
+        )
+        db.execSQL("CREATE INDEX IF NOT EXISTS `index_daily_sales_rollups_businessId_currencyCode_dayKey` ON `daily_sales_rollups` (`businessId`, `currencyCode`, `dayKey`)")
+      }
+    }
+
+    const val SCHEMA_VERSION = 8
 
     /**
      * Builds the production [RoomDatabase.Callback] that enforces `PRAGMA synchronous = FULL`
@@ -408,8 +726,17 @@ abstract class KurtJamboDatabase : RoomDatabase() {
     private fun buildProtectedInstance(appContext: Context): KurtJamboDatabase =
       DatabaseRecoveryGate.runExclusiveMigrationBlocking {
         val dbFile = appContext.getDatabasePath(DATABASE_NAME)
+        val qrDbFile = appContext.getDatabasePath(com.example.data.qr.KjQrOrderingDatabase.DATABASE_NAME)
+        val productImagesDir = java.io.File(appContext.filesDir, com.example.data.catalog.ProductImageStorage.MEDIA_SUBDIR_PATH)
+        com.example.data.backup.FullBackupArchiveV3.recoverInterruptedV3RestoreIfNeeded(
+          mainDbFile = dbFile,
+          qrDbFile = qrDbFile,
+          productImagesDir = productImagesDir,
+        )
         com.example.data.backup.PortableBackupManager.recoverInterruptedRestoreIfNeeded(dbFile)
-        if (com.example.data.backup.PortableBackupManager.hasPendingRecoveryMarker(dbFile)) {
+        if (com.example.data.backup.PortableBackupManager.hasPendingRecoveryMarker(dbFile) ||
+          com.example.data.backup.FullBackupArchiveV3.hasPendingV3RecoveryMarker(dbFile)
+        ) {
           throw IllegalStateException(
             "An interrupted database restore could not be verified automatically. " +
               "Recovery files have been preserved safely; do not delete app data.",
@@ -441,6 +768,7 @@ abstract class KurtJamboDatabase : RoomDatabase() {
             MIGRATION_4_5,
             MIGRATION_5_6,
             MIGRATION_6_7,
+            MIGRATION_7_8,
           )
           .addCallback(
             createDurabilityCallback(

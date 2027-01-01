@@ -414,7 +414,7 @@ class KJBatch8StaffAndShiftOperationsTest {
     try {
       val db1 = Room.databaseBuilder(context, KurtJamboDatabase::class.java, dbFile.absolutePath)
         .allowMainThreadQueries()
-        .addMigrations(KurtJamboDatabase.MIGRATION_1_2, KurtJamboDatabase.MIGRATION_2_3, KurtJamboDatabase.MIGRATION_3_4, KurtJamboDatabase.MIGRATION_4_5, KurtJamboDatabase.MIGRATION_5_6, KurtJamboDatabase.MIGRATION_6_7)
+        .addMigrations(KurtJamboDatabase.MIGRATION_1_2, KurtJamboDatabase.MIGRATION_2_3, KurtJamboDatabase.MIGRATION_3_4, KurtJamboDatabase.MIGRATION_4_5, KurtJamboDatabase.MIGRATION_5_6, KurtJamboDatabase.MIGRATION_6_7, KurtJamboDatabase.MIGRATION_7_8)
         .build()
       val repo1 = RoomStaffAndShiftRepository(db1.staffShiftDao(), clockMs = { fakeNowMs })
       val c1 = session(cashierId = "csh_1", displayName = "Hanna", businessId = bizA)
@@ -424,7 +424,7 @@ class KJBatch8StaffAndShiftOperationsTest {
       // Simulate restart by reopening database file
       val db2 = Room.databaseBuilder(context, KurtJamboDatabase::class.java, dbFile.absolutePath)
         .allowMainThreadQueries()
-        .addMigrations(KurtJamboDatabase.MIGRATION_1_2, KurtJamboDatabase.MIGRATION_2_3, KurtJamboDatabase.MIGRATION_3_4, KurtJamboDatabase.MIGRATION_4_5, KurtJamboDatabase.MIGRATION_5_6, KurtJamboDatabase.MIGRATION_6_7)
+        .addMigrations(KurtJamboDatabase.MIGRATION_1_2, KurtJamboDatabase.MIGRATION_2_3, KurtJamboDatabase.MIGRATION_3_4, KurtJamboDatabase.MIGRATION_4_5, KurtJamboDatabase.MIGRATION_5_6, KurtJamboDatabase.MIGRATION_6_7, KurtJamboDatabase.MIGRATION_7_8)
         .build()
       val repo2 = RoomStaffAndShiftRepository(db2.staffShiftDao(), clockMs = { fakeNowMs + 60_000L })
       val restored = runBlocking { repo2.getActiveShift(c1) }
@@ -523,6 +523,7 @@ class KJBatch8StaffAndShiftOperationsTest {
           KurtJamboDatabase.MIGRATION_4_5,
           KurtJamboDatabase.MIGRATION_5_6,
           KurtJamboDatabase.MIGRATION_6_7,
+          KurtJamboDatabase.MIGRATION_7_8,
         )
         .build()
 

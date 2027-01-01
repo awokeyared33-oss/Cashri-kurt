@@ -1,0 +1,508 @@
+/app/applet/app/src/main/java/com/example/data/security/FinancialConfigStorage.kt:86: Warning: Consider using apply() instead; commit writes its data to persistent storage immediately, whereas apply will handle it in the background [ApplySharedPref]
+        .commit()
+         ~~~~~~~~
+/app/applet/app/src/main/java/com/example/data/security/FinancialConfigStorage.kt:133: Warning: Consider using apply() instead; commit writes its data to persistent storage immediately, whereas apply will handle it in the background [ApplySharedPref]
+      .commit()
+       ~~~~~~~~
+/app/applet/app/src/main/java/com/example/data/qr/QrTokenStorage.kt:222: Warning: Consider using apply() instead; commit writes its data to persistent storage immediately, whereas apply will handle it in the background [ApplySharedPref]
+        prefs.edit().putStringSet(key, current).commit()
+                                                ~~~~~~~~
+
+   Explanation for issues of type "ApplySharedPref":
+   Consider using apply() instead of commit on shared preferences. Whereas
+   commit blocks and writes its data to persistent storage immediately, apply
+   will handle it in the background.
+
+/app/applet/gradle/wrapper/gradle-wrapper.properties:3: Warning: A newer version of Gradle than 9.3.1 is available: 9.9.4 [AndroidGradlePluginVersion]
+distributionUrl=https\://services.gradle.org/distributions/gradle-9.3.1-bin.zip
+                ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+/app/applet/gradle/libs.versions.toml:2: Warning: A newer version of com.android.application than 9.1.1 is available: 9.5.3 [AndroidGradlePluginVersion]
+agp = "9.1.1"
+      ~~~~~~~
+
+   Explanation for issues of type "AndroidGradlePluginVersion":
+   This detector looks for usage of the Android Gradle Plugin where the
+   version you are using is not the current stable release. Using older
+   versions is fine, and there are cases where you deliberately want to stick
+   with an older version. However, you may simply not be aware that a more
+   recent version is available, and that is what this lint check helps find.
+
+/app/applet/gradle/libs.versions.toml:3: Warning: A newer version of androidx.core:core-ktx than 1.18.0 is available: 1.20.0 [GradleDependency]
+coreKtx = "1.18.0"
+          ~~~~~~~~
+/app/applet/gradle/libs.versions.toml:7: Warning: A newer version of androidx.lifecycle:lifecycle-runtime-ktx than 2.8.7 is available: 2.11.1 [GradleDependency]
+lifecycleRuntimeKtx = "2.8.7"
+                      ~~~~~~~
+/app/applet/gradle/libs.versions.toml:8: Warning: A newer version of androidx.lifecycle:lifecycle-viewmodel-compose than 2.8.7 is available: 2.11.1 [GradleDependency]
+lifecycleViewmodelCompose = "2.8.7"
+                            ~~~~~~~
+/app/applet/gradle/libs.versions.toml:9: Warning: A newer version of androidx.lifecycle:lifecycle-runtime-compose than 2.8.7 is available: 2.11.1 [GradleDependency]
+lifecycleRuntimeCompose = "2.8.7"
+                          ~~~~~~~
+/app/applet/gradle/libs.versions.toml:10: Warning: A newer version of androidx.activity:activity-compose than 1.10.1 is available: 1.13.1 [GradleDependency]
+activityCompose = "1.10.1"
+                  ~~~~~~~~
+/app/applet/gradle/libs.versions.toml:12: Warning: A newer version of androidx.compose:compose-bom than 2026.06.01 is available: 2026.12.00 [GradleDependency]
+composeBom = "2026.06.01"
+             ~~~~~~~~~~~~
+/app/applet/gradle/libs.versions.toml:14: Warning: A newer version of androidx.navigation:navigation-compose than 2.8.9 is available: 2.10.2 [GradleDependency]
+navigationCompose = "2.8.9"
+                    ~~~~~~~
+/app/applet/gradle/libs.versions.toml:15: Warning: A newer version of androidx.room:room-runtime than 2.7.0 is available: 2.8.5 [GradleDependency]
+roomRuntime = "2.7.0"
+              ~~~~~~~
+/app/applet/gradle/libs.versions.toml:16: Warning: A newer version of androidx.room:room-ktx than 2.7.0 is available: 2.8.5 [GradleDependency]
+roomKtx = "2.7.0"
+          ~~~~~~~
+/app/applet/gradle/libs.versions.toml:17: Warning: A newer version of androidx.room:room-compiler than 2.7.0 is available: 2.8.5 [GradleDependency]
+roomCompiler = "2.7.0"
+               ~~~~~~~
+/app/applet/gradle/libs.versions.toml:19: Warning: A newer version of androidx.test:core than 1.6.1 is available: 1.7.0 [GradleDependency]
+core = "1.6.1"
+       ~~~~~~~
+/app/applet/gradle/libs.versions.toml:20: Warning: A newer version of androidx.test:runner than 1.6.2 is available: 1.7.0 [GradleDependency]
+runner = "1.6.2"
+         ~~~~~~~
+/app/applet/gradle/libs.versions.toml:27: Warning: A newer version of com.google.android.gms:play-services-location than 21.3.0 is available: 21.4.0 [GradleDependency]
+playServicesLocation = "21.3.0"
+                       ~~~~~~~~
+/app/applet/gradle/libs.versions.toml:28: Warning: A newer version of androidx.camera:camera-camera2 than 1.5.0 is available: 1.7.0 [GradleDependency]
+cameraCamera2 = "1.5.0"
+                ~~~~~~~
+/app/applet/gradle/libs.versions.toml:29: Warning: A newer version of androidx.camera:camera-lifecycle than 1.5.0 is available: 1.7.0 [GradleDependency]
+cameraLifecycle = "1.5.0"
+                  ~~~~~~~
+/app/applet/gradle/libs.versions.toml:30: Warning: A newer version of androidx.camera:camera-view than 1.5.0 is available: 1.7.0 [GradleDependency]
+cameraView = "1.5.0"
+             ~~~~~~~
+/app/applet/gradle/libs.versions.toml:31: Warning: A newer version of androidx.camera:camera-core than 1.5.0 is available: 1.7.0 [GradleDependency]
+cameraCore = "1.5.0"
+             ~~~~~~~
+/app/applet/gradle/libs.versions.toml:36: Warning: A newer version of androidx.datastore:datastore-preferences than 1.1.7 is available: 1.3.0 [GradleDependency]
+datastorePreferences = "1.1.7"
+                       ~~~~~~~
+/app/applet/gradle/libs.versions.toml:38: Warning: A newer version of com.google.firebase:firebase-bom than 35.1.0 is available: 35.3.0 [GradleDependency]
+firebaseBom = "35.1.0"
+              ~~~~~~~~
+/app/applet/gradle/libs.versions.toml:40: Warning: A newer version of com.google.gms.google-services than 4.5.0 is available: 4.6.0 [GradleDependency]
+googleServices = "4.5.0"
+                 ~~~~~~~
+/app/applet/gradle/libs.versions.toml:41: Warning: A newer version of androidx.credentials:credentials than 1.5.0 is available: 1.6.0 [GradleDependency]
+credentials = "1.5.0"
+              ~~~~~~~
+/app/applet/gradle/libs.versions.toml:41: Warning: A newer version of androidx.credentials:credentials-play-services-auth than 1.5.0 is available: 1.6.0 [GradleDependency]
+credentials = "1.5.0"
+              ~~~~~~~
+/app/applet/gradle/libs.versions.toml:42: Warning: A newer version of com.google.android.libraries.identity.googleid:googleid than 1.1.1 is available: 1.2.1 [GradleDependency]
+googleid = "1.1.1"
+           ~~~~~~~
+
+   Explanation for issues of type "GradleDependency":
+   This detector looks for usages of libraries where the version you are using
+   is not the current stable release. Using older versions is fine, and there
+   are cases where you deliberately want to stick with an older version.
+   However, you may simply not be aware that a more recent version is
+   available, and that is what this lint check helps find.
+
+/app/applet/gradle/libs.versions.toml:11: Warning: A newer version of org.jetbrains.kotlin.plugin.compose than 2.4.21 is available: 2.5.0 [NewerVersionAvailable]
+kotlin = "2.4.21"
+         ~~~~~~~~
+/app/applet/gradle/libs.versions.toml:18: Warning: A newer version of org.jetbrains.kotlinx:kotlinx-coroutines-test than 1.10.2 is available: 1.11.0 [NewerVersionAvailable]
+kotlinxCoroutinesTest = "1.10.2"
+                        ~~~~~~~~
+/app/applet/gradle/libs.versions.toml:22: Warning: A newer version of com.squareup.retrofit2:retrofit than 2.12.0 is available: 3.0.0 [NewerVersionAvailable]
+retrofit = "2.12.0"
+           ~~~~~~~~
+/app/applet/gradle/libs.versions.toml:23: Warning: A newer version of com.squareup.retrofit2:converter-moshi than 2.12.0 is available: 3.0.0 [NewerVersionAvailable]
+converterMoshi = "2.12.0"
+                 ~~~~~~~~
+/app/applet/gradle/libs.versions.toml:24: Warning: A newer version of org.jetbrains.kotlinx:kotlinx-coroutines-android than 1.10.2 is available: 1.11.0 [NewerVersionAvailable]
+kotlinxCoroutinesAndroid = "1.10.2"
+                           ~~~~~~~~
+/app/applet/gradle/libs.versions.toml:25: Warning: A newer version of org.jetbrains.kotlinx:kotlinx-coroutines-core than 1.10.2 is available: 1.11.0 [NewerVersionAvailable]
+kotlinxCoroutinesCore = "1.10.2"
+                        ~~~~~~~~
+/app/applet/gradle/libs.versions.toml:32: Warning: A newer version of com.squareup.okhttp3:logging-interceptor than 4.10.0 is available: 5.5.1 [NewerVersionAvailable]
+loggingInterceptor = "4.10.0"
+                     ~~~~~~~~
+/app/applet/gradle/libs.versions.toml:33: Warning: A newer version of com.squareup.okhttp3:okhttp than 4.10.0 is available: 5.5.1 [NewerVersionAvailable]
+okhttp = "4.10.0"
+         ~~~~~~~~
+/app/applet/gradle/libs.versions.toml:37: Warning: A newer version of org.robolectric:robolectric than 4.16.1 is available: 4.18.1 [NewerVersionAvailable]
+robolectric = "4.16.1"
+              ~~~~~~~~
+/app/applet/gradle/libs.versions.toml:43: Warning: A newer version of com.google.zxing:core than 3.5.3 is available: 3.6.0 [NewerVersionAvailable]
+zxingCore = "3.5.3"
+            ~~~~~~~
+
+   Explanation for issues of type "NewerVersionAvailable":
+   This detector checks with a central repository to see if there are newer
+   versions available for the dependencies used by this project. This is
+   similar to the GradleDependency check, which checks for newer versions
+   available in the Android SDK tools and libraries, but this works with any
+   MavenCentral dependency, and connects to the library every time, which
+   makes it more flexible but also much slower.
+
+/app/applet/app/src/main/java/com/example/ui/screens/LoginScreen.kt:764: Error: Querying resource values using LocalContext.current [LocalContextGetResourceValueCall from androidx.compose.ui]
+            append(LocalContext.current.getString(R.string.login_credential_contract_note))
+                   ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+   Explanation for issues of type "LocalContextGetResourceValueCall":
+   Changes to the Configuration object will not cause LocalContext.current
+   reads to be invalidated, so calls to APIs such as Context.getString() will
+   not be updated when the Configuration changes, and so stale values might be
+   used. Instead, you can use Compose APIs such as stringResource,
+   colorResource, and painterResource - or LocalResources.current and query
+   properties from Resources directly. Using these APIs will invalidate
+   callers when the Configuration changes, to ensure that these calls reflect
+   the latest values.
+
+   Vendor: Jetpack Compose
+   Identifier: androidx.compose.ui
+   Feedback: https://issuetracker.google.com/issues/new?component=612128
+
+/app/applet/app/src/main/res/values/strings.xml:59: Warning: Formatting %d followed by words ("seconds"): This should probably be a plural rather than a string [PluralsCandidate]
+    <string name="login_error_rate_limited_seconds">Too many failed sign-in attempts. Try again in %1$d seconds.</string>
+    ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+/app/applet/app/src/main/res/values/strings.xml:116: Warning: Formatting %d followed by words ("local"): This should probably be a plural rather than a string [PluralsCandidate]
+    <string name="sales_summary_tx_count_many">%1$d local sales recorded</string>
+    ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+/app/applet/app/src/main/res/values/strings.xml:142: Warning: Formatting %d followed by words ("left"): This should probably be a plural rather than a string [PluralsCandidate]
+    <string name="product_low_stock_badge">%1$d left</string>
+    ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+/app/applet/app/src/main/res/values/strings.xml:152: Warning: Formatting %d followed by words ("items"): This should probably be a plural rather than a string [PluralsCandidate]
+    <string name="cart_items_count_many">%1$d items in cart</string>
+    ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+/app/applet/app/src/main/res/values/strings.xml:171: Warning: Formatting %d followed by words ("per"): This should probably be a plural rather than a string [PluralsCandidate]
+    <string name="product_details_max_qty_note">Maximum %1$d per line</string>
+    ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+/app/applet/app/src/main/res/values/strings.xml:179: Warning: Formatting %d followed by words ("items"): This should probably be a plural rather than a string [PluralsCandidate]
+    <string name="cart_header_item_many">%1$d items</string>
+    ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+/app/applet/app/src/main/res/values/strings.xml:194: Warning: Formatting %d followed by words ("available"): This should probably be a plural rather than a string [PluralsCandidate]
+    <string name="cart_item_stock_exceeded">Only %1$d available in stock</string>
+    ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+/app/applet/app/src/main/res/values/strings.xml:234: Warning: Formatting %d followed by words ("item"): This should probably be a plural rather than a string [PluralsCandidate]
+    <string name="checkout_items_summary">%1$d item(s) ready for payment</string>
+    ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+/app/applet/app/src/main/res/values/strings.xml:285: Warning: Formatting %d followed by words ("finalized"): This should probably be a plural rather than a string [PluralsCandidate]
+    <string name="history_summary_count_many">%1$d finalized transactions</string>
+    ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+/app/applet/app/src/main/res/values/strings.xml:287: Warning: Formatting %d followed by words ("pending"): This should probably be a plural rather than a string [PluralsCandidate]
+    <string name="history_summary_pending_label">%1$d pending sync</string>
+    ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+/app/applet/app/src/main/res/values/strings.xml:288: Warning: Formatting %d followed by words ("synced"): This should probably be a plural rather than a string [PluralsCandidate]
+    <string name="history_summary_synced_label">%1$d synced</string>
+    ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+/app/applet/app/src/main/res/values/strings.xml:302: Warning: Formatting %d followed by words ("items"): This should probably be a plural rather than a string [PluralsCandidate]
+    <string name="history_item_count_many">%1$d items</string>
+    ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+/app/applet/app/src/main/res/values/strings.xml:483: Warning: Formatting %d followed by words ("sale"): This should probably be a plural rather than a string [PluralsCandidate]
+    <string name="shift_history_metrics">%1$d sale(s) • %2$s %3$s cash • %4$d pending • %5$d synced</string>
+    ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+/app/applet/app/src/main/res/values/strings.xml:486: Warning: Formatting %d followed by words ("operations"): This should probably be a plural rather than a string [PluralsCandidate]
+    <string name="profile_permissions_subtitle">%1$d operations restricted (fail-closed)</string>
+    ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+/app/applet/app/src/main/res/values/strings.xml:505: Warning: Formatting %d followed by words ("finalized"): This should probably be a plural rather than a string [PluralsCandidate]
+    <string name="reports_tx_count_subtitle">%1$d finalized transaction(s)</string>
+    ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+/app/applet/app/src/main/res/values/strings.xml:511: Warning: Formatting %d followed by words ("finalized"): This should probably be a plural rather than a string [PluralsCandidate]
+    <string name="reports_trend_truncated_note">Trend capped at first %1$d finalized sales in range for lightweight memory use.</string>
+    ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+/app/applet/app/src/main/res/values/strings.xml:526: Warning: Formatting %d followed by words ("sale"): This should probably be a plural rather than a string [PluralsCandidate]
+    <string name="reports_mixed_currency_note">Mixed currencies found. Showing primary currency %1$s (%2$d sale(s) in other currencies excluded from sums).</string>
+    ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+/app/applet/app/src/main/res/values/strings.xml:546: Warning: Formatting %d followed by words ("pending"): This should probably be a plural rather than a string [PluralsCandidate]
+    <string name="sync_pending_badge_compact">%1$d pending</string>
+    ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+/app/applet/app/src/main/res/values/strings.xml:562: Warning: Formatting %d followed by words ("available"): This should probably be a plural rather than a string [PluralsCandidate]
+    <string name="quick_sell_stock_left">%1$d available</string>
+    ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+/app/applet/app/src/main/res/values/strings.xml:565: Warning: Formatting %d followed by words ("left"): This should probably be a plural rather than a string [PluralsCandidate]
+    <string name="quick_sell_insufficient_stock">Only %1$d left in stock.</string>
+    ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+/app/applet/app/src/main/res/values/strings.xml:572: Warning: Formatting %d followed by words ("pending"): This should probably be a plural rather than a string [PluralsCandidate]
+    <string name="qr_entry_card_subtitle_pending">%1$d pending QR order(s) • Tap to manage</string>
+    ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+   Explanation for issues of type "PluralsCandidate":
+   This lint check looks for potential errors in internationalization where
+   you have translated a message which involves a quantity and it looks like
+   other parts of the string may need grammatical changes.
+
+   For example, rather than something like this:
+     <string name="try_again">Try again in %d seconds.</string>
+   you should be using a plural:
+      <plurals name="try_again">
+           <item quantity="one">Try again in %d second</item>
+           <item quantity="other">Try again in %d seconds</item>
+       </plurals>
+   This will ensure that in other languages the right set of translations are
+   provided for the different quantity classes.
+
+   (This check depends on some heuristics, so it may not accurately determine
+   whether a string really should be a quantity. You can use tools:ignore to
+   filter out false positives.
+
+   https://developer.android.com/guide/topics/resources/string-resource.html#Plurals
+
+/app/applet/app/src/main/res/xml/network_security_config.xml:8: Warning: Insecure Base Configuration [InsecureBaseConfiguration]
+    <base-config cleartextTrafficPermitted="true" />
+                                            ~~~~
+
+   Explanation for issues of type "InsecureBaseConfiguration":
+   Permitting cleartext traffic could allow eavesdroppers to intercept data
+   sent by your app, which impacts the privacy of your users. Consider only
+   allowing encrypted traffic by setting the cleartextTrafficPermitted tag to
+   false.
+
+   https://goo.gle/InsecureBaseConfiguration
+   https://developer.android.com/preview/features/security-config.html
+
+/app/applet/app/src/main/java/com/example/ui/screens/SystemHealthAndBackupScreen.kt:241: Warning: This InputStream should be freed up after use with #close() [Recycle]
+                context.contentResolver.openInputStream(uri)
+                                        ~~~~~~~~~~~~~~~
+/app/applet/app/src/main/java/com/example/ui/screens/SystemHealthAndBackupScreen.kt:394: Warning: This OutputStream should be freed up after use with #close() [Recycle]
+                          context.contentResolver.openOutputStream(uri)
+                                                  ~~~~~~~~~~~~~~~~
+/app/applet/app/src/main/java/com/example/ui/screens/SystemHealthAndBackupScreen.kt:449: Warning: This InputStream should be freed up after use with #close() [Recycle]
+                          context.contentResolver.openInputStream(uri)
+                                                  ~~~~~~~~~~~~~~~
+
+   Explanation for issues of type "Recycle":
+   Many resources, such as TypedArrays, VelocityTrackers, etc., should be
+   recycled (with a recycle() call) after use. This lint check looks for
+   missing recycle() calls.
+
+/app/applet/app/src/main/java/com/example/data/sync/v2/OwnerV2DiscoveryHelper.kt:275: Warning: Unnecessary; SDK_INT is always >= 24 [ObsoleteSdkInt]
+      val activeNetwork = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                              ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+/app/applet/app/src/main/java/com/example/data/qr/QrHostForegroundService.kt:57: Warning: Unnecessary; SDK_INT is always >= 24 [ObsoleteSdkInt]
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+        ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+   Explanation for issues of type "ObsoleteSdkInt":
+   This check flags version checks that are not necessary, because the
+   minSdkVersion (or surrounding known API level) is already at least as high
+   as the version checked for.
+
+   Similarly, it also looks for resources in -vNN folders, such as values-v14
+   where the version qualifier is less than or equal to the minSdkVersion,
+   where the contents should be merged into the best folder.
+
+/app/applet/app/src/debug/res/drawable/img_sample_burger.jpg: Warning: The resource R.drawable.img_sample_burger appears to be unused [UnusedResources]
+/app/applet/app/src/debug/res/drawable/img_sample_juice.jpg: Warning: The resource R.drawable.img_sample_juice appears to be unused [UnusedResources]
+/app/applet/app/src/debug/res/drawable/img_sample_pasta.jpg: Warning: The resource R.drawable.img_sample_pasta appears to be unused [UnusedResources]
+/app/applet/app/src/debug/res/drawable/img_sample_pizza.jpg: Warning: The resource R.drawable.img_sample_pizza appears to be unused [UnusedResources]
+/app/applet/app/src/main/res/values/strings.xml:393: Warning: The resource R.string.sync_action_sync_now appears to be unused [UnusedResources]
+    <string name="sync_action_sync_now">Sync Now</string>
+            ~~~~~~~~~~~~~~~~~~~~~~~~~~~
+/app/applet/app/src/main/res/values/strings.xml:401: Warning: The resource R.string.sync_pairing_dialog_prompt appears to be unused [UnusedResources]
+    <string name="sync_pairing_dialog_prompt">Enter the approved Owner pairing payload to verify your business identity.</string>
+            ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+/app/applet/app/src/main/res/values/strings.xml:439: Warning: The resource R.string.login_pair_subtitle appears to be unused [UnusedResources]
+    <string name="login_pair_subtitle">Connect this terminal to Kurt &amp; Jambo Owner — no Cashier ID or PIN needed first.</string>
+            ~~~~~~~~~~~~~~~~~~~~~~~~~~
+/app/applet/app/src/main/res/values/strings.xml:441: Warning: The resource R.string.login_paired_login_toggle_show appears to be unused [UnusedResources]
+    <string name="login_paired_login_toggle_show">Already paired? Sign in with Cashier ID &amp; PIN</string>
+            ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+/app/applet/app/src/main/res/values/strings.xml:442: Warning: The resource R.string.login_paired_login_toggle_hide appears to be unused [UnusedResources]
+    <string name="login_paired_login_toggle_hide">Hide Cashier ID &amp; PIN form</string>
+            ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+/app/applet/app/src/main/res/values/strings.xml:544: Warning: The resource R.string.sync_live_state_label appears to be unused [UnusedResources]
+    <string name="sync_live_state_label">Live Status</string>
+            ~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+/app/applet/app/src/main/res/values/strings.xml:561: Warning: The resource R.string.quick_sell_offline_badge appears to be unused [UnusedResources]
+    <string name="quick_sell_offline_badge">Instant Offline Sale</string>
+            ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+/app/applet/app/src/main/res/values/strings.xml:564: Warning: The resource R.string.quick_sell_invalid_qty appears to be unused [UnusedResources]
+    <string name="quick_sell_invalid_qty">Enter a quantity of at least 1.</string>
+            ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+/app/applet/app/src/main/res/values/strings.xml:565: Warning: The resource R.string.quick_sell_insufficient_stock appears to be unused [UnusedResources]
+    <string name="quick_sell_insufficient_stock">Only %1$d left in stock.</string>
+            ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+/app/applet/app/src/main/res/values/strings.xml:566: Warning: The resource R.string.quick_sell_unavailable appears to be unused [UnusedResources]
+    <string name="quick_sell_unavailable">This product is currently unavailable.</string>
+            ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+   Explanation for issues of type "UnusedResources":
+   Unused resources make applications larger and slow down builds.
+
+
+   The unused resource check can ignore tests. If you want to include
+   resources that are only referenced from tests, consider packaging them in a
+   test source set instead.
+
+   You can include test sources in the unused resource check by setting the
+   system property lint.unused-resources.include-tests =true, and to exclude
+   them (usually for performance reasons), use
+   lint.unused-resources.exclude-tests =true.
+   ,
+
+   Available options:
+
+   **skip-libraries** (default is true):
+   Whether the unused resource check should skip reporting unused resources in libraries.
+
+   Many libraries will declare resources that are part of the library surface; other modules depending on the library will also reference the resources. To avoid reporting all these resources as unused (in the context of a library), the unused resource check normally skips reporting unused resources in libraries. Instead, run the unused resource check on the consuming app module (along with `checkDependencies=true`).
+
+   However, there are cases where you want to check that all the resources declared in a library are used; in that case, you can disable the skip option.
+
+   To configure this option, use a `lint.xml` file with an <option> like this:
+
+   ```xml
+   <lint>
+       <issue id="UnusedResources">
+           <option name="skip-libraries" value="true" />
+       </issue>
+   </lint>
+   ```
+
+/app/applet/app/src/main/res/mipmap-hdpi/ic_launcher.png: Warning: Launcher icons should not fill every pixel of their square region; see the design guide for details [IconLauncherShape]
+/app/applet/app/src/main/res/mipmap-mdpi/ic_launcher.png: Warning: Launcher icons should not fill every pixel of their square region; see the design guide for details [IconLauncherShape]
+/app/applet/app/src/main/res/mipmap-xhdpi/ic_launcher.png: Warning: Launcher icons should not fill every pixel of their square region; see the design guide for details [IconLauncherShape]
+/app/applet/app/src/main/res/mipmap-xxhdpi/ic_launcher.png: Warning: Launcher icons should not fill every pixel of their square region; see the design guide for details [IconLauncherShape]
+/app/applet/app/src/main/res/mipmap-xxxhdpi/ic_launcher.png: Warning: Launcher icons should not fill every pixel of their square region; see the design guide for details [IconLauncherShape]
+
+   Explanation for issues of type "IconLauncherShape":
+   According to the Android Design Guide
+   (https://d.android.com/r/studio-ui/designer/material/iconography) your
+   launcher icons should "use a distinct silhouette", a "three-dimensional,
+   front view, with a slight perspective as if viewed from above, so that
+   users perceive some depth."
+
+   The unique silhouette implies that your launcher icon should not be a
+   filled square.
+
+/app/applet/app/src/debug/res/drawable/img_sample_burger.jpg: Warning: Found bitmap drawable res/drawable/img_sample_burger.jpg in densityless folder [IconLocation]
+/app/applet/app/src/debug/res/drawable/img_sample_juice.jpg: Warning: Found bitmap drawable res/drawable/img_sample_juice.jpg in densityless folder [IconLocation]
+/app/applet/app/src/debug/res/drawable/img_sample_pasta.jpg: Warning: Found bitmap drawable res/drawable/img_sample_pasta.jpg in densityless folder [IconLocation]
+/app/applet/app/src/debug/res/drawable/img_sample_pizza.jpg: Warning: Found bitmap drawable res/drawable/img_sample_pizza.jpg in densityless folder [IconLocation]
+
+   Explanation for issues of type "IconLocation":
+   The res/drawable folder is intended for density-independent graphics such
+   as shapes defined in XML. For bitmaps, move it to drawable-mdpi and
+   consider providing higher and lower resolution versions in drawable-ldpi,
+   drawable-hdpi and drawable-xhdpi. If the icon really is density independent
+   (for example a solid color) you can place it in drawable-nodpi.
+
+   https://developer.android.com/guide/practices/screens_support.html
+
+/app/applet/app/src/main/java/com/example/data/backup/BackupRotationManager.kt:126: Warning: Use the KTX extension function SharedPreferences.edit instead? [UseKtx]
+    sp.edit().putString(KEY_HISTORY_JSON, arr.toString()).apply()
+    ~~~~~~~~~
+/app/applet/app/src/main/java/com/example/data/local/DatabaseMaintenanceManager.kt:348: Warning: Use the KTX extension function SharedPreferences.edit instead? [UseKtx]
+    sp.edit()
+    ~~~~~~~~~
+/app/applet/app/src/main/java/com/example/data/security/FinancialConfigStorage.kt:83: Warning: Use the KTX extension function SharedPreferences.edit instead? [UseKtx]
+      prefs.edit()
+      ~~~~~~~~~~~~
+/app/applet/app/src/main/java/com/example/data/security/FinancialConfigStorage.kt:130: Warning: Use the KTX extension function SharedPreferences.edit instead? [UseKtx]
+    prefs.edit()
+    ~~~~~~~~~~~~
+/app/applet/app/src/main/java/com/example/data/security/OwnerPairingStorage.kt:75: Warning: Use the KTX extension function SharedPreferences.edit instead? [UseKtx]
+      prefs.edit()
+      ~~~~~~~~~~~~
+/app/applet/app/src/main/java/com/example/data/security/OwnerPairingStorage.kt:122: Warning: Use the KTX extension function SharedPreferences.edit instead? [UseKtx]
+    prefs.edit().remove(KEY_IV).remove(KEY_PAYLOAD).apply()
+    ~~~~~~~~~~~~
+/app/applet/app/src/main/java/com/example/data/sync/v2/OwnerV2CatalogVersionStore.kt:154: Warning: Use the KTX extension function SharedPreferences.edit instead? [UseKtx]
+    prefs.edit()
+    ~~~~~~~~~~~~
+/app/applet/app/src/main/java/com/example/data/sync/v2/OwnerV2CatalogVersionStore.kt:174: Warning: Use the KTX extension function SharedPreferences.edit instead? [UseKtx]
+      prefs.edit().putString(KEY_LAST_BUSINESS_ID, key).apply()
+      ~~~~~~~~~~~~
+/app/applet/app/src/main/java/com/example/data/sync/v2/OwnerV2CatalogVersionStore.kt:213: Warning: Use the KTX extension function SharedPreferences.edit instead? [UseKtx]
+    prefs.edit()
+    ~~~~~~~~~~~~
+/app/applet/app/src/main/java/com/example/data/sync/v2/OwnerV2CatalogVersionStore.kt:239: Warning: Use the KTX extension function SharedPreferences.edit instead? [UseKtx]
+    prefs.edit().putString(imageTsKey(businessId), o.toString()).apply()
+    ~~~~~~~~~~~~
+/app/applet/app/src/main/java/com/example/data/sync/v2/OwnerV2CatalogVersionStore.kt:320: Warning: Use the KTX extension function SharedPreferences.edit instead? [UseKtx]
+        migrationFlagPrefs?.edit()?.putBoolean(KEY_IMAGE_META_MIGRATED, true)?.apply()
+        ~~~~~~~~~~~~~~~~~~~~~~~~~~
+/app/applet/app/src/main/java/com/example/data/sync/v2/OwnerV2IdentityStore.kt:661: Warning: Use the KTX extension function SharedPreferences.edit instead? [UseKtx]
+    return prefs.edit().remove(KEY_IV).remove(KEY_PAYLOAD).commit()
+           ~~~~~~~~~~~~
+/app/applet/app/src/main/java/com/example/data/qr/QrTokenStorage.kt:148: Warning: Use the KTX extension function SharedPreferences.edit instead? [UseKtx]
+    prefs.edit().putString(tokenKey(businessId), encrypted ?: "").apply()
+    ~~~~~~~~~~~~
+/app/applet/app/src/main/java/com/example/data/qr/QrTokenStorage.kt:157: Warning: Use the KTX extension function SharedPreferences.edit instead? [UseKtx]
+    prefs.edit().putBoolean("host_enabled_${businessId.trim()}", enabled).apply()
+    ~~~~~~~~~~~~
+/app/applet/app/src/main/java/com/example/data/qr/QrTokenStorage.kt:163: Warning: Use the KTX extension function SharedPreferences.edit instead? [UseKtx]
+    prefs.edit()
+    ~~~~~~~~~~~~
+/app/applet/app/src/main/java/com/example/data/qr/QrTokenStorage.kt:187: Warning: Use the KTX extension function SharedPreferences.edit instead? [UseKtx]
+    prefs.edit()
+    ~~~~~~~~~~~~
+/app/applet/app/src/main/java/com/example/data/qr/QrTokenStorage.kt:203: Warning: Use the KTX extension function SharedPreferences.edit instead? [UseKtx]
+    return prefs.edit().putString(tableSecretKey(cleanBiz, cleanTid), encrypted).commit()
+           ~~~~~~~~~~~~
+/app/applet/app/src/main/java/com/example/data/qr/QrTokenStorage.kt:222: Warning: Use the KTX extension function SharedPreferences.edit instead? [UseKtx]
+        prefs.edit().putStringSet(key, current).commit()
+        ~~~~~~~~~~~~
+/app/applet/app/src/main/java/com/example/data/security/SessionStorage.kt:60: Warning: Use the KTX extension function SharedPreferences.edit instead? [UseKtx]
+      prefs.edit()
+      ~~~~~~~~~~~~
+/app/applet/app/src/main/java/com/example/data/security/SessionStorage.kt:96: Warning: Use the KTX extension function SharedPreferences.edit instead? [UseKtx]
+    prefs.edit().remove(KEY_IV).remove(KEY_PAYLOAD).apply()
+    ~~~~~~~~~~~~
+
+   Explanation for issues of type "UseKtx":
+   The Android KTX libraries decorates the Android platform SDK as well as
+   various libraries with more convenient extension functions available from
+   Kotlin, allowing you to use default parameters, named parameters, and
+   more.
+
+   Available options:
+
+   **remove-defaults** (default is true):
+   Whether to skip arguments that match the defaults provided by the extension.
+
+   Extensions often provide default values for some of the parameters. For example:
+   ```kotlin
+   fun Path.readLines(charset: Charset = Charsets.UTF_8): List<String> { return Files.readAllLines(this, charset) }
+   ```
+   This lint check will by default automatically omit parameters that match the default, so if your code was calling
+
+   ```kotlin
+   Files.readAllLines(file, Charset.UTF_8)
+   ```
+   lint would replace this with
+   ```kotlin
+   file.readLines()
+   ```
+   rather than
+
+   ```kotlin
+   file.readLines(Charset.UTF_8
+   ```
+   You can turn this behavior off using this option.
+
+   To configure this option, use a `lint.xml` file with an <option> like this:
+
+   ```xml
+   <lint>
+       <issue id="UseKtx">
+           <option name="remove-defaults" value="true" />
+       </issue>
+   </lint>
+   ```
+
+   **require-present** (default is true):
+   Whether to only offer extensions already available.
+
+   This option lets you only have lint suggest extension replacements if those extensions are already available on the class path (in other words, you're already depending on the library containing the extension method.)
+
+   To configure this option, use a `lint.xml` file with an <option> like this:
+
+   ```xml
+   <lint>
+       <issue id="UseKtx">
+           <option name="require-present" value="true" />
+       </issue>
+   </lint>
+   ```
+
+1 error, 108 warnings

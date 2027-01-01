@@ -27,6 +27,7 @@ data class LocalProductCategoryEntity(
     Index(value = ["businessId", "name"]),
     Index(value = ["businessId", "code"]),
     Index(value = ["businessId", "barcode"]),
+    Index(value = ["businessId", "nameLower"]),
   ],
 )
 data class LocalProductEntity(
@@ -49,6 +50,8 @@ data class LocalProductEntity(
   @ColumnInfo(defaultValue = "1")
   val isTaxable: Boolean = true,
   val updatedAtEpochMs: Long,
+  val costPriceMinor: Long? = null,
+  val nameLower: String? = null,
 )
 
 /**

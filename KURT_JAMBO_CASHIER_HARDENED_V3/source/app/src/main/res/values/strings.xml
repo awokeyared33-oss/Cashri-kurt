@@ -1,0 +1,579 @@
+<resources>
+    <string name="app_name">Kurt &amp; Jambo Cashier</string>
+
+    <!-- Brand Identity -->
+    <string name="brand_name">Kurt &amp; Jambo</string>
+    <string name="brand_restaurant">Restaurant</string>
+    <string name="brand_role_cashier">CASHIER</string>
+    <string name="brand_tagline">Serve &#8226; Sell &#8226; Grow</string>
+    <string name="brand_logo_cd">Kurt and Jambo Restaurant emblem</string>
+    <string name="brand_app_version">v1.0 &#124; Kurt &amp; Jambo Restaurant</string>
+
+    <!-- Bottom Navigation -->
+    <string name="nav_sales">Sales</string>
+    <string name="nav_cart">Cart</string>
+    <string name="nav_orders">Orders</string>
+    <string name="nav_sync">Sync</string>
+    <string name="nav_profile">Profile</string>
+
+    <!-- Shared Labels -->
+    <string name="action_retry">Retry</string>
+    <string name="action_cancel">Cancel</string>
+    <string name="action_search_hint">Search products…</string>
+    <string name="status_foundation_ready">Foundation Ready</string>
+    <string name="status_not_connected">Not Connected</string>
+    <string name="status_pending_batch">Scheduled Next Batch</string>
+    <string name="label_loading">Loading…</string>
+    <string name="cd_filter_button">Filter items</string>
+    <string name="cd_menu_button">Menu</string>
+    <string name="cd_cashier_avatar">Cashier profile</string>
+    <string name="cd_search_icon">Search</string>
+
+    <!-- Batch 2 Login & Session -->
+    <string name="login_welcome_back">Welcome Back!</string>
+    <string name="login_subtitle">Sign in to continue</string>
+    <string name="login_cashier_id_hint">Cashier ID</string>
+    <string name="login_cashier_id_cd">Cashier ID field</string>
+    <string name="login_pin_hint">PIN</string>
+    <string name="login_pin_cd">PIN field</string>
+    <string name="login_show_pin_cd">Show PIN</string>
+    <string name="login_hide_pin_cd">Hide PIN</string>
+    <string name="login_action">Login</string>
+    <string name="login_signing_in">Signing in…</string>
+    <string name="login_status_connected">Connected</string>
+    <string name="login_status_connection_unavailable">Connection unavailable</string>
+    <string name="login_status_auth_unavailable">Owner auth not configured</string>
+    <string name="login_footer_version">v%1$s &#124; Kurt &amp; Jambo Restaurant</string>
+    <string name="login_footer_security">Protected local session &#8226; Fail-closed security</string>
+    <string name="login_debug_preview_access">Dev Preview Access (Debug Only)</string>
+
+    <string name="login_error_empty_cashier_id">Please enter your Cashier ID.</string>
+    <string name="login_error_invalid_cashier_id">Use 2–24 letters, numbers, dashes, or underscores.</string>
+    <string name="login_error_empty_pin">Please enter your PIN.</string>
+    <string name="login_error_pin_numeric">PIN must contain numbers only.</string>
+    <string name="login_error_pin_short">PIN must be at least 4 digits.</string>
+    <string name="login_error_pin_long">PIN must be 8 digits or fewer.</string>
+    <string name="login_error_invalid_credentials">Invalid Cashier ID or PIN.</string>
+    <string name="login_error_account_unavailable">This cashier account is unavailable.</string>
+    <string name="login_error_rate_limited">Too many failed sign-in attempts. Please wait and try again.</string>
+    <string name="login_error_rate_limited_seconds">Too many failed sign-in attempts. Try again in %1$d seconds.</string>
+    <string name="login_error_connection_unavailable">Cannot reach Kurt &amp; Jambo Owner right now.</string>
+    <string name="login_error_auth_unavailable">Owner authentication is not configured yet. Real credentials require Owner integration.</string>
+    <string name="login_session_expired">Your session expired. Please sign in again.</string>
+    <string name="login_session_invalid">Your session is no longer valid. Please sign in again.</string>
+
+    <string name="logout_action">Logout</string>
+    <string name="logout_dialog_title">Sign Out?</string>
+    <string name="logout_dialog_message">You will return to the login screen and your active cashier session will be cleared from this device.</string>
+    <string name="logout_confirm_action">Sign Out</string>
+
+    <string name="session_badge_debug">Debug Preview &#8226; Not Production</string>
+    <string name="session_badge_owner">Owner Verified</string>
+    <string name="session_id_prefix">ID: %1$s</string>
+    <string name="session_sync_blocked_note">Development preview sessions cannot authorize Owner synchronization.</string>
+
+    <!-- Batch 1 Foundation Screens (Honest Placeholders) -->
+    <string name="sales_title">Sales Terminal</string>
+    <string name="sales_summary_label">Catalog &amp; POS Workspace</string>
+    <string name="sales_summary_subtitle">Batch 1 visual foundation active</string>
+    <string name="sales_empty_title">Product Catalog Pending</string>
+    <string name="sales_empty_message">The Kurt &amp; Jambo menu grid, live search, categories, and cart additions will be implemented in Batch 3.</string>
+    <string name="sales_chip_all">All</string>
+    <string name="sales_chip_food">Food</string>
+    <string name="sales_chip_drinks">Drinks</string>
+    <string name="sales_chip_desserts">Desserts</string>
+
+    <string name="cart_title">Your Cart</string>
+    <string name="cart_empty_title">Cart Engine Not Yet Active</string>
+    <string name="cart_empty_message">Quantity controls, stock validation, and integer minor-unit ETB totals will be implemented in Batch 4.</string>
+    <string name="cart_button_browse">Go to Sales</string>
+
+    <string name="orders_title">Sales History</string>
+    <string name="orders_empty_title">No Transactions Recorded</string>
+    <string name="orders_empty_message">Offline-first sale records, date filtering, search, and receipt previews will be implemented in Batches 5 and 6.</string>
+
+    <string name="sync_title">Owner Sync</string>
+    <string name="sync_status_card_title">Kurt &amp; Jambo Owner</string>
+    <string name="sync_status_disconnected">Disconnected &#8226; Contract Pending</string>
+    <string name="sync_status_detail">Owner pairing, API contract, and authenticated synchronization will be wired in Batch 7.</string>
+
+    <string name="profile_title">Profile &amp; Sync</string>
+    <string name="profile_role_label">Cashier Workspace</string>
+    <string name="profile_shift_inactive">Sign-In Pending</string>
+    <string name="profile_detail_message">Cashier authentication (Batch 2), shift details, printer configuration, and localization settings (Batch 8) will appear here.</string>
+    <string name="profile_printer_title">Thermal Printer</string>
+    <string name="profile_printer_status">Not Configured</string>
+    <string name="profile_design_system_title">Design System Tokens</string>
+    <string name="profile_design_system_subtitle">Official brand palette locked (dynamic color off)</string>
+
+    <!-- Batch 3 Sales Screen & Local Product Catalog -->
+    <string name="sales_greeting">Hello, %1$s</string>
+    <string name="sales_greeting_fallback">Hello, Cashier</string>
+    <string name="sales_greeting_subtitle">Ready to serve today</string>
+    <string name="sales_today_summary_title">Today\'s Sales</string>
+    <string name="sales_summary_tx_count_zero">0 local sales recorded</string>
+    <string name="sales_summary_tx_count_one">1 local sale recorded</string>
+    <string name="sales_summary_tx_count_many">%1$d local sales recorded</string>
+    <string name="sales_offline_browsing_badge">Local Catalog</string>
+    <string name="sales_debug_sample_banner">Debug sample catalog • Not production data</string>
+    <string name="sales_debug_load_samples">Load Sample Menu</string>
+    <string name="sales_debug_clear_samples">Clear Sample Menu</string>
+
+    <string name="sales_empty_catalog_title">No Products in Catalog</string>
+    <string name="sales_empty_catalog_message">Your local product catalog is empty. Products will appear here once synced from Kurt &amp; Jambo Owner.</string>
+    <string name="sales_empty_search_title">No Matching Products</string>
+    <string name="sales_empty_search_message">No products matched \"%1$s\". Try a different name, code, or clear your search.</string>
+    <string name="sales_empty_category_title">No Items in %1$s</string>
+    <string name="sales_empty_category_message">This category currently has no products assigned.</string>
+    <string name="sales_clear_search">Clear Search</string>
+    <string name="sales_show_all_categories">View All Items</string>
+    <string name="sales_error_title">Unable to Load Catalog</string>
+    <string name="sales_error_message">Could not read the local product catalog right now. Please try again.</string>
+
+    <string name="sales_filter_sheet_title">Catalog Filters</string>
+    <string name="sales_filter_available_only">Available items only</string>
+    <string name="sales_filter_available_hint">Hide unavailable or out-of-stock products</string>
+    <string name="sales_filter_done">Done</string>
+    <string name="cd_clear_search">Clear search</string>
+
+    <string name="product_unavailable_badge">Unavailable</string>
+    <string name="product_out_of_stock_badge">Out of Stock</string>
+    <string name="product_in_stock_badge">Available</string>
+    <string name="product_low_stock_badge">%1$d left</string>
+    <string name="product_code_label">Code: %1$s</string>
+    <string name="product_add_to_cart">Add to Cart</string>
+    <string name="product_add_button_cd">Add %1$s to cart</string>
+    <string name="product_unavailable_button_cd">%1$s is unavailable</string>
+    <string name="product_added_feedback">Added %1$s (%2$d in cart)</string>
+    <string name="product_unavailable_feedback">%1$s is currently unavailable</string>
+    <string name="product_preview_close_cd">Close product preview</string>
+
+    <string name="cart_items_count_one">1 item in cart</string>
+    <string name="cart_items_count_many">%1$d items in cart</string>
+    <string name="cart_bridge_note">Batch 3 cart foundation active. Quantity controls, tax calculation, and checkout will be implemented in Batch 4.</string>
+    <string name="cart_clear_preview_items">Clear Items</string>
+
+    <!-- Batch 4 Product Details, Financial Engine & Cart -->
+    <string name="cd_back">Back</string>
+    <string name="cd_decrease_quantity">Decrease quantity</string>
+    <string name="cd_increase_quantity">Increase quantity</string>
+    <string name="cd_remove_item">Remove %1$s</string>
+    <string name="product_details_title">Product Details</string>
+    <string name="product_details_full_action">View Full Details</string>
+    <string name="product_details_quantity_label">Quantity</string>
+    <string name="product_details_options_title">Variations &amp; Modifiers</string>
+    <string name="product_details_no_options">No variations or modifiers are configured for this item by Kurt &amp; Jambo Owner.</string>
+    <string name="product_details_required_badge">Required</string>
+    <string name="product_details_optional_badge">Optional</string>
+    <string name="product_details_stock_unknown">Stock not tracked locally</string>
+    <string name="product_details_stock_available">%1$d in stock</string>
+    <string name="product_details_line_total_label">Line Total</string>
+    <string name="product_details_max_qty_note">Maximum %1$d per line</string>
+    <string name="product_details_add_with_qty">Add %1$d to Cart</string>
+    <string name="product_details_barcode_label">Barcode: %1$s</string>
+    <string name="product_details_option_delta_plus">+%1$s %2$s</string>
+    <string name="product_details_missing_required">Select required options before adding.</string>
+
+    <string name="cart_header_item_zero">0 items</string>
+    <string name="cart_header_item_one">1 item</string>
+    <string name="cart_header_item_many">%1$d items</string>
+    <string name="cart_clear_action">Clear</string>
+    <string name="cart_clear_dialog_title">Clear Cart?</string>
+    <string name="cart_clear_dialog_message">All items in the active order for this business will be removed from this device.</string>
+    <string name="cart_clear_confirm">Clear Cart</string>
+    <string name="cart_remove_dialog_title">Remove Item?</string>
+    <string name="cart_remove_dialog_message">Remove %1$s from your cart?</string>
+    <string name="cart_remove_confirm">Remove</string>
+
+    <string name="cart_empty_v4_title">Your Cart Is Empty</string>
+    <string name="cart_empty_v4_message">Add items from the Sales screen to build an order and review totals.</string>
+    <string name="cart_restoring_label">Restoring saved cart…</string>
+    <string name="cart_persistence_error_title">Unable to Save Cart Changes</string>
+    <string name="cart_item_price_each">%1$s %2$s each</string>
+    <string name="cart_item_unavailable_warning">Unavailable — remove to continue</string>
+    <string name="cart_item_stock_exceeded">Only %1$d available in stock</string>
+    <string name="cart_item_price_changed_up">Catalog price increased to %1$s %2$s</string>
+    <string name="cart_item_price_changed_down">Catalog price decreased to %1$s %2$s</string>
+    <string name="cart_item_update_price_action">Update Price</string>
+    <string name="cart_item_captured_price_note">Captured: %1$s %2$s</string>
+
+    <string name="cart_summary_title">Order Summary</string>
+    <string name="cart_summary_subtotal">Subtotal</string>
+    <string name="cart_summary_discount">Discount</string>
+    <string name="cart_summary_tax">Tax</string>
+    <string name="cart_summary_tax_unconfigured">Not Configured</string>
+    <string name="cart_summary_tax_zero">0 %1$s (0%%)</string>
+    <string name="cart_summary_tax_inclusive">%1$s (Included)</string>
+    <string name="cart_summary_grand_total">Grand Total</string>
+    <string name="cart_summary_estimated_total">Estimated Pre-Tax Total</string>
+    <string name="cart_discount_policy_note">Discounts are disabled until Owner role authorization rules are connected.</string>
+    <string name="cart_config_incomplete_title">Financial Configuration Incomplete</string>
+    <string name="cart_config_incomplete_message">Authoritative tax and rounding rules have not been supplied by Kurt &amp; Jambo Owner yet. Totals are shown pre-tax and checkout is blocked to prevent unsafe charges.</string>
+    <string name="cart_financial_error_title">Order Calculation Error</string>
+    <string name="cart_continue_shopping">Continue</string>
+    <string name="cart_checkout_action">Checkout</string>
+    <string name="cart_checkout_blocked_unavailable">Remove unavailable items before checkout.</string>
+    <string name="cart_checkout_blocked_stock">Adjust quantities exceeding available stock.</string>
+    <string name="cart_checkout_blocked_config">Checkout requires authoritative Owner tax configuration.</string>
+
+    <string name="checkout_entry_title">Checkout</string>
+    <string name="checkout_entry_badge">Batch 5 Entry</string>
+    <string name="checkout_entry_notice_title">Payment Processing Pending</string>
+    <string name="checkout_entry_notice_message">Order review is complete, but cash tender, card, mobile money, bank transfer verification, and receipt printing will be implemented in Batch 5.</string>
+    <string name="checkout_entry_back_to_cart">Back to Cart</string>
+    <string name="cart_feedback_price_updated">Updated price for %1$s</string>
+    <string name="cart_feedback_removed">Removed %1$s</string>
+    <string name="cart_feedback_cleared">Cart cleared</string>
+    <string name="cart_feedback_stock_limit">Maximum available stock is %1$d</string>
+
+    <!-- Batch 5 Payment, Checkout, Sale Finalization & Receipts -->
+    <string name="checkout_title">Checkout</string>
+    <string name="checkout_local_badge">Cash Only</string>
+    <string name="checkout_offline_mode_label">Offline-ready local checkout</string>
+    <string name="checkout_amount_due_label">Amount Due</string>
+    <string name="checkout_items_summary">%1$d item(s) ready for payment</string>
+    <string name="checkout_debug_preview_note">Debug preview sale: saved locally only and blocked from Owner sync.</string>
+    <string name="checkout_config_blocked_note">Sales cannot be finalized until authoritative tax and rounding rules are supplied by Kurt &amp; Jambo Owner.</string>
+    <string name="checkout_payment_method_title">Payment Method</string>
+    <string name="checkout_method_ready_badge">Available</string>
+    <string name="checkout_method_unavailable_badge">Unavailable</string>
+    <string name="checkout_cash_received_title">Cash Received</string>
+    <string name="checkout_cash_input_label">Amount Received</string>
+    <string name="checkout_cash_input_hint">0.00</string>
+    <string name="checkout_cash_clear_cd">Clear cash amount</string>
+    <string name="checkout_quick_exact">Exact (%1$s)</string>
+    <string name="checkout_exact_cash_label">Exact Cash • No Change</string>
+    <string name="checkout_change_due_label">Change Due</string>
+    <string name="checkout_shortfall_error">Cash received is short by %1$s %2$s.</string>
+    <string name="checkout_finalizing">Saving sale securely…</string>
+    <string name="checkout_complete_cash_sale">Complete Cash Sale</string>
+
+    <string name="sale_success_title">Sale Completed</string>
+    <string name="sale_success_already_recorded">Sale Already Recorded</string>
+    <string name="sale_success_icon_cd">Sale completed</string>
+    <string name="sale_success_reference_label">Local Reference (Provisional)</string>
+    <string name="sale_success_total_paid">Total Paid</string>
+    <string name="sale_success_view_receipt">View Receipt</string>
+    <string name="sale_success_new_sale">New Sale</string>
+    <string name="sale_status_pending_sync">Completed Locally • Pending Owner Sync</string>
+    <string name="sale_status_local_debug">Completed Locally • Debug Preview</string>
+    <string name="sale_status_synced">Synced with Owner</string>
+
+    <string name="receipt_preview_title">Receipt Preview</string>
+    <string name="receipt_close_cd">Close receipt preview</string>
+    <string name="receipt_debug_preview_badge">DEBUG PREVIEW • NOT PRODUCTION</string>
+    <string name="receipt_local_ref_label">Local Ref (Provisional)</string>
+    <string name="receipt_ref_label">Receipt Ref</string>
+    <string name="receipt_date_label">Date</string>
+    <string name="receipt_cashier_label">Cashier</string>
+    <string name="receipt_items_count_label">Total Items</string>
+    <string name="receipt_payment_method_label">Payment Method</string>
+    <string name="receipt_amount_received_label">Amount Received</string>
+    <string name="receipt_change_due_label">Change Due</string>
+    <string name="receipt_thank_you">Thank you for dining with us!</string>
+    <string name="receipt_print_action">Print</string>
+    <string name="receipt_printing">Printing…</string>
+    <string name="receipt_share_action">Share</string>
+
+    <!-- Batch 6 Transaction History & Details -->
+    <string name="history_title">Sales History</string>
+    <string name="history_subtitle_local">Local offline records</string>
+    <string name="history_search_hint">Search ref, receipt, or cashier…</string>
+    <string name="history_summary_title">Finalized Sales</string>
+    <string name="history_summary_count_zero">0 finalized transactions</string>
+    <string name="history_summary_count_one">1 finalized transaction</string>
+    <string name="history_summary_count_many">%1$d finalized transactions</string>
+    <string name="history_summary_cash_label">Cash: %1$s %2$s</string>
+    <string name="history_summary_pending_label">%1$d pending sync</string>
+    <string name="history_summary_synced_label">%1$d synced</string>
+    <string name="history_debug_banner">Debug preview mode • Showing isolated preview sales only</string>
+
+    <string name="history_empty_title">No Sales Recorded Yet</string>
+    <string name="history_empty_message">Completed local sales will appear here automatically. Draft carts and failed attempts are excluded.</string>
+    <string name="history_empty_filtered_title">No Matching Transactions</string>
+    <string name="history_empty_filtered_search_message">No transactions matched \"%1$s\" in %2$s.</string>
+    <string name="history_empty_filtered_message">No finalized transactions found for %1$s.</string>
+    <string name="history_clear_filters">Clear Filters</string>
+    <string name="history_error_title">Unable to Load History</string>
+    <string name="history_error_message">Could not read finalized transactions from the local database right now.</string>
+    <string name="history_load_more">Load More Transactions</string>
+    <string name="history_display_capped_notice">Showing the latest loaded window. Narrow the date range or search to find older transactions.</string>
+    <string name="history_item_count_one">1 item</string>
+    <string name="history_item_count_many">%1$d items</string>
+    <string name="history_payment_unknown">Unknown method</string>
+
+    <string name="history_status_completed_local">Completed locally</string>
+    <string name="history_status_pending_sync">Pending sync</string>
+    <string name="history_status_synced">Synced</string>
+    <string name="history_status_sync_rejected">Sync rejected</string>
+    <string name="history_status_sync_failed">Sync failed</string>
+    <string name="history_status_debug_preview">Debug preview</string>
+
+    <string name="history_filter_title">Filter Transactions</string>
+    <string name="history_filter_date_label">Date Range</string>
+    <string name="history_filter_payment_label">Payment Method</string>
+    <string name="history_filter_unavailable_label">Unavailable methods</string>
+    <string name="history_filter_done">Done</string>
+    <string name="history_custom_date_title">Custom Date Range</string>
+    <string name="history_custom_date_start">Start Date</string>
+    <string name="history_custom_date_end">End Date</string>
+    <string name="history_custom_date_pick">Select date</string>
+    <string name="history_custom_date_apply">Apply Range</string>
+    <string name="history_custom_date_inclusive_note">End date is inclusive through 23:59:59 local time.</string>
+
+    <string name="tx_detail_title">Transaction Details</string>
+    <string name="tx_detail_error_title">Transaction Unavailable</string>
+    <string name="tx_detail_local_status_label">Local Status</string>
+    <string name="tx_detail_local_finalized">Finalized locally</string>
+    <string name="tx_detail_sync_status_label">Owner Sync Status</string>
+    <string name="tx_detail_sync_pending_note">Saved offline in the local outbox. Waiting for authenticated Owner synchronization.</string>
+    <string name="tx_detail_sync_debug_note">Debug preview sale: isolated locally and blocked from Owner synchronization.</string>
+    <string name="tx_detail_sync_rejected_note">This sale was marked rejected by the Owner system.</string>
+    <string name="tx_detail_sync_accepted_note">Confirmed as synced with the Owner system.</string>
+    <string name="tx_detail_outbox_attempts">Outbox attempts: %1$d</string>
+    <string name="tx_detail_items_title">Purchased Items</string>
+    <string name="tx_detail_item_discount">Discount: -%1$s %2$s</string>
+    <string name="tx_detail_item_tax">Tax: %1$s %2$s</string>
+    <string name="tx_detail_item_taxable">Taxable</string>
+    <string name="tx_detail_item_nontaxable">Non-taxable</string>
+    <string name="tx_detail_financial_title">Financial Summary</string>
+    <string name="tx_detail_tax_not_configured">Not captured</string>
+    <string name="tx_detail_payment_title">Payment Record</string>
+    <string name="tx_detail_payment_ref_label">Payment Ref</string>
+    <string name="tx_detail_immutable_note">Finalized transaction snapshots are read-only and cannot be edited or deleted.</string>
+    <string name="tx_detail_view_receipt">View Receipt</string>
+    <string name="tx_detail_open_cd">Open transaction %1$s</string>
+
+    <!-- Batch 7 Owner Pairing & Offline Synchronization -->
+    <string name="sync_subtitle">Owner Connection &amp; Queue</string>
+    <string name="sync_conn_not_connected">Not Connected</string>
+    <string name="sync_conn_pairing">Pairing…</string>
+    <string name="sync_conn_connected">Connected</string>
+    <string name="sync_conn_auth_expired">Auth Expired</string>
+    <string name="sync_conn_unavailable">Unavailable</string>
+    <string name="sync_conn_rejected">Pairing Rejected</string>
+    <string name="sync_conn_verification_failed">Verification Failed</string>
+
+    <string name="sync_business_verification_label">Business Verification</string>
+    <string name="sync_ver_unverified">Unverified</string>
+    <string name="sync_ver_verified">Verified</string>
+    <string name="sync_ver_failed">Verification Failed</string>
+
+    <string name="sync_auth_status_label">Authentication</string>
+    <string name="sync_auth_unconfigured">Contract Pending</string>
+    <string name="sync_auth_debug_blocked">Debug Preview (Blocked)</string>
+    <string name="sync_auth_signed_out">Not Signed In</string>
+    <string name="sync_auth_authenticated">Authenticated</string>
+    <string name="sync_auth_expired">Expired</string>
+
+    <string name="sync_last_success_label">Last Successful Sync</string>
+    <string name="sync_never_synced">Never synced</string>
+    <string name="sync_paired_business_label">Paired Business</string>
+    <string name="sync_contract_unavailable_note">Owner pairing and sync contracts are not configured yet. Offline sales continue normally and remain saved locally.</string>
+
+    <string name="sync_queue_summary_title">Sales Outbox</string>
+    <string name="sync_queue_summary_subtitle">Local finalized sales awaiting or confirmed by Owner</string>
+    <string name="sync_count_pending">Pending</string>
+    <string name="sync_count_synced">Synced</string>
+    <string name="sync_count_failed">Failed</string>
+    <string name="sync_count_debug_blocked">Debug preview sales (blocked from sync)</string>
+
+    <string name="sync_catalog_title">Product Catalog Sync</string>
+    <string name="sync_catalog_last_updated">Updated: %1$s</string>
+    <string name="sync_catalog_never_updated">Not synced from Owner yet</string>
+    <string name="sync_catalog_unavailable">Contract Pending</string>
+    <string name="sync_catalog_not_synced">Pending</string>
+    <string name="sync_catalog_syncing">Syncing</string>
+    <string name="sync_catalog_synced">Up to Date</string>
+    <string name="sync_catalog_failed">Failed</string>
+    <string name="sync_catalog_debug">Local Only</string>
+
+    <string name="sync_action_connect">Connect to Owner</string>
+    <string name="sync_action_reconnect">Reconnect Owner</string>
+    <string name="sync_action_sync_now">Sync Now</string>
+    <string name="sync_action_retry_failed">Retry Failed</string>
+    <string name="sync_action_unpair">Disconnect Owner</string>
+    <string name="sync_offline_reassurance">All completed sales are stored safely on this device. Synchronization never deletes or modifies finalized sale snapshots.</string>
+
+    <string name="sync_pairing_dialog_title">Connect to Owner</string>
+    <string name="sync_pairing_contract_missing">Owner pairing cannot be completed yet because the genuine Owner integration contract has not been provided.</string>
+    <string name="sync_pairing_missing_items">Required before live pairing: approved QR/code format, authentication &amp; token protocol, business verification payload, and sync API endpoints.</string>
+    <string name="sync_pairing_dialog_prompt">Enter the approved Owner pairing payload to verify your business identity.</string>
+    <string name="sync_pairing_code_label">Pairing Payload</string>
+    <string name="sync_pairing_submit">Verify &amp; Connect</string>
+    <string name="sync_pairing_understood">Understood</string>
+
+    <string name="sync_unpair_dialog_title">Disconnect Owner?</string>
+    <string name="sync_unpair_dialog_message">Your stored Owner pairing and connection token will be wiped from this device. Saved offline sales and history will remain safe.</string>
+    <string name="sync_unpair_confirm">Disconnect</string>
+
+    <!-- Owner v2 LAN Sync & QR Pairing -->
+    <string name="sync_conn_pending_approval">Pending Approval</string>
+    <string name="sync_conn_revoked">Device Revoked</string>
+    <string name="sync_owner_host_label">Owner Endpoint</string>
+    <string name="sync_owner_protocol_label">Protocol</string>
+    <string name="sync_owner_protocol_v2">LAN v2 (AES-256-GCM)</string>
+    <string name="sync_action_check_approval">Check Approval Status</string>
+    <string name="sync_action_scan_qr">Scan Owner QR Code</string>
+    <string name="sync_pairing_tab_qr">QR Code</string>
+    <string name="sync_pairing_tab_manual">Manual Entry</string>
+    <string name="sync_pairing_qr_hint">Scan the QR shown on Kurt &amp; Jambo Owner, or paste the kurtjumbo://pair?… URI below.</string>
+    <string name="sync_pairing_host_label">Owner IP Address</string>
+    <string name="sync_pairing_port_label">Port</string>
+    <string name="sync_pairing_biz_label">Business ID</string>
+    <string name="sync_pairing_pk_label">Owner Public Key (Base64)</string>
+    <string name="sync_pairing_token_label">Pairing Token (Optional if PIN set)</string>
+    <string name="sync_pairing_pin_label">Owner Pairing PIN (Optional if token set)</string>
+    <string name="sync_conflict_title">Replace Existing Owner?</string>
+    <string name="sync_conflict_confirm">Replace Owner</string>
+    <string name="sync_qr_scanner_title">Scan Owner QR</string>
+    <string name="sync_qr_scanner_hint">Point the camera at the pairing QR code on the Owner device.</string>
+    <string name="sync_qr_camera_permission_rationale">Camera access is needed to scan the Owner QR code. You can also select a QR screenshot from Photos.</string>
+    <string name="sync_qr_grant_camera">Allow Camera</string>
+    <string name="sync_qr_pick_from_gallery">Pick QR Image</string>
+    <string name="sync_qr_image_not_found">No QR code found in the selected image.</string>
+
+    <!-- Pre-login Owner QR Pairing & Approval Flow -->
+    <string name="login_scan_owner_qr_action">SCAN OWNER QR CODE</string>
+    <string name="login_scan_new_owner_qr_action">Scan New Owner QR</string>
+    <string name="login_pair_subtitle">Connect this terminal to Kurt &amp; Jambo Owner — no Cashier ID or PIN needed first.</string>
+    <string name="login_paired_login_section_title">Paired Device Login</string>
+    <string name="login_paired_login_toggle_show">Already paired? Sign in with Cashier ID &amp; PIN</string>
+    <string name="login_paired_login_toggle_hide">Hide Cashier ID &amp; PIN form</string>
+    <string name="login_checking_network">Checking Owner network reachability…</string>
+    <string name="login_pairing_in_progress">Registering securely over LAN v2…</string>
+    <string name="login_pairing_pending_title">PENDING OWNER APPROVAL</string>
+    <string name="login_pairing_approved_title">APPROVED</string>
+    <string name="login_pairing_approved_verified_badge">LAN v2 Verified</string>
+    <string name="login_pairing_rejected_title">DEVICE REJECTED</string>
+    <string name="login_pairing_revoked_title">DEVICE REVOKED</string>
+    <string name="login_pairing_network_title">Connect to Owner Network</string>
+    <string name="login_pairing_hotspot_guidance">Turn on the Owner phone\'s mobile hotspot (or connect both phones to the same local Wi-Fi network), then tap Recheck Connection. Android may ask you to confirm Wi-Fi changes.</string>
+    <string name="login_action_open_wifi_settings">Open Wi-Fi Settings</string>
+    <string name="login_action_recheck_connection">Recheck Connection</string>
+    <string name="login_action_check_approval">Check Approval Status</string>
+    <string name="login_action_verify_connection">Verify Connection</string>
+    <string name="login_action_dismiss">Dismiss</string>
+    <string name="login_pairing_conflict_title">Replace Paired Owner?</string>
+    <string name="login_pairing_conflict_message">This terminal is already paired with business \"%1$s\". Replace it with \"%2$s\"?</string>
+    <string name="login_pairing_conflict_confirm">Replace Owner</string>
+    <string name="login_credential_contract_note">Device pairing uses encrypted LAN v2. Cashier ID &amp; PIN sign-in requires the Owner credential-verification endpoint.</string>
+    <string name="login_wifi_settings_unavailable">Unable to open Wi-Fi settings automatically. Open your phone Settings &gt; Wi-Fi manually.</string>
+
+    <!-- Batch 8 Staff Identity, Access Control & Shift Operations -->
+    <string name="profile_screen_title">Profile &amp; Shift</string>
+    <string name="profile_business_label">Business</string>
+    <string name="profile_business_unassigned">Unassigned (Local Only)</string>
+    <string name="profile_connection_label">Owner Connection</string>
+
+    <string name="shift_card_title">Cashier Shift</string>
+    <string name="shift_none_active">No active shift</string>
+    <string name="shift_badge_open">Open</string>
+    <string name="shift_badge_closed">Closed</string>
+    <string name="shift_status_active_short">Active</string>
+    <string name="shift_started_label">Started</string>
+    <string name="shift_metric_sales">Cash Sales</string>
+    <string name="shift_metric_txns">Sales</string>
+    <string name="shift_action_start">Start Shift</string>
+    <string name="shift_action_end">End Shift</string>
+    <string name="shift_end_dialog_title">End Current Shift?</string>
+    <string name="shift_end_dialog_message">Shift %1$s will be closed with its current timestamp. Saved sales remain read-only and unmodified.</string>
+    <string name="shift_policy_note">Opening cash floats, expected drawer balances, and reconciliation rules require Owner financial policy.</string>
+    <string name="shift_history_title">Recent Shifts</string>
+    <string name="shift_history_metrics">%1$d sale(s) • %2$s %3$s cash • %4$d pending • %5$d synced</string>
+
+    <string name="profile_permissions_title">Protected Operations</string>
+    <string name="profile_permissions_subtitle">%1$d operations restricted (fail-closed)</string>
+    <string name="profile_permissions_view">View</string>
+    <string name="profile_permissions_dialog_title">Privileged Operations</string>
+    <string name="profile_permissions_dialog_intro">All privileged operations stay disabled until genuine Owner authorization rules are supplied. Failed or missing checks always deny access.</string>
+
+    <string name="profile_switch_cashier_action">Switch Cashier</string>
+    <string name="profile_switch_dialog_title">Switch Cashier?</string>
+    <string name="profile_switch_dialog_message">Your active session will be cleared immediately so the next cashier can sign in safely.</string>
+    <string name="profile_switch_dialog_message_open_shift">Your open shift will remain saved safely in the database. Your active session will be cleared immediately so the next cashier can sign in.</string>
+    <string name="profile_switch_confirm">Switch Cashier</string>
+
+    <!-- Batch 9 Reporting, Analytics & Export -->
+    <string name="reports_title">Reports &amp; Analytics</string>
+    <string name="reports_subtitle">Offline production sales only</string>
+    <string name="reports_open_cd">Open sales reports and analytics</string>
+    <string name="reports_entry_card_title">Sales Reports &amp; Export</string>
+    <string name="reports_entry_card_subtitle">Analytics, top products, shifts &amp; CSV export</string>
+    <string name="reports_entry_open_action">Open</string>
+    <string name="reports_period_gross_title">Gross Sales (%1$s)</string>
+    <string name="reports_tx_count_subtitle">%1$d finalized transaction(s)</string>
+    <string name="reports_kpi_avg_ticket">Avg Transaction</string>
+    <string name="reports_kpi_cash_sales">Cash Sales</string>
+    <string name="reports_kpi_pending_sync">Pending Sync</string>
+    <string name="reports_kpi_synced">Synced</string>
+    <string name="reports_trend_title">Sales Trend</string>
+    <string name="reports_trend_truncated_note">Trend capped at first %1$d finalized sales in range for lightweight memory use.</string>
+    <string name="reports_top_products_title">Best-Selling Products</string>
+    <string name="reports_cashiers_title">Sales by Cashier</string>
+    <string name="reports_shifts_title">Sales by Shift</string>
+    <string name="reports_empty_title">No Sales in This Period</string>
+    <string name="reports_empty_message">No finalized production sales were recorded for the selected date range.</string>
+    <string name="reports_empty_products_title">No Product Sales</string>
+    <string name="reports_empty_products_message">No historical sale items were recorded in this period.</string>
+    <string name="reports_empty_cashiers_title">No Cashier Activity</string>
+    <string name="reports_empty_cashiers_message">No finalized sales by cashier were found in this period.</string>
+    <string name="reports_empty_shifts_title">No Shifts Found</string>
+    <string name="reports_empty_shifts_message">No production shifts started during the selected date range.</string>
+    <string name="reports_error_title">Unable to Load Reports</string>
+    <string name="reports_load_more">Load More</string>
+    <string name="reports_debug_excluded_banner">Debug preview mode: preview sales are excluded from production reports and exports.</string>
+    <string name="reports_mixed_currency_note">Mixed currencies found. Showing primary currency %1$s (%2$d sale(s) in other currencies excluded from sums).</string>
+    <string name="reports_omitted_metrics_note">Tax breakdowns, profit/COGS/margin, refunds, voids, non-cash rails, stock deductions, and drawer reconciliation are omitted until Owner policies are configured.</string>
+    <string name="reports_export_title">Export Report</string>
+    <string name="reports_export_period_label">Period: %1$s</string>
+    <string name="reports_export_type_label">Report Type</string>
+    <string name="reports_export_format_label">Output Format</string>
+    <string name="reports_export_save_action">Save to Device</string>
+    <string name="reports_export_share_action">Share Report</string>
+    <string name="reports_export_security_note">Exports contain finalized local sales data only. No credentials, PINs, tokens, or other businesses\' records are included.</string>
+
+    <!-- Fix 1 & 4: Truthful Live Connection States & Automatic Two-Way Sync -->
+    <string name="live_conn_connected">Connected</string>
+    <string name="live_conn_connecting">Connecting</string>
+    <string name="live_conn_temp_disconnected">Temporarily disconnected</string>
+    <string name="live_conn_reconnecting">Reconnecting</string>
+    <string name="live_conn_pairing_required">Pairing required</string>
+    <string name="live_conn_auth_failed">Authentication failed</string>
+    <string name="live_conn_network_unavailable">Network unavailable</string>
+    <string name="sync_live_state_label">Live Status</string>
+    <string name="sync_auto_enabled_note">Automatic two-way sync runs while connected over local Wi-Fi or hotspot. Manual Sync Now is available as a fallback.</string>
+    <string name="sync_pending_badge_compact">%1$d pending</string>
+    <string name="sync_action_sync_now_optional">Sync Now (Fallback)</string>
+
+    <!-- Fix 2: Three-Click Quick Sell Workflow -->
+    <string name="quick_sell_button">SELL</string>
+    <string name="quick_sell_submitting">Saving Sale…</string>
+    <string name="quick_sell_quantity_label">Quantity</string>
+    <string name="quick_sell_total_label">Total</string>
+    <string name="quick_sell_payment_cash">Cash</string>
+    <string name="quick_sell_cash_optional_label">Cash Received (optional — defaults to exact)</string>
+    <string name="quick_sell_change_label">Change Due: %1$s %2$s</string>
+    <string name="quick_sell_completed_feedback">Sold %1$dx %2$s • %3$s %4$s</string>
+    <string name="quick_sell_completed_duplicate">Sale already recorded for %1$s</string>
+    <string name="quick_sell_view_receipt_action">Receipt</string>
+    <string name="quick_sell_tax_pending_note">Authoritative tax &amp; rounding policy required from Owner before completing sales.</string>
+    <string name="quick_sell_offline_badge">Instant Offline Sale</string>
+    <string name="quick_sell_stock_left">%1$d available</string>
+    <string name="quick_sell_add_to_cart_secondary">Add to Cart</string>
+    <string name="quick_sell_invalid_qty">Enter a quantity of at least 1.</string>
+    <string name="quick_sell_insufficient_stock">Only %1$d left in stock.</string>
+    <string name="quick_sell_unavailable">This product is currently unavailable.</string>
+
+    <!-- KJ SMART BUSINESS 3Y: Customer QR Ordering & Waiter Role -->
+    <string name="qr_screen_title">Table QR Orders</string>
+    <string name="qr_entry_card_title">Table QR Orders &amp; Waiter</string>
+    <string name="qr_entry_card_subtitle">Local menu host (8091), table QR stickers &amp; Waiter staff</string>
+    <string name="qr_entry_card_subtitle_pending">%1$d pending QR order(s) • Tap to manage</string>
+    <string name="qr_entry_open_action">Open</string>
+    <string name="qr_sales_chip_label">QR Orders</string>
+    <string name="qr_sales_chip_pending">QR Orders (%1$d)</string>
+    <string name="login_staff_waiter_action">Waiter / Local Staff Sign In</string>
+</resources>
+
+

@@ -424,6 +424,10 @@ data class FinalizedSaleItem(
   val taxAllocationMinor: Long = 0L,
   val finalLineTotalMinor: Long,
   val isTaxable: Boolean,
+  val isWeightBased: Boolean = false,
+  val weightGrams: Long? = null,
+  val weightLabel: String? = null,
+  val costPriceSnapshotMinor: Long? = null,
 ) {
   fun formattedUnitPrice(currencyConfig: CurrencyConfig): String =
     MoneyFormatter.formatMinorUnits(unitPriceSnapshotMinor, currencyConfig = currencyConfig)
@@ -481,6 +485,8 @@ data class FinalizedSale(
   val receiptCreatedAtEpochMs: Long,
   val items: List<FinalizedSaleItem>,
   val payment: FinalizedPayment,
+  val shiftId: String? = null,
+  val customerId: String? = null,
 ) {
   val formattedGrandTotal: String
     get() = MoneyFormatter.formatMinorUnits(grandTotalMinor, currencyConfig = currencyConfig)
@@ -520,6 +526,11 @@ data class SaleFinalizationRequest(
   val expectedBreakdown: OrderFinancialBreakdown? = null,
   val roundingMode: FinancialRoundingMode = FinancialRoundingMode.HALF_UP,
   val clearCartOnSuccess: Boolean = true,
+  val shiftId: String? = null,
+  val customerId: String? = null,
+  val deductTrackedInventory: Boolean = true,
+  val sourceType: String = "POS_SALE",
+  val deviceId: String = "CASHIER-POS",
 )
 
 enum class SaleFinalizationFailureReason {

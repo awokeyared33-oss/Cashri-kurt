@@ -60,6 +60,16 @@ data class SystemHealthSnapshot(
   val heapUsedBytes: Long,
   val heapMaxBytes: Long,
   val recentIssues: List<String>,
+  val qrDbSchemaVersion: Int? = null,
+  val qrDbHealthy: Boolean? = null,
+  val qrDbSizeBytes: Long = 0L,
+  val qrWalSizeBytes: Long = 0L,
+  val qrServerStatus: String? = null,
+  val reconciliationSummary: String? = null,
+  val reconciliationHealthy: Boolean? = null,
+  val cachedImageFileCount: Int = 0,
+  val cachedImageBytes: Long = 0L,
+  val deniedSecurityAuditCount: Int = 0,
 ) {
   fun toRedactedJsonString(): String {
     val root = JSONObject()
@@ -83,9 +93,27 @@ data class SystemHealthSnapshot(
       lastMaintenanceHealthy?.let { put("lastMaintenanceHealthy", it) }
       put("lastPrunedOutboxRows", lastPrunedOutboxRows)
     })
+    if (qrDbSchemaVersion != null) {
+      root.put("qrDatabase", JSONObject().apply {
+        put("schemaVersion", qrDbSchemaVersion)
+        qrDbHealthy?.let { put("healthy", it) }
+        put("dbSizeBytes", qrDbSizeBytes)
+        put("walSizeBytes", qrWalSizeBytes)
+        qrServerStatus?.let { put("serverStatus", redactSecrets(it)) }
+      })
+    }
+    if (reconciliationSummary != null) {
+      root.put("reconciliation", JSONObject().apply {
+        reconciliationHealthy?.let { put("healthy", it) }
+        put("summary", redactSecrets(reconciliationSummary))
+        put("deniedSecurityAuditCount", deniedSecurityAuditCount)
+      })
+    }
     root.put("storage", JSONObject().apply {
       put("availableBytes", availableStorageBytes)
       put("isLowStorage", isLowStorage)
+      put("cachedImageFileCount", cachedImageFileCount)
+      put("cachedImageBytes", cachedImageBytes)
     })
     root.put("backup", JSONObject().apply {
       put("historyCount", backupHistoryCount)
@@ -159,6 +187,11 @@ class SystemHealthDiagnosticsProvider(
   private val syncDiagnostics: OwnerV2SyncDiagnostics = OwnerV2SyncDiagnostics.default,
   private val clockMs: () -> Long = { System.currentTimeMillis() },
   private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
+  private val qrDbFile: File? = null,
+  private val qrDatabaseProvider: (() -> com.example.data.qr.KjQrOrderingDatabase)? = null,
+  private val reconciliationService: DataReconciliationService? = null,
+  private val productImagesDir: File? = null,
+  private val qrServerStatusProvider: (() -> String)? = null,
 ) {
   suspend fun collectSnapshot(
     businessId: String?,
@@ -224,6 +257,30 @@ class SystemHealthDiagnosticsProvider(
     val heapUsed = (rt.totalMemory() - rt.freeMemory()).coerceAtLeast(0L)
     val heapMax = rt.maxMemory().coerceAtLeast(0L)
 
+    val qrDb = runCatching { qrDatabaseProvider?.invoke() }.getOrNull()
+    val qrHealthy: Boolean? = if (qrDb != null) {
+      runCatching {
+        DatabaseDurabilityHelper.runQuickCheck(qrDb.openHelper.readableDatabase) is IntegrityCheckResult.Healthy
+      }.getOrDefault(false)
+    } else null
+
+    val recReport = if (reconciliationService != null && !businessId.isNullOrBlank()) {
+      runCatching { reconciliationService.runCheck(businessId) }.getOrNull()
+    } else null
+
+    var imgCount = 0
+    var imgBytes = 0L
+    if (productImagesDir != null && productImagesDir.exists() && productImagesDir.isDirectory) {
+      productImagesDir.walkTopDown().maxDepth(3).filter { it.isFile }.forEach { f ->
+        imgCount++
+        imgBytes += f.length()
+      }
+    }
+
+    val deniedAuditCount = if (db != null && !businessId.isNullOrBlank()) {
+      runCatching { db.auditAndEventDao().getRecentDeniedAuditLogs(businessId, 100).size }.getOrDefault(0)
+    } else 0
+
     SystemHealthSnapshot(
       generatedAtEpochMs = now,
       appVersionName = BuildConfig.VERSION_NAME,
@@ -257,6 +314,16 @@ class SystemHealthDiagnosticsProvider(
       heapUsedBytes = heapUsed,
       heapMaxBytes = heapMax,
       recentIssues = recentIssues,
+      qrDbSchemaVersion = com.example.data.qr.KjQrOrderingDatabase.SCHEMA_VERSION.takeIf { qrDb != null || qrDbFile?.exists() == true },
+      qrDbHealthy = qrHealthy,
+      qrDbSizeBytes = qrDbFile?.takeIf { it.exists() }?.length() ?: 0L,
+      qrWalSizeBytes = qrDbFile?.let { File(it.path + "-wal").takeIf { f -> f.exists() }?.length() } ?: 0L,
+      qrServerStatus = runCatching { qrServerStatusProvider?.invoke() }.getOrNull(),
+      reconciliationSummary = recReport?.summaryLine(),
+      reconciliationHealthy = recReport?.isHealthy,
+      cachedImageFileCount = imgCount,
+      cachedImageBytes = imgBytes,
+      deniedSecurityAuditCount = deniedAuditCount,
     )
   }
 }

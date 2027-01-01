@@ -135,6 +135,8 @@ data class FinancialLineInput(
   val currencyCode: String,
   val isTaxable: Boolean = true,
   val discountEligible: Boolean = true,
+  val isWeightBased: Boolean = false,
+  val weightGrams: Long? = null,
 )
 
 /**
@@ -150,6 +152,8 @@ data class FinancialLineBreakdown(
   val discountAllocationMinor: Long = 0L,
   val taxAllocationMinor: Long = 0L,
   val finalLineTotalMinor: Long = lineSubtotalMinor,
+  val isWeightBased: Boolean = false,
+  val weightGrams: Long? = null,
 )
 
 /**
@@ -245,6 +249,52 @@ sealed class FinancialCalculationResult {
 object FinancialEngine {
   const val BASIS_POINTS_DENOMINATOR: Long = 10_000L
   const val MAX_LINE_QUANTITY: Int = 10_000
+  const val GRAMS_PER_KG: Long = 1_000L
+  const val MAX_WEIGHT_GRAMS: Long = 1_000_000L // 1,000 kg per line hard cap
+
+  /**
+   * Exact integer minor-unit subtotal for a weight-based item priced per 1 kg (1,000 grams).
+   * Uses [BigInteger] division so fractional weights (e.g. 2.5 kg = 2500 g) never touch Float/Double.
+   */
+  fun calculateWeightedLineSubtotal(
+    unitPriceMinorPerKg: Long,
+    quantity: Int,
+    weightGrams: Long,
+    roundingMode: FinancialRoundingMode = FinancialRoundingMode.HALF_UP,
+  ): Result<Long> {
+    if (unitPriceMinorPerKg < 0L) {
+      return Result.failure(FinancialException(FinancialError.NEGATIVE_PRICE, "Unit price cannot be negative."))
+    }
+    if (quantity <= 0 || quantity > MAX_LINE_QUANTITY) {
+      return Result.failure(
+        FinancialException(
+          FinancialError.INVALID_QUANTITY,
+          "Quantity must be between 1 and $MAX_LINE_QUANTITY.",
+        ),
+      )
+    }
+    if (weightGrams <= 0L || weightGrams > MAX_WEIGHT_GRAMS) {
+      return Result.failure(
+        FinancialException(
+          FinancialError.INVALID_QUANTITY,
+          "Weight must be between 1 g and ${MAX_WEIGHT_GRAMS} g.",
+        ),
+      )
+    }
+    return try {
+      val totalGrams = safeMultiply(weightGrams, quantity.toLong())
+      Result.success(
+        multiplyDivideRounded(
+          value = unitPriceMinorPerKg,
+          multiplier = totalGrams,
+          divisor = GRAMS_PER_KG,
+          roundingMode = roundingMode,
+        ),
+      )
+    } catch (e: ArithmeticException) {
+      Result.failure(FinancialException(FinancialError.ARITHMETIC_OVERFLOW, "Weighted line subtotal overflow."))
+    }
+  }
 
   fun calculateLineSubtotal(
     unitPriceMinor: Long,
@@ -289,6 +339,14 @@ object FinancialEngine {
         )
       }
 
+      val activeRoundingMode = when (taxConfiguration) {
+        is TaxConfiguration.Configured -> taxConfiguration.roundingMode
+        TaxConfiguration.ZeroTax, TaxConfiguration.Unconfigured -> when (discount) {
+          is DiscountSpec.PercentageBps -> discount.roundingMode
+          else -> defaultRoundingMode
+        }
+      }
+
       val lineSubtotals = LongArray(lines.size)
       var subtotalMinor = 0L
       var discountEligibleSubtotalMinor = 0L
@@ -316,7 +374,28 @@ object FinancialEngine {
           )
         }
 
-        val lineSubtotal = safeMultiply(line.unitPriceMinor, line.quantity.toLong())
+        val lineSubtotal = if (line.isWeightBased) {
+          val grams = line.weightGrams
+            ?: throw FinancialException(
+              FinancialError.INVALID_QUANTITY,
+              "Line ${line.lineId} is weight-based but missing weightGrams.",
+            )
+          if (grams <= 0L || grams > MAX_WEIGHT_GRAMS) {
+            throw FinancialException(
+              FinancialError.INVALID_QUANTITY,
+              "Line ${line.lineId} weight must be between 1 g and ${MAX_WEIGHT_GRAMS} g.",
+            )
+          }
+          val totalGrams = safeMultiply(grams, line.quantity.toLong())
+          multiplyDivideRounded(
+            value = line.unitPriceMinor,
+            multiplier = totalGrams,
+            divisor = GRAMS_PER_KG,
+            roundingMode = activeRoundingMode,
+          )
+        } else {
+          safeMultiply(line.unitPriceMinor, line.quantity.toLong())
+        }
         lineSubtotals[i] = lineSubtotal
         subtotalMinor = safeAdd(subtotalMinor, lineSubtotal)
         if (line.discountEligible) {
@@ -327,14 +406,6 @@ object FinancialEngine {
         }
         if (line.isTaxable && line.discountEligible) {
           taxableAndDiscountEligibleSubtotalMinor = safeAdd(taxableAndDiscountEligibleSubtotalMinor, lineSubtotal)
-        }
-      }
-
-      val activeRoundingMode = when (taxConfiguration) {
-        is TaxConfiguration.Configured -> taxConfiguration.roundingMode
-        TaxConfiguration.ZeroTax, TaxConfiguration.Unconfigured -> when (discount) {
-          is DiscountSpec.PercentageBps -> discount.roundingMode
-          else -> defaultRoundingMode
         }
       }
 
@@ -475,6 +546,8 @@ object FinancialEngine {
             discountAllocationMinor = lineDiscount,
             taxAllocationMinor = lineTax,
             finalLineTotalMinor = finalLineTotal,
+            isWeightBased = line.isWeightBased,
+            weightGrams = line.weightGrams,
           ),
         )
       }

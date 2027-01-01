@@ -1,0 +1,193 @@
+// VERBATIM EXCERPT FROM: app/src/main/java/com/example/sync/SmartBusinessLanSyncBridge.kt
+// Lines 43-227 (CMS categories, menu CMS snapshot builder, and CMS asset-key guard)
+//
+// PURPOSE: Reference-only Owner server adapter showing exact field mapping,
+//          businessId scoping, and asset-key validation for `/api/v2/smartbusiness/menu-cms`
+//          and `/api/v2/smartbusiness/menu-cms/asset`.
+//          Unrelated QR order reconciliation code (lines 229-558) is omitted.
+
+  open fun listCategoriesForCatalogSync(businessId: String): List<CategorySyncDto> {
+    val db = dbProvider(businessId)
+    val cmsCats = db?.customerMenuCategoryDao()?.getAllForBusinessSync(businessId)
+      ?.filter { it.businessId == businessId }
+      .orEmpty()
+    if (cmsCats.isEmpty()) {
+      return repository.categories.mapIndexed { idx, cat ->
+        CategorySyncDto(
+          id = cat.id,
+          amharicName = cat.amharicName,
+          englishName = cat.englishName,
+          emojiIcon = cat.iconEmoji,
+          displayOrder = idx
+        )
+      }
+    }
+    return cmsCats.sortedBy { it.displayOrder }.map { cat ->
+      CategorySyncDto(
+        id = cat.categoryId,
+        amharicName = cat.nameAmharic,
+        englishName = cat.nameEnglish,
+        emojiIcon = cat.iconEmoji,
+        displayOrder = cat.displayOrder
+      )
+    }
+  }
+
+  open fun buildMenuCmsSyncSnapshot(
+    businessId: String,
+    menuCmsVersion: Long,
+    nowMs: Long = System.currentTimeMillis()
+  ): SmartBusinessMenuCmsSyncResponseDto {
+    val db = dbProvider(businessId) ?: return SmartBusinessMenuCmsSyncResponseDto(
+      businessId = businessId,
+      serverTimestamp = nowMs,
+      menuCmsVersion = menuCmsVersion,
+      upToDate = false
+    )
+    val bizPrefix = com.example.smartbusiness.SmartBusinessRepository.cmsAssetPrefix(businessId)
+    val logoKey = "${bizPrefix}_logo"
+    val coverKey = "${bizPrefix}_cover"
+    val logoMeta = ProductImageStore.getMetadata(logoKey, businessId = businessId)
+      ?.takeIf { !it.isDeleted && it.imageId.isNotBlank() }
+    val coverMeta = ProductImageStore.getMetadata(coverKey, businessId = businessId)
+      ?.takeIf { !it.isDeleted && it.imageId.isNotBlank() }
+
+    val cfg = db.customerMenuConfigDao().getForBusinessSync(businessId)
+      ?.takeIf { it.businessId == businessId }
+      ?.let { c ->
+        SmartBusinessMenuConfigSyncDto(
+          businessId = c.businessId,
+          restaurantNameEnglish = c.restaurantNameEnglish,
+          restaurantNameAmharic = c.restaurantNameAmharic,
+          restaurantSubtitleEnglish = c.restaurantSubtitleEnglish,
+          restaurantSubtitleAmharic = c.restaurantSubtitleAmharic,
+          welcomeHeadlineAmharic = c.welcomeHeadlineAmharic,
+          welcomeHeadlineEnglish = c.welcomeHeadlineEnglish,
+          welcomeDescriptionAmharic = c.welcomeDescriptionAmharic,
+          welcomeDescriptionEnglish = c.welcomeDescriptionEnglish,
+          contactPhone = c.contactPhone,
+          contactAddress = c.contactAddress,
+          contactHours = c.contactHours,
+          contactEmail = c.contactEmail,
+          contactSocial = c.contactSocial,
+          logoAssetKey = if (logoMeta != null) logoKey else "",
+          logoImageId = logoMeta?.imageId ?: c.logoImageId,
+          logoImageVersion = logoMeta?.version ?: 0L,
+          logoSha256 = logoMeta?.sha256.orEmpty(),
+          coverAssetKey = if (coverMeta != null) coverKey else "",
+          coverImageId = coverMeta?.imageId ?: c.coverImageId,
+          coverImageVersion = coverMeta?.version ?: 0L,
+          coverSha256 = coverMeta?.sha256.orEmpty(),
+          defaultLanguage = c.defaultLanguage,
+          secondaryLanguage = c.secondaryLanguage,
+          showBanners = c.showBanners,
+          showPrices = c.showPrices,
+          showIngredients = c.showIngredients,
+          showAllergens = c.showAllergens,
+          showPrepTime = c.showPrepTime,
+          showCalories = c.showCalories,
+          showFeaturedSection = c.showFeaturedSection,
+          orderingInstructionsAmharic = c.orderingInstructionsAmharic,
+          orderingInstructionsEnglish = c.orderingInstructionsEnglish,
+          currencySymbol = c.currencySymbol,
+          contentVersion = c.contentVersion,
+          updatedAtMs = c.updatedAtMs
+        )
+      }
+
+    val banners = db.customerMenuBannerDao().getAllForBusinessSync(businessId)
+      .filter { it.businessId == businessId }
+      .sortedBy { it.displayOrder }
+      .map { b ->
+        val bKey = com.example.smartbusiness.SmartBusinessRepository.cmsBannerAssetKey(businessId, b.bannerId)
+        val bMeta = ProductImageStore.getMetadata(bKey, businessId = businessId)
+          ?.takeIf { !it.isDeleted && it.imageId.isNotBlank() }
+        SmartBusinessBannerSyncDto(
+          bannerId = b.bannerId,
+          businessId = b.businessId,
+          headlineAmharic = b.headlineAmharic,
+          headlineEnglish = b.headlineEnglish,
+          subtitleAmharic = b.subtitleAmharic,
+          subtitleEnglish = b.subtitleEnglish,
+          buttonTextAmharic = b.buttonTextAmharic,
+          buttonTextEnglish = b.buttonTextEnglish,
+          targetCategoryId = b.targetCategoryId,
+          assetKey = if (bMeta != null) bKey else "",
+          imageId = bMeta?.imageId ?: b.imageId,
+          imageVersion = bMeta?.version ?: 0L,
+          imageSha256 = bMeta?.sha256.orEmpty(),
+          isEnabled = b.isEnabled,
+          displayOrder = b.displayOrder,
+          updatedAtMs = b.updatedAtMs
+        )
+      }
+
+    val categories = db.customerMenuCategoryDao().getAllForBusinessSync(businessId)
+      .filter { it.businessId == businessId }
+      .sortedBy { it.displayOrder }
+      .map { cat ->
+        SmartBusinessCategorySyncDto(
+          categoryId = cat.categoryId,
+          businessId = cat.businessId,
+          nameAmharic = cat.nameAmharic,
+          nameEnglish = cat.nameEnglish,
+          iconEmoji = cat.iconEmoji,
+          displayOrder = cat.displayOrder,
+          isVisible = cat.isVisible,
+          isBuiltIn = cat.isBuiltIn,
+          updatedAtMs = cat.updatedAtMs
+        )
+      }
+
+    val details = db.menuItemDetailDao().getAllForBusinessSync(businessId)
+      .filter { it.businessId == businessId }
+      .sortedBy { it.displayOrder }
+      .map { d ->
+        val imgMeta = ProductImageStore.getMetadata(d.productId, businessId = businessId)
+          ?.takeIf { !it.isDeleted && it.imageId.isNotBlank() }
+        SmartBusinessMenuItemMetaSyncDto(
+          productId = d.productId,
+          businessId = d.businessId,
+          descriptionEnglish = d.descriptionEnglish,
+          descriptionAmharic = d.descriptionAmharic,
+          ingredients = d.ingredients,
+          allergens = d.allergens,
+          caloriesKcal = d.caloriesKcal,
+          proteinGrams = d.proteinGrams,
+          carbsGrams = d.carbsGrams,
+          fatGrams = d.fatGrams,
+          nutritionNotes = d.nutritionNotes,
+          prepTimeMinutes = d.prepTimeMinutes,
+          prepNotes = d.prepNotes,
+          servingSizeLabel = d.servingSizeLabel,
+          isAvailableOnDigitalMenu = d.isAvailableOnDigitalMenu,
+          isFeatured = d.isFeatured,
+          isPopular = d.isPopular,
+          ratingScore = d.ratingScore,
+          customCategoryId = d.customCategoryId,
+          currencyOverride = d.currencyOverride,
+          displayOrder = d.displayOrder,
+          status = d.status,
+          imageId = imgMeta?.imageId ?: d.imageId,
+          imageVersion = imgMeta?.version ?: 0L,
+          updatedAtMs = d.updatedAtMs
+        )
+      }
+
+    return SmartBusinessMenuCmsSyncResponseDto(
+      businessId = businessId,
+      serverTimestamp = nowMs,
+      menuCmsVersion = menuCmsVersion,
+      upToDate = false,
+      config = cfg,
+      banners = banners,
+      categories = categories,
+      itemDetails = details
+    )
+  }
+
+  open fun isAllowedCmsAssetKey(businessId: String, assetKey: String): Boolean {
+    val clean = assetKey.trim()
+    val prefix = com.example.smartbusiness.SmartBusinessRepository.cmsAssetPrefix(businessId)
+    return ProductImageStore.isSafeIdentifier(clean) && clean.startsWith("${prefix}_")
+  }

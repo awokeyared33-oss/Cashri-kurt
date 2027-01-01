@@ -234,7 +234,7 @@ class KJTwentyTableQrCompatibilityTest {
       clockMs = { fakeNowMs },
     )
     server.start(port = 0)
-    waiterClient = WaiterRemoteClient()
+    waiterClient = WaiterRemoteClient(clockMs = { fakeNowMs })
   }
 
   @After

@@ -903,8 +903,8 @@ class KJOwnerV6CmsAndImageIntegrationTest {
 
   @Test
   fun suiteD_coreDbV7UntouchedAndVisibilityFlagsEnforced() = runBlocking {
-    assertEquals(7, KurtJamboDatabase.SCHEMA_VERSION)
-    assertEquals(2, KjQrOrderingDatabase.SCHEMA_VERSION)
+    assertEquals(8, KurtJamboDatabase.SCHEMA_VERSION)
+    assertEquals(3, KjQrOrderingDatabase.SCHEMA_VERSION)
     assertEquals("kj_qr_ordering.db", KjQrOrderingDatabase.DATABASE_NAME)
 
     roomCmsStore.replaceFullOwnerSnapshot(

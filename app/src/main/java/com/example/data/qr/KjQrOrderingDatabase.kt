@@ -31,7 +31,7 @@ import com.example.data.local.DatabaseDurabilityHelper
     MenuItemDetailEntity::class,
     CmsAssetMetadataEntity::class,
   ],
-  version = 2,
+  version = 3,
   exportSchema = true,
 )
 abstract class KjQrOrderingDatabase : RoomDatabase() {
@@ -40,7 +40,7 @@ abstract class KjQrOrderingDatabase : RoomDatabase() {
 
   companion object {
     const val DATABASE_NAME = "kj_qr_ordering.db"
-    const val SCHEMA_VERSION = 2
+    const val SCHEMA_VERSION = 3
 
     /**
      * Lossless additive migration from v1 to v2.
@@ -208,29 +208,119 @@ abstract class KjQrOrderingDatabase : RoomDatabase() {
       }
     }
 
+    /**
+     * Lossless additive migration from v2 to v3.
+     * Adds tax preview snapshot columns, exact `weightGrams` storage, normalized customer phone
+     * lookup, and composite status/payment filtering indexes without touching existing rows.
+     */
+    val MIGRATION_2_3 = object : Migration(2, 3) {
+      override fun migrate(db: SupportSQLiteDatabase) {
+        db.execSQL("ALTER TABLE `qr_customer_sessions` ADD COLUMN `customerPhoneNormalized` TEXT NOT NULL DEFAULT ''")
+        db.execSQL(
+          "CREATE INDEX IF NOT EXISTS `index_qr_customer_sessions_businessId_customerPhoneNormalized` ON `qr_customer_sessions` (`businessId`, `customerPhoneNormalized`)",
+        )
+        db.execSQL("ALTER TABLE `qr_customer_orders` ADD COLUMN `taxAmountMinor` INTEGER NOT NULL DEFAULT 0")
+        db.execSQL("ALTER TABLE `qr_customer_orders` ADD COLUMN `taxMode` TEXT")
+        db.execSQL("ALTER TABLE `qr_customer_orders` ADD COLUMN `taxRateBasisPoints` INTEGER NOT NULL DEFAULT 0")
+        db.execSQL("ALTER TABLE `qr_customer_orders` ADD COLUMN `taxLabel` TEXT")
+        db.execSQL(
+          "CREATE INDEX IF NOT EXISTS `index_qr_customer_orders_businessId_paymentStatus_status_createdAtEpochMs` ON `qr_customer_orders` (`businessId`, `paymentStatus`, `status`, `createdAtEpochMs`)",
+        )
+        db.execSQL("ALTER TABLE `qr_customer_order_items` ADD COLUMN `weightGrams` INTEGER")
+      }
+    }
+
     @Volatile
     private var instance: KjQrOrderingDatabase? = null
 
+    fun closeAndResetInstanceForRestore() {
+      synchronized(this) {
+        instance?.let { db ->
+          runCatching { db.close() }
+        }
+        instance = null
+      }
+    }
+
     fun getInstance(context: Context): KjQrOrderingDatabase {
       return instance ?: synchronized(this) {
-        instance ?: Room.databaseBuilder(
-          context.applicationContext,
+        instance ?: buildProtectedInstance(context.applicationContext)
+          .also { instance = it }
+      }
+    }
+
+    private fun buildProtectedInstance(appContext: Context): KjQrOrderingDatabase =
+      com.example.data.local.DatabaseRecoveryGate.runExclusiveMigrationBlocking {
+        val dbFile = appContext.getDatabasePath(DATABASE_NAME)
+        val mainDbFile = appContext.getDatabasePath(com.example.data.local.KurtJamboDatabase.DATABASE_NAME)
+        com.example.data.backup.FullBackupArchiveV3.recoverInterruptedV3RestoreIfNeeded(
+          mainDbFile = mainDbFile,
+          qrDbFile = dbFile,
+          productImagesDir = java.io.File(appContext.filesDir, com.example.data.catalog.ProductImageStorage.MEDIA_SUBDIR_PATH),
+        )
+        com.example.data.backup.PortableBackupManager.recoverInterruptedRestoreIfNeeded(dbFile)
+        if (com.example.data.backup.PortableBackupManager.hasPendingRecoveryMarker(dbFile) ||
+          com.example.data.backup.FullBackupArchiveV3.hasPendingV3RecoveryMarker(mainDbFile)
+        ) {
+          throw IllegalStateException(
+            "An interrupted QR database restore could not be verified automatically. " +
+              "Recovery files have been preserved safely; do not delete app data.",
+          )
+        }
+        val guard = com.example.data.local.DatabaseMigrationGuard()
+        val prep = guard.prepareBeforeMigration(dbFile, targetVersion = SCHEMA_VERSION)
+        if (prep is com.example.data.local.MigrationPrepResult.InsufficientStorage) {
+          throw com.example.data.local.InsufficientStorageException(prep.check)
+        }
+        if (prep is com.example.data.local.MigrationPrepResult.SnapshotFailed) {
+          throw IllegalStateException(prep.reason)
+        }
+        var pendingSnapshot = (prep as? com.example.data.local.MigrationPrepResult.SnapshotReady)?.info
+
+        val db = Room.databaseBuilder(
+          appContext,
           KjQrOrderingDatabase::class.java,
           DATABASE_NAME,
         )
-          .addMigrations(MIGRATION_1_2)
+          .addMigrations(MIGRATION_1_2, MIGRATION_2_3)
           .setJournalMode(JournalMode.WRITE_AHEAD_LOGGING)
           .addCallback(
             object : RoomDatabase.Callback() {
               override fun onOpen(db: SupportSQLiteDatabase) {
                 super.onOpen(db)
                 DatabaseDurabilityHelper.applyDurabilityPragmas(db)
+                val snap = pendingSnapshot
+                if (snap != null) {
+                  val check = DatabaseDurabilityHelper.runQuickCheck(db)
+                  if (check is com.example.data.local.IntegrityCheckResult.Healthy) {
+                    guard.markMigrationVerified(dbFile, snap)
+                    pendingSnapshot = null
+                  } else if (check is com.example.data.local.IntegrityCheckResult.Corrupted) {
+                    throw IllegalStateException("QR database post-migration integrity check failed: ${check.detail}")
+                  }
+                }
               }
             },
           )
           .build()
-          .also { instance = it }
+
+        val snapToVerify = pendingSnapshot
+        if (snapToVerify != null) {
+          try {
+            db.openHelper.writableDatabase
+          } catch (t: Throwable) {
+            runCatching { db.close() }
+            val rollback = guard.rollbackToSnapshot(dbFile, snapToVerify)
+            val msg = when (rollback) {
+              is com.example.data.local.MigrationRollbackResult.RolledBack ->
+                "QR database upgrade failed and the previous database was safely restored."
+              is com.example.data.local.MigrationRollbackResult.Failed ->
+                "QR database upgrade failed and automatic rollback could not finish: ${rollback.reason}."
+            }
+            throw IllegalStateException(msg, t)
+          }
+        }
+        db
       }
-    }
   }
 }

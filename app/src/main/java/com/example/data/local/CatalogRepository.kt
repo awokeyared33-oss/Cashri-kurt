@@ -359,14 +359,15 @@ class RoomSalesSummaryRepository(
   }
 
   private fun todayBoundsEpochMs(nowMs: Long): Pair<Long, Long> {
-    val start = Calendar.getInstance().apply {
+    val tz = DayKeyFormatter.ETHIOPIA_TIME_ZONE
+    val start = Calendar.getInstance(tz).apply {
       timeInMillis = nowMs
       set(Calendar.HOUR_OF_DAY, 0)
       set(Calendar.MINUTE, 0)
       set(Calendar.SECOND, 0)
       set(Calendar.MILLISECOND, 0)
     }.timeInMillis
-    val end = Calendar.getInstance().apply {
+    val end = Calendar.getInstance(tz).apply {
       timeInMillis = start
       add(Calendar.DAY_OF_MONTH, 1)
     }.timeInMillis
@@ -410,6 +411,7 @@ private fun LocalProductEntity.toDomain() = CatalogProduct(
   stockQuantity = stockQuantity,
   isTaxable = isTaxable,
   updatedAtEpochMs = updatedAtEpochMs,
+  costPriceMinor = costPriceMinor,
 )
 
 private fun CatalogProduct.toEntity(updatedAtEpochMs: Long) = LocalProductEntity(
@@ -431,4 +433,6 @@ private fun CatalogProduct.toEntity(updatedAtEpochMs: Long) = LocalProductEntity
   stockQuantity = stockQuantity,
   isTaxable = isTaxable,
   updatedAtEpochMs = updatedAtEpochMs,
+  costPriceMinor = costPriceMinor,
+  nameLower = name.lowercase(java.util.Locale.US),
 )

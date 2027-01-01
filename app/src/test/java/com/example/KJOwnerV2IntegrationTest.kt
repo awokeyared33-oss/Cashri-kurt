@@ -902,6 +902,7 @@ class KJOwnerV2IntegrationTest {
         KurtJamboDatabase.MIGRATION_4_5,
         KurtJamboDatabase.MIGRATION_5_6,
         KurtJamboDatabase.MIGRATION_6_7,
+        KurtJamboDatabase.MIGRATION_7_8,
       )
       .allowMainThreadQueries()
       .build()

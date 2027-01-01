@@ -44,6 +44,7 @@ interface CatalogDao {
       AND (:availableOnly = 0 OR (isAvailable = 1 AND (trackStock = 0 OR stockQuantity IS NULL OR stockQuantity > 0)))
       AND (
         :escapedQuery = ''
+        OR nameLower LIKE LOWER(:escapedQuery) || '%' ESCAPE '\'
         OR LOWER(name) LIKE '%' || LOWER(:escapedQuery) || '%' ESCAPE '\'
         OR LOWER(COALESCE(code, '')) LIKE '%' || LOWER(:escapedQuery) || '%' ESCAPE '\'
         OR LOWER(COALESCE(barcode, '')) LIKE '%' || LOWER(:escapedQuery) || '%' ESCAPE '\'
@@ -92,6 +93,7 @@ interface CatalogDao {
       AND (:availableOnly = 0 OR (isAvailable = 1 AND (trackStock = 0 OR stockQuantity IS NULL OR stockQuantity > 0)))
       AND (
         :escapedQuery = ''
+        OR nameLower LIKE LOWER(:escapedQuery) || '%' ESCAPE '\'
         OR LOWER(name) LIKE '%' || LOWER(:escapedQuery) || '%' ESCAPE '\'
         OR LOWER(COALESCE(code, '')) LIKE '%' || LOWER(:escapedQuery) || '%' ESCAPE '\'
         OR LOWER(COALESCE(barcode, '')) LIKE '%' || LOWER(:escapedQuery) || '%' ESCAPE '\'
@@ -437,6 +439,46 @@ interface CatalogDao {
     """,
   )
   suspend fun getAllActiveProducts(businessId: String, limit: Int = 500): List<LocalProductEntity>
+
+  @Query(
+    """
+    SELECT * FROM products
+    WHERE businessId = :businessId AND isActive = 1
+      AND id > :afterProductId
+    ORDER BY id ASC
+    LIMIT :limit
+    """,
+  )
+  suspend fun getActiveProductsKeysetById(
+    businessId: String,
+    afterProductId: String = "",
+    limit: Int = 500,
+  ): List<LocalProductEntity>
+
+  /**
+   * Loads active products in bounded keyset pages up to [maxTotal] (default 5,000),
+   * eliminating the silent 500-item QR menu truncation while keeping heap usage bounded.
+   */
+  suspend fun getAllActiveProductsBatched(
+    businessId: String,
+    pageSize: Int = 500,
+    maxTotal: Int = 5_000,
+  ): List<LocalProductEntity> {
+    val result = ArrayList<LocalProductEntity>()
+    var cursor = ""
+    val step = pageSize.coerceIn(1, 500)
+    while (result.size < maxTotal) {
+      val page = getActiveProductsKeysetById(businessId, cursor, step)
+      if (page.isEmpty()) break
+      result.addAll(page)
+      cursor = page.last().id
+      if (page.size < step) break
+    }
+    return result.sortedWith(
+      compareBy<LocalProductEntity, String>(String.CASE_INSENSITIVE_ORDER) { it.categoryName }
+        .thenBy(String.CASE_INSENSITIVE_ORDER) { it.name },
+    )
+  }
 
   /**
    * Atomically decrements stock only for tracked products with sufficient available quantity.
