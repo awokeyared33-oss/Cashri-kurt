@@ -34,6 +34,9 @@ object OwnerV2ErrorCodes {
   const val RECOVERY_IN_PROGRESS = "RECOVERY_IN_PROGRESS"
   const val IMAGE_REPLACED = "IMAGE_REPLACED"
   const val IMAGE_REMOVED = "IMAGE_REMOVED"
+  const val ASSET_REPLACED = "ASSET_REPLACED"
+  const val ASSET_REMOVED = "ASSET_REMOVED"
+  const val RANGE_NOT_SATISFIABLE = "RANGE_NOT_SATISFIABLE"
   const val PAYLOAD_TOO_LARGE = "PAYLOAD_TOO_LARGE"
   const val RATE_LIMITED = "RATE_LIMITED"
 }
@@ -165,6 +168,13 @@ data class SyncStateRequestWireDto(
   val deviceId: String,
   val businessId: String,
   val clientTimestamp: Long,
+  val lastKnownCatalogVersion: Long = 0L,
+  val lastKnownProductsVersion: Long = 0L,
+  val lastKnownCategoriesVersion: Long = 0L,
+  val lastKnownImagesVersion: Long = 0L,
+  val lastKnownSettingsVersion: Long = 0L,
+  val lastKnownTablesVersion: Long = 0L,
+  val lastKnownMenuCmsVersion: Long = 0L,
 )
 
 data class SyncStateResponseWireDto(
@@ -179,6 +189,15 @@ data class SyncStateResponseWireDto(
   val refreshRecommended: Boolean = false,
   val sessionExpiresAtMs: Long? = null,
   val tablesVersion: Long = 0L,
+  val hasCatalogChanges: Boolean = false,
+  val hasProductChanges: Boolean = false,
+  val hasCategoryChanges: Boolean = false,
+  val hasImageChanges: Boolean = false,
+  val hasSettingsChanges: Boolean = false,
+  val deletedProductIds: List<String> = emptyList(),
+  val hasTableChanges: Boolean = false,
+  val menuCmsVersion: Long = 0L,
+  val hasMenuCmsChanges: Boolean = false,
 )
 
 data class SecureFrameEnvelopeDto(
@@ -272,6 +291,39 @@ data class ProductSyncWireDto(
   val isAvailable: Boolean = true,
   val isActive: Boolean = true,
   val updatedAtEpochMs: Long? = null,
+  // Optional backwards-compatible bilingual customer-menu CMS fields (ignored safely when absent)
+  val descriptionAmharic: String = "",
+  val descriptionEnglish: String = "",
+  val unitLabelAmharic: String = "",
+  val unitLabelEnglish: String = "",
+  val ingredients: String = "",
+  val allergens: String = "",
+  val prepTimeMinutes: Int? = null,
+  val servingSizeLabel: String = "",
+  val caloriesKcal: Int? = null,
+  val proteinGrams: Double? = null,
+  val carbsGrams: Double? = null,
+  val fatGrams: Double? = null,
+  val nutritionNotes: String = "",
+  val rating: Double? = null,
+  val isFeatured: Boolean = false,
+  val displayOrder: Int? = null,
+)
+
+data class MenuBannerSyncWireDto(
+  val bannerId: String,
+  val titleAmharic: String = "",
+  val titleEnglish: String = "",
+  val subtitleAmharic: String = "",
+  val subtitleEnglish: String = "",
+  val ctaLabelAmharic: String = "",
+  val ctaLabelEnglish: String = "",
+  val imageProductId: String? = null,
+  val imageUrl: String? = null,
+  val targetCategoryId: String? = null,
+  val targetProductId: String? = null,
+  val displayOrder: Int = 0,
+  val isActive: Boolean = true,
 )
 
 data class ProductImageSyncRequestWireDto(
@@ -363,6 +415,10 @@ data class CatalogSyncResponseWireDto(
   val sessionExpiresAtMs: Long? = null,
   val tables: List<DiningTableSyncWireDto> = emptyList(),
   val tablesVersion: Long = 0L,
+  // Optional backwards-compatible CMS config fields if supplied in /api/v2/catalog
+  val defaultLanguage: String = "am",
+  val banners: List<MenuBannerSyncWireDto> = emptyList(),
+  val hasExplicitBanners: Boolean = false,
 )
 
 data class SyncCartItemWireDto(
@@ -569,6 +625,13 @@ object OwnerV2JsonCodec {
     put("deviceId", req.deviceId)
     put("businessId", req.businessId)
     put("clientTimestamp", req.clientTimestamp)
+    put("lastKnownCatalogVersion", req.lastKnownCatalogVersion.coerceAtLeast(0L))
+    put("lastKnownProductsVersion", req.lastKnownProductsVersion.coerceAtLeast(0L))
+    put("lastKnownCategoriesVersion", req.lastKnownCategoriesVersion.coerceAtLeast(0L))
+    put("lastKnownImagesVersion", req.lastKnownImagesVersion.coerceAtLeast(0L))
+    put("lastKnownSettingsVersion", req.lastKnownSettingsVersion.coerceAtLeast(0L))
+    put("lastKnownTablesVersion", req.lastKnownTablesVersion.coerceAtLeast(0L))
+    put("lastKnownMenuCmsVersion", req.lastKnownMenuCmsVersion.coerceAtLeast(0L))
   }.toString()
 
   fun decodeSyncStateResponse(json: String): SyncStateResponseWireDto? = runCatching {
@@ -579,6 +642,14 @@ object OwnerV2JsonCodec {
       o.optLong("sessionExpiresAtMs", 0L).takeIf { it > 0L }
     } else {
       null
+    }
+    val delArr = o.optJSONArray("deletedProductIds")
+    val deletedProductIds = ArrayList<String>(delArr?.length() ?: 0)
+    if (delArr != null) {
+      for (i in 0 until delArr.length()) {
+        val id = delArr.optString(i, "").trim()
+        if (id.isNotEmpty()) deletedProductIds.add(id)
+      }
     }
     SyncStateResponseWireDto(
       businessId = businessId,
@@ -592,6 +663,15 @@ object OwnerV2JsonCodec {
       refreshRecommended = o.optBoolean("refreshRecommended", false),
       sessionExpiresAtMs = expiresAt,
       tablesVersion = o.optLong("tablesVersion", 0L).coerceAtLeast(0L),
+      hasCatalogChanges = o.optBoolean("hasCatalogChanges", false),
+      hasProductChanges = o.optBoolean("hasProductChanges", false),
+      hasCategoryChanges = o.optBoolean("hasCategoryChanges", false),
+      hasImageChanges = o.optBoolean("hasImageChanges", false),
+      hasSettingsChanges = o.optBoolean("hasSettingsChanges", false),
+      deletedProductIds = deletedProductIds,
+      hasTableChanges = o.optBoolean("hasTableChanges", false),
+      menuCmsVersion = o.optLong("menuCmsVersion", 0L).coerceAtLeast(0L),
+      hasMenuCmsChanges = o.optBoolean("hasMenuCmsChanges", false),
     )
   }.getOrNull()
 
@@ -785,6 +865,34 @@ object OwnerV2JsonCodec {
           } else {
             null
           },
+          descriptionAmharic = p.optString("descriptionAmharic", "").ifBlank { p.optString("amharicDescription", "") },
+          descriptionEnglish = p.optString("descriptionEnglish", "").ifBlank { p.optString("description", "") },
+          unitLabelAmharic = p.optString("unitLabelAmharic", ""),
+          unitLabelEnglish = p.optString("unitLabelEnglish", ""),
+          ingredients = p.optString("ingredients", ""),
+          allergens = p.optString("allergens", ""),
+          prepTimeMinutes = if (p.has("prepTimeMinutes") && !p.isNull("prepTimeMinutes")) {
+            p.optInt("prepTimeMinutes", 0).takeIf { it > 0 }
+          } else {
+            null
+          },
+          servingSizeLabel = p.optString("servingSizeLabel", ""),
+          caloriesKcal = if (p.has("caloriesKcal") && !p.isNull("caloriesKcal")) {
+            p.optInt("caloriesKcal", -1).takeIf { it >= 0 }
+          } else {
+            null
+          },
+          proteinGrams = p.optNonNegativeDoubleOrNull("proteinGrams"),
+          carbsGrams = p.optNonNegativeDoubleOrNull("carbsGrams"),
+          fatGrams = p.optNonNegativeDoubleOrNull("fatGrams"),
+          nutritionNotes = p.optString("nutritionNotes", ""),
+          rating = p.optNonNegativeDoubleOrNull("rating")?.takeIf { it in 0.0..5.0 },
+          isFeatured = p.optBoolean("isFeatured", false),
+          displayOrder = if (p.has("displayOrder") && !p.isNull("displayOrder")) {
+            p.optInt("displayOrder", i)
+          } else {
+            null
+          },
         ),
       )
     }
@@ -908,6 +1016,38 @@ object OwnerV2JsonCodec {
       }
     }
 
+    val hasExplicitBanners = o.has("banners") && !o.isNull("banners")
+    val bannersJson = if (hasExplicitBanners) o.optJSONArray("banners") else null
+    val banners = ArrayList<MenuBannerSyncWireDto>(bannersJson?.length() ?: 0)
+    if (bannersJson != null) {
+      for (i in 0 until bannersJson.length()) {
+        val b = bannersJson.optJSONObject(i) ?: continue
+        val bannerId = b.optString("bannerId", "").trim().ifBlank { b.optString("id", "").trim() }
+        if (bannerId.isEmpty()) continue
+        banners.add(
+          MenuBannerSyncWireDto(
+            bannerId = bannerId,
+            titleAmharic = b.optString("titleAmharic", ""),
+            titleEnglish = b.optString("titleEnglish", ""),
+            subtitleAmharic = b.optString("subtitleAmharic", ""),
+            subtitleEnglish = b.optString("subtitleEnglish", ""),
+            ctaLabelAmharic = b.optString("ctaLabelAmharic", ""),
+            ctaLabelEnglish = b.optString("ctaLabelEnglish", ""),
+            imageProductId = b.optNullableString("imageProductId"),
+            imageUrl = com.example.data.qr.FileQrMenuCmsStore.sanitizeRelativeImageUrl(b.optNullableString("imageUrl")),
+            targetCategoryId = b.optNullableString("targetCategoryId"),
+            targetProductId = b.optNullableString("targetProductId"),
+            displayOrder = b.optInt("displayOrder", i),
+            isActive = if (b.has("isActive") && !b.isNull("isActive")) b.optBoolean("isActive", true) else true,
+          ),
+        )
+      }
+    }
+    val defaultLanguage = com.example.domain.qr.QrMenuCmsSnapshot.normalizeLanguage(
+      o.optNullableString("defaultLanguage")
+        ?: o.optJSONObject("cmsConfig")?.optNullableString("defaultLanguage"),
+    )
+
     CatalogSyncResponseWireDto(
       businessId = businessId,
       businessNameEnglish = o.optString("businessNameEnglish", ""),
@@ -941,6 +1081,9 @@ object OwnerV2JsonCodec {
       sessionExpiresAtMs = sessionExpiresAtMs,
       tables = tables,
       tablesVersion = o.optLong("tablesVersion", 0L).coerceAtLeast(0L),
+      defaultLanguage = defaultLanguage,
+      banners = banners,
+      hasExplicitBanners = hasExplicitBanners,
     )
   }.getOrNull()
 
@@ -1139,6 +1282,367 @@ object OwnerV2JsonCodec {
 
   fun decodeErrorMessage(json: String): String? = decodeApiError(json)?.message
 
+  fun encodeMenuCmsRequest(req: SmartBusinessMenuCmsSyncRequestWireDto): String = JSONObject().apply {
+    put("deviceId", req.deviceId)
+    put("businessId", req.businessId)
+    put("clientTimestamp", req.clientTimestamp)
+    put("sinceMenuCmsVersion", req.sinceMenuCmsVersion.coerceAtLeast(0L))
+    put("includeUnchanged", req.includeUnchanged)
+  }.toString()
+
+  fun decodeMenuCmsResponse(json: String): SmartBusinessMenuCmsSyncResponseWireDto? = runCatching {
+    val o = JSONObject(json)
+    val businessId = o.optString("businessId", "").trim()
+    if (businessId.isEmpty()) return@runCatching null
+    val serverTimestamp = o.optLong("serverTimestamp", 0L).coerceAtLeast(0L)
+    val menuCmsVersion = o.optLong("menuCmsVersion", 0L).coerceAtLeast(0L)
+    val upToDate = o.optBoolean("upToDate", false)
+
+    val config = o.optJSONObject("config")?.let { c ->
+      val cfgBiz = c.optString("businessId", businessId).trim().ifBlank { businessId }
+      SmartBusinessMenuConfigSyncWireDto(
+        businessId = cfgBiz,
+        restaurantNameEnglish = c.optString("restaurantNameEnglish", ""),
+        restaurantNameAmharic = c.optString("restaurantNameAmharic", ""),
+        restaurantSubtitleEnglish = c.optString("restaurantSubtitleEnglish", ""),
+        restaurantSubtitleAmharic = c.optString("restaurantSubtitleAmharic", ""),
+        welcomeHeadlineAmharic = c.optString("welcomeHeadlineAmharic", ""),
+        welcomeHeadlineEnglish = c.optString("welcomeHeadlineEnglish", ""),
+        welcomeDescriptionAmharic = c.optString("welcomeDescriptionAmharic", ""),
+        welcomeDescriptionEnglish = c.optString("welcomeDescriptionEnglish", ""),
+        contactPhone = c.optString("contactPhone", ""),
+        contactAddress = c.optString("contactAddress", ""),
+        contactHours = c.optString("contactHours", ""),
+        contactEmail = c.optString("contactEmail", ""),
+        contactSocial = c.optString("contactSocial", ""),
+        logoAssetKey = c.optString("logoAssetKey", ""),
+        logoImageId = c.optString("logoImageId", ""),
+        logoImageVersion = c.optLong("logoImageVersion", 0L).coerceAtLeast(0L),
+        logoSha256 = c.optString("logoSha256", "").lowercase(),
+        coverAssetKey = c.optString("coverAssetKey", ""),
+        coverImageId = c.optString("coverImageId", ""),
+        coverImageVersion = c.optLong("coverImageVersion", 0L).coerceAtLeast(0L),
+        coverSha256 = c.optString("coverSha256", "").lowercase(),
+        defaultLanguage = c.optString("defaultLanguage", "AM"),
+        secondaryLanguage = c.optString("secondaryLanguage", "EN"),
+        showBanners = if (c.has("showBanners") && !c.isNull("showBanners")) c.optBoolean("showBanners", true) else true,
+        showPrices = if (c.has("showPrices") && !c.isNull("showPrices")) c.optBoolean("showPrices", true) else true,
+        showIngredients = if (c.has("showIngredients") && !c.isNull("showIngredients")) c.optBoolean("showIngredients", true) else true,
+        showAllergens = if (c.has("showAllergens") && !c.isNull("showAllergens")) c.optBoolean("showAllergens", true) else true,
+        showPrepTime = if (c.has("showPrepTime") && !c.isNull("showPrepTime")) c.optBoolean("showPrepTime", true) else true,
+        showCalories = c.optBoolean("showCalories", false),
+        showFeaturedSection = if (c.has("showFeaturedSection") && !c.isNull("showFeaturedSection")) c.optBoolean("showFeaturedSection", true) else true,
+        orderingInstructionsAmharic = c.optString("orderingInstructionsAmharic", ""),
+        orderingInstructionsEnglish = c.optString("orderingInstructionsEnglish", ""),
+        currencySymbol = c.optString("currencySymbol", "ብር").ifBlank { "ብር" },
+        contentVersion = c.optLong("contentVersion", 1L).coerceAtLeast(0L),
+        updatedAtMs = c.optLong("updatedAtMs", 0L).coerceAtLeast(0L),
+      )
+    }
+
+    val bannersArr = o.optJSONArray("banners")
+    val banners = ArrayList<SmartBusinessBannerSyncWireDto>(bannersArr?.length() ?: 0)
+    if (bannersArr != null) {
+      for (i in 0 until bannersArr.length()) {
+        val b = bannersArr.optJSONObject(i) ?: continue
+        val bannerId = b.optString("bannerId", "").trim()
+        if (bannerId.isEmpty()) continue
+        banners.add(
+          SmartBusinessBannerSyncWireDto(
+            bannerId = bannerId,
+            businessId = b.optString("businessId", businessId).trim().ifBlank { businessId },
+            headlineAmharic = b.optString("headlineAmharic", ""),
+            headlineEnglish = b.optString("headlineEnglish", ""),
+            subtitleAmharic = b.optString("subtitleAmharic", ""),
+            subtitleEnglish = b.optString("subtitleEnglish", ""),
+            buttonTextAmharic = b.optString("buttonTextAmharic", ""),
+            buttonTextEnglish = b.optString("buttonTextEnglish", ""),
+            targetCategoryId = b.optString("targetCategoryId", ""),
+            assetKey = b.optString("assetKey", ""),
+            imageId = b.optString("imageId", ""),
+            imageVersion = b.optLong("imageVersion", 0L).coerceAtLeast(0L),
+            imageSha256 = b.optString("imageSha256", "").lowercase(),
+            isEnabled = if (b.has("isEnabled") && !b.isNull("isEnabled")) b.optBoolean("isEnabled", true) else true,
+            displayOrder = b.optInt("displayOrder", i),
+            updatedAtMs = b.optLong("updatedAtMs", 0L).coerceAtLeast(0L),
+          ),
+        )
+      }
+    }
+
+    val catsArr = o.optJSONArray("categories")
+    val categories = ArrayList<SmartBusinessCategorySyncWireDto>(catsArr?.length() ?: 0)
+    if (catsArr != null) {
+      for (i in 0 until catsArr.length()) {
+        val cat = catsArr.optJSONObject(i) ?: continue
+        val catId = cat.optString("categoryId", "").trim()
+        if (catId.isEmpty()) continue
+        categories.add(
+          SmartBusinessCategorySyncWireDto(
+            categoryId = catId,
+            businessId = cat.optString("businessId", businessId).trim().ifBlank { businessId },
+            nameAmharic = cat.optString("nameAmharic", ""),
+            nameEnglish = cat.optString("nameEnglish", ""),
+            iconEmoji = cat.optString("iconEmoji", "🍽️").ifBlank { "🍽️" },
+            displayOrder = cat.optInt("displayOrder", i),
+            isVisible = if (cat.has("isVisible") && !cat.isNull("isVisible")) cat.optBoolean("isVisible", true) else true,
+            isBuiltIn = cat.optBoolean("isBuiltIn", false),
+            updatedAtMs = cat.optLong("updatedAtMs", 0L).coerceAtLeast(0L),
+          ),
+        )
+      }
+    }
+
+    val detailsArr = o.optJSONArray("itemDetails")
+    val itemDetails = ArrayList<SmartBusinessMenuItemMetaSyncWireDto>(detailsArr?.length() ?: 0)
+    if (detailsArr != null) {
+      for (i in 0 until detailsArr.length()) {
+        val d = detailsArr.optJSONObject(i) ?: continue
+        val prodId = d.optString("productId", "").trim()
+        if (prodId.isEmpty()) continue
+        itemDetails.add(
+          SmartBusinessMenuItemMetaSyncWireDto(
+            productId = prodId,
+            businessId = d.optString("businessId", businessId).trim().ifBlank { businessId },
+            descriptionEnglish = d.optString("descriptionEnglish", ""),
+            descriptionAmharic = d.optString("descriptionAmharic", ""),
+            ingredients = d.optString("ingredients", ""),
+            allergens = d.optString("allergens", ""),
+            caloriesKcal = if (d.has("caloriesKcal") && !d.isNull("caloriesKcal")) {
+              d.optInt("caloriesKcal", -1).takeIf { it >= 0 }
+            } else null,
+            proteinGrams = d.optNonNegativeDoubleOrNull("proteinGrams"),
+            carbsGrams = d.optNonNegativeDoubleOrNull("carbsGrams"),
+            fatGrams = d.optNonNegativeDoubleOrNull("fatGrams"),
+            nutritionNotes = d.optString("nutritionNotes", ""),
+            prepTimeMinutes = d.optInt("prepTimeMinutes", 0).coerceAtLeast(0),
+            prepNotes = d.optString("prepNotes", ""),
+            servingSizeLabel = d.optString("servingSizeLabel", ""),
+            isAvailableOnDigitalMenu = if (d.has("isAvailableOnDigitalMenu") && !d.isNull("isAvailableOnDigitalMenu")) {
+              d.optBoolean("isAvailableOnDigitalMenu", true)
+            } else true,
+            isFeatured = d.optBoolean("isFeatured", false),
+            isPopular = d.optBoolean("isPopular", false),
+            ratingScore = d.optNonNegativeDoubleOrNull("ratingScore")?.takeIf { it in 0.0..5.0 },
+            customCategoryId = d.optString("customCategoryId", ""),
+            currencyOverride = d.optString("currencyOverride", ""),
+            displayOrder = d.optInt("displayOrder", i),
+            status = d.optString("status", "ACTIVE").ifBlank { "ACTIVE" },
+            imageId = d.optString("imageId", ""),
+            imageVersion = d.optLong("imageVersion", 0L).coerceAtLeast(0L),
+            updatedAtMs = d.optLong("updatedAtMs", 0L).coerceAtLeast(0L),
+          ),
+        )
+      }
+    }
+
+    SmartBusinessMenuCmsSyncResponseWireDto(
+      businessId = businessId,
+      serverTimestamp = serverTimestamp,
+      menuCmsVersion = menuCmsVersion,
+      upToDate = upToDate,
+      config = config,
+      banners = banners,
+      categories = categories,
+      itemDetails = itemDetails,
+    )
+  }.getOrNull()
+
+  fun encodeCmsAssetChunkRequest(req: SmartBusinessAssetChunkRequestWireDto): String = JSONObject().apply {
+    put("deviceId", req.deviceId)
+    put("businessId", req.businessId)
+    put("clientTimestamp", req.clientTimestamp)
+    put("assetKey", req.assetKey)
+    put("imageId", req.imageId)
+    put("offsetBytes", req.offsetBytes)
+    put("maxChunkBytes", req.maxChunkBytes)
+  }.toString()
+
+  fun decodeCmsAssetChunkResponse(json: String): SmartBusinessAssetChunkResponseWireDto? = runCatching {
+    val o = JSONObject(json)
+    val businessId = o.optString("businessId", "").trim()
+    val assetKey = o.optString("assetKey", "").trim()
+    val imageId = o.optString("imageId", "").trim()
+    if (businessId.isEmpty() || assetKey.isEmpty() || imageId.isEmpty()) return@runCatching null
+    if (!o.has("dataB64") || o.isNull("dataB64")) return@runCatching null
+    if (!o.has("hasMore") || o.isNull("hasMore")) return@runCatching null
+    if (!o.has("offsetBytes") || o.isNull("offsetBytes")) return@runCatching null
+    if (!o.has("nextOffsetBytes") || o.isNull("nextOffsetBytes")) return@runCatching null
+    val totalSize = o.optLong("totalSizeBytes", -1L)
+    val offsetBytes = o.optLong("offsetBytes", -1L)
+    val chunkSizeBytes = o.optInt("chunkSizeBytes", -1)
+    val nextOffsetBytes = o.optLong("nextOffsetBytes", -1L)
+    if (totalSize < 0L || offsetBytes < 0L || chunkSizeBytes < 0 || nextOffsetBytes < offsetBytes) {
+      return@runCatching null
+    }
+    SmartBusinessAssetChunkResponseWireDto(
+      businessId = businessId,
+      assetKey = assetKey,
+      imageId = imageId,
+      mimeType = o.optString("mimeType", ""),
+      totalSizeBytes = totalSize,
+      sha256 = o.optString("sha256", "").lowercase(),
+      version = o.optLong("version", 0L).coerceAtLeast(0L),
+      offsetBytes = offsetBytes,
+      chunkSizeBytes = chunkSizeBytes,
+      hasMore = o.optBoolean("hasMore", false),
+      nextOffsetBytes = nextOffsetBytes,
+      dataB64 = o.optString("dataB64", ""),
+      serverTimestamp = o.optLong("serverTimestamp", 0L).coerceAtLeast(0L),
+    )
+  }.getOrNull()
+
   private fun JSONObject.optNullableString(key: String): String? =
     if (!has(key) || isNull(key)) null else optString(key).takeIf { it.isNotBlank() }
+
+  private fun JSONObject.optNonNegativeDoubleOrNull(key: String): Double? =
+    if (!has(key) || isNull(key)) null else optDouble(key, Double.NaN).takeIf { it.isFinite() && it >= 0.0 }
 }
+
+// ============================================================================
+// Exact Owner v6 SmartBusiness Menu CMS & Asset Chunk Wire DTOs
+// (Mirrors `03_CMS_AND_SYNC_DATA_MODELS` verbatim — zero secrets/PINs/TIN/costPrice)
+// ============================================================================
+
+data class SmartBusinessMenuConfigSyncWireDto(
+  val businessId: String,
+  val restaurantNameEnglish: String,
+  val restaurantNameAmharic: String,
+  val restaurantSubtitleEnglish: String,
+  val restaurantSubtitleAmharic: String,
+  val welcomeHeadlineAmharic: String,
+  val welcomeHeadlineEnglish: String,
+  val welcomeDescriptionAmharic: String,
+  val welcomeDescriptionEnglish: String,
+  val contactPhone: String = "",
+  val contactAddress: String = "",
+  val contactHours: String = "",
+  val contactEmail: String = "",
+  val contactSocial: String = "",
+  val logoAssetKey: String = "",
+  val logoImageId: String = "",
+  val logoImageVersion: Long = 0L,
+  val logoSha256: String = "",
+  val coverAssetKey: String = "",
+  val coverImageId: String = "",
+  val coverImageVersion: Long = 0L,
+  val coverSha256: String = "",
+  val defaultLanguage: String = "AM",
+  val secondaryLanguage: String = "EN",
+  val showBanners: Boolean = true,
+  val showPrices: Boolean = true,
+  val showIngredients: Boolean = true,
+  val showAllergens: Boolean = true,
+  val showPrepTime: Boolean = true,
+  val showCalories: Boolean = false,
+  val showFeaturedSection: Boolean = true,
+  val orderingInstructionsAmharic: String = "",
+  val orderingInstructionsEnglish: String = "",
+  val currencySymbol: String = "ብር",
+  val contentVersion: Long = 1L,
+  val updatedAtMs: Long = 0L,
+)
+
+data class SmartBusinessBannerSyncWireDto(
+  val bannerId: String,
+  val businessId: String,
+  val headlineAmharic: String,
+  val headlineEnglish: String,
+  val subtitleAmharic: String,
+  val subtitleEnglish: String,
+  val buttonTextAmharic: String,
+  val buttonTextEnglish: String,
+  val targetCategoryId: String = "",
+  val assetKey: String = "",
+  val imageId: String = "",
+  val imageVersion: Long = 0L,
+  val imageSha256: String = "",
+  val isEnabled: Boolean = true,
+  val displayOrder: Int = 0,
+  val updatedAtMs: Long = 0L,
+)
+
+data class SmartBusinessCategorySyncWireDto(
+  val categoryId: String,
+  val businessId: String,
+  val nameAmharic: String,
+  val nameEnglish: String,
+  val iconEmoji: String = "🍽️",
+  val displayOrder: Int = 0,
+  val isVisible: Boolean = true,
+  val isBuiltIn: Boolean = false,
+  val updatedAtMs: Long = 0L,
+)
+
+data class SmartBusinessMenuItemMetaSyncWireDto(
+  val productId: String,
+  val businessId: String,
+  val descriptionEnglish: String = "",
+  val descriptionAmharic: String = "",
+  val ingredients: String = "",
+  val allergens: String = "",
+  val caloriesKcal: Int? = null,
+  val proteinGrams: Double? = null,
+  val carbsGrams: Double? = null,
+  val fatGrams: Double? = null,
+  val nutritionNotes: String = "",
+  val prepTimeMinutes: Int = 0,
+  val prepNotes: String = "",
+  val servingSizeLabel: String = "",
+  val isAvailableOnDigitalMenu: Boolean = true,
+  val isFeatured: Boolean = false,
+  val isPopular: Boolean = false,
+  val ratingScore: Double? = null,
+  val customCategoryId: String = "",
+  val currencyOverride: String = "",
+  val displayOrder: Int = 0,
+  val status: String = "ACTIVE",
+  val imageId: String = "",
+  val imageVersion: Long = 0L,
+  val updatedAtMs: Long = 0L,
+)
+
+data class SmartBusinessMenuCmsSyncRequestWireDto(
+  val deviceId: String,
+  val businessId: String,
+  val clientTimestamp: Long,
+  val sinceMenuCmsVersion: Long = 0L,
+  val includeUnchanged: Boolean = true,
+)
+
+data class SmartBusinessMenuCmsSyncResponseWireDto(
+  val businessId: String,
+  val serverTimestamp: Long,
+  val menuCmsVersion: Long,
+  val upToDate: Boolean = false,
+  val config: SmartBusinessMenuConfigSyncWireDto? = null,
+  val banners: List<SmartBusinessBannerSyncWireDto> = emptyList(),
+  val categories: List<SmartBusinessCategorySyncWireDto> = emptyList(),
+  val itemDetails: List<SmartBusinessMenuItemMetaSyncWireDto> = emptyList(),
+)
+
+data class SmartBusinessAssetChunkRequestWireDto(
+  val deviceId: String,
+  val businessId: String,
+  val clientTimestamp: Long,
+  val assetKey: String,
+  val imageId: String = "",
+  val offsetBytes: Long = 0L,
+  val maxChunkBytes: Int = ProductImageSyncRequestWireDto.DEFAULT_IMAGE_CHUNK_BYTES,
+)
+
+data class SmartBusinessAssetChunkResponseWireDto(
+  val businessId: String,
+  val assetKey: String,
+  val imageId: String,
+  val mimeType: String,
+  val totalSizeBytes: Long,
+  val sha256: String,
+  val version: Long,
+  val offsetBytes: Long,
+  val chunkSizeBytes: Int,
+  val hasMore: Boolean,
+  val nextOffsetBytes: Long,
+  val dataB64: String,
+  val serverTimestamp: Long,
+)

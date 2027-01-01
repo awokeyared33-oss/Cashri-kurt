@@ -14,8 +14,11 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
@@ -508,25 +511,42 @@ fun KJAppShell(
       ),
     )
     val waiterState by waiterVm.uiState.collectAsStateWithLifecycle()
-    WaiterWorkspaceScreen(
-      session = activeSession,
-      uiState = waiterState,
-      onSelectOrderFilter = waiterVm::selectOrderFilter,
-      onAdvanceOrderStatus = waiterVm::advanceOrderStatus,
-      onOpenReportPaymentDialog = waiterVm::openReportPaymentDialog,
-      onDismissReportPaymentDialog = waiterVm::dismissReportPaymentDialog,
-      onSubmitPaymentReport = waiterVm::submitPaymentReport,
-      onRefreshRemote = waiterVm::refreshRemoteOrders,
-      onRediscoverHost = waiterVm::rediscoverCashierHost,
-      onClearFeedback = waiterVm::clearFeedback,
-      onSignOut = {
-        qrTokenStorage?.clearWaiterHostConfig()
-        onLogoutConfirmed?.invoke()
-      },
-      modifier = modifier
-        .fillMaxSize()
-        .windowInsetsPadding(WindowInsets.safeDrawing),
-    )
+    val waiterProductImagePaths by produceState<Map<String, String>>(
+      initialValue = emptyMap(),
+      key1 = catalogRepository,
+      key2 = activeSession.businessId,
+    ) {
+      val biz = activeSession.businessId?.trim().orEmpty()
+      value = if (catalogRepository != null && biz.isNotEmpty()) {
+        withContext(Dispatchers.IO) {
+          runCatching { catalogRepository.getProductImagePaths(biz) }.getOrDefault(emptyMap())
+        }
+      } else {
+        emptyMap()
+      }
+    }
+    CompositionLocalProvider(LocalProductImageStorage provides productImageStorage) {
+      WaiterWorkspaceScreen(
+        session = activeSession,
+        uiState = waiterState,
+        productImagePaths = waiterProductImagePaths,
+        onSelectOrderFilter = waiterVm::selectOrderFilter,
+        onAdvanceOrderStatus = waiterVm::advanceOrderStatus,
+        onOpenReportPaymentDialog = waiterVm::openReportPaymentDialog,
+        onDismissReportPaymentDialog = waiterVm::dismissReportPaymentDialog,
+        onSubmitPaymentReport = waiterVm::submitPaymentReport,
+        onRefreshRemote = waiterVm::refreshRemoteOrders,
+        onRediscoverHost = waiterVm::rediscoverCashierHost,
+        onClearFeedback = waiterVm::clearFeedback,
+        onSignOut = {
+          qrTokenStorage?.clearWaiterHostConfig()
+          onLogoutConfirmed?.invoke()
+        },
+        modifier = modifier
+          .fillMaxSize()
+          .windowInsetsPadding(WindowInsets.safeDrawing),
+      )
+    }
     return
   }
   val effectiveCatalogRepo = catalogRepository ?: EmptyCatalogRepository

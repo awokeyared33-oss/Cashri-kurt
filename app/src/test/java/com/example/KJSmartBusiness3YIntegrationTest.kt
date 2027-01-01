@@ -644,11 +644,11 @@ class KJSmartBusiness3YIntegrationTest {
     assertEquals("qro-sale:$bizA:${order.orderId}", persistedSale.idempotencyKey)
   }
 
-  // 13. Database migration safety (KurtJamboDatabase v7 untouched, separate kj_qr_ordering.db v1)
+  // 13. Database migration safety (KurtJamboDatabase v7 untouched, separate kj_qr_ordering.db v2 with CMS tables)
   @Test
   fun test13_databaseMigrationSafety() = runBlocking {
     assertEquals(7, KurtJamboDatabase.SCHEMA_VERSION)
-    assertEquals(1, KjQrOrderingDatabase.SCHEMA_VERSION)
+    assertEquals(2, KjQrOrderingDatabase.SCHEMA_VERSION)
     assertEquals("kj_qr_ordering.db", KjQrOrderingDatabase.DATABASE_NAME)
   }
 

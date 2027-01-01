@@ -37,9 +37,14 @@ import com.example.domain.qr.QrSessionHandshakeRequest
 import com.example.domain.qr.QrSessionHandshakeResponse
 import com.example.domain.qr.StaffRole
 import com.example.domain.sync.SyncedDiningTable
+import com.example.domain.qr.PublicMenuBundle
+import com.example.domain.qr.PublicMenuCategoryDto
+import com.example.domain.qr.QrMenuBanner
+import com.example.domain.qr.QrMenuCmsSnapshot
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -99,6 +104,7 @@ class QrOrderingRepository(
   private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
   private val clockMs: () -> Long = { System.currentTimeMillis() },
   private val onSaleSettled: (() -> Unit)? = null,
+  private val menuCmsStore: QrMenuCmsStore? = null,
 ) {
   private val settlementMutex = Mutex()
 
@@ -148,13 +154,21 @@ class QrOrderingRepository(
     port: Int = QrOrderingContract.QR_ORDERING_DEFAULT_PORT,
     defaultBusinessName: String = "Kurt & Jambo Restaurant",
   ): BeaconInfo = withContext(ioDispatcher) {
-    val settings = qrDao.getServerSettings(businessId.trim())
+    val cleanBiz = businessId.trim()
+    val settings = qrDao.getServerSettings(cleanBiz)
+    val cms = menuCmsStore?.load(cleanBiz)
+    val nameEn = cms?.businessNameEnglish?.takeIf { it.isNotBlank() }
+      ?: settings?.businessNameEnglish?.takeIf { it.isNotBlank() }
+      ?: defaultBusinessName
+    val nameAm = cms?.businessNameAmharic?.takeIf { it.isNotBlank() }
+      ?: settings?.businessNameAmharic?.takeIf { it.isNotBlank() }
+      ?: "ኩርት እና ጃምቦ"
     BeaconInfo(
       contractVersion = QrOrderingContract.QR_CONTRACT_VERSION,
       service = QrOrderingContract.BEACON_SERVICE_ID,
-      businessId = businessId.trim(),
-      businessNameEnglish = settings?.businessNameEnglish?.takeIf { it.isNotBlank() } ?: defaultBusinessName,
-      businessNameAmharic = settings?.businessNameAmharic?.takeIf { it.isNotBlank() } ?: "ኩርት እና ጃምቦ",
+      businessId = cleanBiz,
+      businessNameEnglish = nameEn,
+      businessNameAmharic = nameAm,
       port = port,
       serverTimeEpochMs = clockMs(),
       nsdServiceType = QrOrderingContract.NSD_SERVICE_TYPE,
@@ -713,50 +727,330 @@ class QrOrderingRepository(
     qrVersion: Int,
     sig: String,
     currencyCode: String = "ETB",
-  ): QrRepoResult<Pair<DiningTable, List<PublicMenuItemDto>>> = withContext(ioDispatcher) {
-    val verifiedTable = when (val tableRes = verifyTableQr(businessId, tableId, qrVersion, sig)) {
+  ): QrRepoResult<Pair<DiningTable, List<PublicMenuItemDto>>> = when (
+    val res = getPublicMenuBundle(businessId, tableId, qrVersion, sig, currencyCode)
+  ) {
+    is QrRepoResult.Error -> res
+    is QrRepoResult.Success -> QrRepoResult.Success(res.value.table to res.value.items, res.httpStatus)
+  }
+
+  /**
+   * Returns the complete customer-menu bundle merging:
+   * - Authoritative `CatalogDao` active products, prices, stock, and local image existence
+   * - Cached Owner-synced `QrMenuCmsStore` bilingual names, descriptions, categories, badges,
+   *   nutrition/ingredients, currency symbol, default language, and optional banners.
+   *
+   * Zero `costPrice`, margins, QR secrets, or private file paths are ever exposed.
+   */
+  suspend fun getPublicMenuBundle(
+    businessId: String,
+    tableId: String,
+    qrVersion: Int,
+    sig: String,
+    currencyCode: String = "ETB",
+    fallbackBusinessNameEnglish: String = "Kurt & Jambo",
+    fallbackBusinessNameAmharic: String = "ኩርት እና ጃምቦ",
+  ): QrRepoResult<PublicMenuBundle> = withContext(ioDispatcher) {
+    val cleanBiz = businessId.trim()
+    val verifiedTable = when (val tableRes = verifyTableQr(cleanBiz, tableId, qrVersion, sig)) {
       is QrRepoResult.Error -> return@withContext tableRes
       is QrRepoResult.Success -> tableRes.value
     }
-    val products = catalogDao.getAllActiveProducts(businessId.trim())
-    val fractionDigits = resolveCurrencyConfig(businessId.trim()).fractionDigits
+    val settings = qrDao.getServerSettings(cleanBiz)
+    val roomCms = menuCmsStore as? RoomQrMenuCmsStore
+    val roomConfig = if (roomCms != null) runCatching { roomCms.getConfig(cleanBiz) }.getOrNull() else null
+    val roomBanners = if (roomCms != null) runCatching { roomCms.getBanners(cleanBiz) }.getOrDefault(emptyList()) else emptyList()
+    val roomCategories = if (roomCms != null) runCatching { roomCms.getCategories(cleanBiz) }.getOrDefault(emptyList()) else emptyList()
+    val roomItemDetails = if (roomCms != null) runCatching { roomCms.getItemDetails(cleanBiz) }.getOrDefault(emptyList()) else emptyList()
+    val roomAssetsByKey = if (roomCms != null) {
+      runCatching { roomCms.getAllAssetMetadata(cleanBiz) }.getOrDefault(emptyList()).associateBy { it.assetKey }
+    } else {
+      emptyMap()
+    }
+    val cms = if (roomCms == null) menuCmsStore?.load(cleanBiz) else null
+
+    val dbCategories = runCatching { catalogDao.observeCategories(cleanBiz).first() }.getOrDefault(emptyList())
+    val products = catalogDao.getAllActiveProducts(cleanBiz)
+    val effectiveCurrency = resolveCurrencyConfig(cleanBiz)
+    val fractionDigits = effectiveCurrency.fractionDigits
     val divisor = pow10(fractionDigits).toDouble()
-    val items = products.mapIndexed { idx, p ->
+    val resolvedCurrencyCode = cms?.currencyCode?.takeIf { it.isNotBlank() }
+      ?: effectiveCurrency.code.ifBlank { currencyCode }
+    val resolvedCurrencySymbol = roomConfig?.currencySymbol?.takeIf { it.isNotBlank() }
+      ?: cms?.currencySymbol?.takeIf { it.isNotBlank() }
+      ?: if (resolvedCurrencyCode.equals("ETB", ignoreCase = true)) "ብር" else resolvedCurrencyCode
+
+    val roomCatById = roomCategories.associateBy { it.categoryId }
+    val catMetaById = cms?.categories.orEmpty()
+    val categoryMap = LinkedHashMap<String, PublicMenuCategoryDto>()
+    for (dbCat in dbCategories) {
+      val rc = roomCatById[dbCat.id]
+      val meta = catMetaById[dbCat.id]
+      if (rc != null && !rc.isVisible) continue
+      if (rc == null && meta != null && !meta.isActive) continue
+      categoryMap[dbCat.id] = PublicMenuCategoryDto(
+        categoryId = dbCat.id,
+        nameEnglish = rc?.nameEnglish?.takeIf { it.isNotBlank() }
+          ?: meta?.nameEnglish?.takeIf { it.isNotBlank() }
+          ?: dbCat.name,
+        nameAmharic = rc?.nameAmharic?.takeIf { it.isNotBlank() }
+          ?: meta?.nameAmharic?.takeIf { it.isNotBlank() }
+          ?: dbCat.name,
+        emojiIcon = rc?.iconEmoji?.takeIf { it.isNotBlank() } ?: meta?.emojiIcon.orEmpty(),
+        displayOrder = rc?.displayOrder ?: meta?.displayOrder ?: dbCat.sortOrder,
+      )
+    }
+    for (rc in roomCategories) {
+      if (!rc.isVisible || categoryMap.containsKey(rc.categoryId)) continue
+      categoryMap[rc.categoryId] = PublicMenuCategoryDto(
+        categoryId = rc.categoryId,
+        nameEnglish = rc.nameEnglish.ifBlank { rc.nameAmharic }.ifBlank { rc.categoryId },
+        nameAmharic = rc.nameAmharic.ifBlank { rc.nameEnglish }.ifBlank { rc.categoryId },
+        emojiIcon = rc.iconEmoji,
+        displayOrder = rc.displayOrder,
+      )
+    }
+    for ((catId, meta) in catMetaById) {
+      if (!meta.isActive || categoryMap.containsKey(catId)) continue
+      categoryMap[catId] = PublicMenuCategoryDto(
+        categoryId = catId,
+        nameEnglish = meta.nameEnglish.ifBlank { meta.nameAmharic }.ifBlank { catId },
+        nameAmharic = meta.nameAmharic.ifBlank { meta.nameEnglish }.ifBlank { catId },
+        emojiIcon = meta.emojiIcon,
+        displayOrder = meta.displayOrder,
+      )
+    }
+
+    val roomDetailByProduct = roomItemDetails.associateBy { it.productId }
+    val productMetaById = cms?.products.orEmpty()
+    val items = products.mapIndexedNotNull { idx, p ->
+      val rd = roomDetailByProduct[p.id]
+      if (rd != null && (!rd.isAvailableOnDigitalMenu ||
+          rd.status.equals("HIDDEN", ignoreCase = true) ||
+          rd.status.equals("ARCHIVED", ignoreCase = true))
+      ) {
+        return@mapIndexedNotNull null
+      }
+      val meta = productMetaById[p.id]
+      val effectiveCatId = rd?.customCategoryId?.trim()?.takeIf { it.isNotEmpty() } ?: p.categoryId
+      val catDto = categoryMap[effectiveCatId]
       val inStock = p.isAvailable && (!p.trackStock || p.stockQuantity == null || p.stockQuantity > 0)
+      val nameEn = meta?.nameEnglish?.takeIf { it.isNotBlank() } ?: p.name
+      val nameAm = meta?.nameAmharic?.takeIf { it.isNotBlank() } ?: nameEn
+      val descEn = rd?.descriptionEnglish?.takeIf { it.isNotBlank() }
+        ?: meta?.descriptionEnglish?.takeIf { it.isNotBlank() }
+        ?: p.description.orEmpty()
+      val descAm = rd?.descriptionAmharic?.takeIf { it.isNotBlank() }
+        ?: meta?.descriptionAmharic.orEmpty()
+      val catNameEn = catDto?.nameEnglish?.takeIf { it.isNotBlank() } ?: p.categoryName
+      val catNameAm = catDto?.nameAmharic?.takeIf { it.isNotBlank() } ?: catNameEn
+      if (effectiveCatId.isNotBlank() && !categoryMap.containsKey(effectiveCatId)) {
+        categoryMap[effectiveCatId] = PublicMenuCategoryDto(
+          categoryId = effectiveCatId,
+          nameEnglish = catNameEn,
+          nameAmharic = catNameAm,
+          displayOrder = categoryMap.size,
+        )
+      }
+      val effectiveBadge = meta?.badge ?: if (rd?.isPopular == true) "Popular" else null
       PublicMenuItemDto(
         productId = p.id,
-        nameEnglish = p.name,
-        nameAmharic = p.name,
-        categoryId = p.categoryId,
-        categoryName = p.categoryName,
+        nameEnglish = nameEn,
+        nameAmharic = nameAm,
+        categoryId = effectiveCatId,
+        categoryName = catNameEn,
+        categoryNameAmharic = catNameAm,
         sellingPriceEtb = p.unitPriceMinor.toDouble() / divisor,
         unitPriceMinor = p.unitPriceMinor,
-        currencyCode = p.currencyCode.ifBlank { currencyCode },
-        unitLabelEnglish = "item",
-        unitLabelAmharic = "ፍሬ",
-        isWeightBased = false,
+        currencyCode = rd?.currencyOverride?.trim()?.takeIf { it.isNotEmpty() }
+          ?: p.currencyCode.ifBlank { resolvedCurrencyCode },
+        unitLabelEnglish = meta?.unitLabelEnglish?.takeIf { it.isNotBlank() } ?: "item",
+        unitLabelAmharic = meta?.unitLabelAmharic?.takeIf { it.isNotBlank() } ?: "ፍሬ",
+        isWeightBased = meta?.isWeightBased ?: false,
         inStock = inStock,
         stockQuantity = if (p.trackStock) p.stockQuantity else null,
         status = if (inStock) "AVAILABLE" else "OUT_OF_STOCK",
-        descriptionEnglish = p.description.orEmpty(),
-        descriptionAmharic = "",
-        isFeatured = false,
-        displayOrder = idx,
+        descriptionEnglish = descEn,
+        descriptionAmharic = descAm,
+        ingredients = rd?.ingredients?.takeIf { it.isNotBlank() } ?: meta?.ingredients.orEmpty(),
+        allergens = rd?.allergens?.takeIf { it.isNotBlank() } ?: meta?.allergens.orEmpty(),
+        caloriesKcal = rd?.caloriesKcal ?: meta?.caloriesKcal,
+        proteinGrams = rd?.proteinGrams ?: meta?.proteinGrams,
+        carbsGrams = rd?.carbsGrams ?: meta?.carbsGrams,
+        fatGrams = rd?.fatGrams ?: meta?.fatGrams,
+        nutritionNotes = rd?.nutritionNotes?.takeIf { it.isNotBlank() } ?: meta?.nutritionNotes.orEmpty(),
+        prepTimeMinutes = rd?.prepTimeMinutes?.takeIf { it > 0 } ?: meta?.prepTimeMinutes,
+        servingSizeLabel = rd?.servingSizeLabel?.takeIf { it.isNotBlank() } ?: meta?.servingSizeLabel.orEmpty(),
+        isFeatured = rd?.isFeatured ?: meta?.isFeatured ?: false,
+        displayOrder = rd?.displayOrder ?: meta?.displayOrder ?: idx,
+        // ONE FOOD, ONE PHOTO, EVERYWHERE: strictly productId-keyed; NEVER fallback to logo.
         imageUrl = if (!p.imageLocalPath.isNullOrBlank()) {
-          "/api/qr/v1/menu/image/${QrCryptoHelper.urlEncode(p.id)}?biz=${QrCryptoHelper.urlEncode(businessId.trim())}"
+          "/api/qr/v1/menu/image/${QrCryptoHelper.urlEncode(p.id)}?biz=${QrCryptoHelper.urlEncode(cleanBiz)}"
         } else {
           null
         },
+        emojiIcon = meta?.emojiIcon.orEmpty(),
+        badge = effectiveBadge,
+        rating = rd?.ratingScore ?: meta?.rating,
+        isPopular = rd?.isPopular ?: false,
+        isAvailableOnDigitalMenu = rd?.isAvailableOnDigitalMenu ?: true,
+        prepNotes = rd?.prepNotes.orEmpty(),
+        currencyOverride = rd?.currencyOverride.orEmpty(),
+      )
+    }.sortedWith(compareBy<PublicMenuItemDto> { it.displayOrder }.thenBy { it.nameEnglish.lowercase() })
+
+    val sortedCategories = categoryMap.values
+      .sortedWith(compareBy<PublicMenuCategoryDto> { it.displayOrder }.thenBy { it.nameEnglish.lowercase() })
+
+    fun buildCmsAssetUrlOrNull(assetKey: String?): String? {
+      val cleanKey = assetKey?.trim().orEmpty()
+      if (cleanKey.isEmpty() || !com.example.domain.qr.CmsAssetKeys.isAllowedCmsAssetKey(cleanBiz, cleanKey)) {
+        return null
+      }
+      val meta = roomAssetsByKey[cleanKey] ?: return null
+      if (meta.localPath.isBlank()) return null
+      return "/api/qr/v1/menu/asset/${QrCryptoHelper.urlEncode(cleanKey)}?biz=${QrCryptoHelper.urlEncode(cleanBiz)}"
+    }
+
+    val resolvedBanners: List<QrMenuBanner> = if (roomCms != null) {
+      roomBanners
+        .filter { it.isEnabled }
+        .sortedBy { it.displayOrder }
+        .map { b ->
+          val key = b.assetKey.trim().ifBlank {
+            com.example.domain.qr.CmsAssetKeys.cmsBannerAssetKey(cleanBiz, b.bannerId)
+          }
+          QrMenuBanner(
+            bannerId = b.bannerId,
+            titleAmharic = b.headlineAmharic,
+            titleEnglish = b.headlineEnglish,
+            subtitleAmharic = b.subtitleAmharic,
+            subtitleEnglish = b.subtitleEnglish,
+            ctaLabelAmharic = b.buttonTextAmharic,
+            ctaLabelEnglish = b.buttonTextEnglish,
+            imageUrl = if (b.imageId.isNotBlank()) buildCmsAssetUrlOrNull(key) else null,
+            targetCategoryId = b.targetCategoryId.takeIf { it.isNotBlank() },
+            displayOrder = b.displayOrder,
+            isActive = b.isEnabled,
+          )
+        }
+    } else {
+      cms?.banners
+        ?.filter { it.isActive }
+        ?.sortedBy { it.displayOrder }
+        ?.map { b ->
+          val safeImageUrl = when {
+            !b.imageUrl.isNullOrBlank() -> FileQrMenuCmsStore.sanitizeRelativeImageUrl(b.imageUrl)
+            !b.imageProductId.isNullOrBlank() -> items.firstOrNull { it.productId == b.imageProductId }?.imageUrl
+            else -> null
+          }
+          b.copy(imageUrl = safeImageUrl)
+        }
+        .orEmpty()
+    }
+
+    val bizNameEn = roomConfig?.restaurantNameEnglish?.takeIf { it.isNotBlank() }
+      ?: cms?.businessNameEnglish?.takeIf { it.isNotBlank() }
+      ?: settings?.businessNameEnglish?.takeIf { it.isNotBlank() }
+      ?: fallbackBusinessNameEnglish
+    val bizNameAm = roomConfig?.restaurantNameAmharic?.takeIf { it.isNotBlank() }
+      ?: cms?.businessNameAmharic?.takeIf { it.isNotBlank() }
+      ?: settings?.businessNameAmharic?.takeIf { it.isNotBlank() }
+      ?: fallbackBusinessNameAmharic
+    val defaultLang = roomConfig?.defaultLanguage?.let { QrMenuCmsSnapshot.normalizeLanguage(it) }
+      ?: cms?.defaultLanguage
+      ?: QrMenuCmsSnapshot.DEFAULT_LANGUAGE_AMHARIC
+
+    val publicConfig = roomConfig?.let { rc ->
+      val logoKey = rc.logoAssetKey.trim().ifBlank { com.example.domain.qr.CmsAssetKeys.cmsLogoAssetKey(cleanBiz) }
+      val coverKey = rc.coverAssetKey.trim().ifBlank { com.example.domain.qr.CmsAssetKeys.cmsCoverAssetKey(cleanBiz) }
+      com.example.domain.qr.PublicMenuConfigDto(
+        restaurantNameEnglish = rc.restaurantNameEnglish,
+        restaurantNameAmharic = rc.restaurantNameAmharic,
+        restaurantSubtitleEnglish = rc.restaurantSubtitleEnglish,
+        restaurantSubtitleAmharic = rc.restaurantSubtitleAmharic,
+        welcomeHeadlineAmharic = rc.welcomeHeadlineAmharic,
+        welcomeHeadlineEnglish = rc.welcomeHeadlineEnglish,
+        welcomeDescriptionAmharic = rc.welcomeDescriptionAmharic,
+        welcomeDescriptionEnglish = rc.welcomeDescriptionEnglish,
+        contactPhone = rc.contactPhone,
+        contactAddress = rc.contactAddress,
+        contactHours = rc.contactHours,
+        contactEmail = rc.contactEmail,
+        contactSocial = rc.contactSocial,
+        logoImageUrl = if (rc.logoImageId.isNotBlank()) buildCmsAssetUrlOrNull(logoKey) else null,
+        coverImageUrl = if (rc.coverImageId.isNotBlank()) buildCmsAssetUrlOrNull(coverKey) else null,
+        defaultLanguage = QrMenuCmsSnapshot.normalizeLanguage(rc.defaultLanguage),
+        secondaryLanguage = QrMenuCmsSnapshot.normalizeLanguage(rc.secondaryLanguage),
+        showBanners = rc.showBanners,
+        showPrices = rc.showPrices,
+        showIngredients = rc.showIngredients,
+        showAllergens = rc.showAllergens,
+        showPrepTime = rc.showPrepTime,
+        showCalories = rc.showCalories,
+        showFeaturedSection = rc.showFeaturedSection,
+        orderingInstructionsAmharic = rc.orderingInstructionsAmharic,
+        orderingInstructionsEnglish = rc.orderingInstructionsEnglish,
+        currencySymbol = rc.currencySymbol.ifBlank { resolvedCurrencySymbol },
       )
     }
-    QrRepoResult.Success(verifiedTable to items)
+
+    val updatedTs = maxOf(
+      roomConfig?.updatedAtMs ?: 0L,
+      roomBanners.maxOfOrNull { it.updatedAtMs } ?: 0L,
+      roomCategories.maxOfOrNull { it.updatedAtMs } ?: 0L,
+      roomItemDetails.maxOfOrNull { it.updatedAtMs } ?: 0L,
+      cms?.updatedAtEpochMs ?: 0L,
+    )
+
+    QrRepoResult.Success(
+      PublicMenuBundle(
+        table = verifiedTable,
+        businessId = cleanBiz,
+        businessNameEnglish = bizNameEn,
+        businessNameAmharic = bizNameAm,
+        currencyCode = resolvedCurrencyCode,
+        currencySymbol = resolvedCurrencySymbol,
+        defaultLanguage = defaultLang,
+        cmsUpdatedAtEpochMs = updatedTs,
+        catalogVersion = cms?.catalogVersion ?: 0L,
+        imagesVersion = cms?.imagesVersion ?: 0L,
+        categories = sortedCategories,
+        banners = resolvedBanners,
+        items = items,
+        config = publicConfig,
+      ),
+    )
   }
+
+  fun loadCachedBusinessNames(businessId: String): Pair<String, String>? {
+    val cms = menuCmsStore?.load(businessId.trim()) ?: return null
+    val en = cms.businessNameEnglish.trim()
+    val am = cms.businessNameAmharic.trim()
+    if (en.isEmpty() && am.isEmpty()) return null
+    return en to am
+  }
+
+  fun loadCachedCmsSnapshot(businessId: String): QrMenuCmsSnapshot? =
+    menuCmsStore?.load(businessId.trim())
 
   suspend fun findProductImagePath(businessId: String, productId: String): String? =
     withContext(ioDispatcher) {
-      val product = catalogDao.getProductById(businessId.trim(), productId.trim()) ?: return@withContext null
+      val cleanBiz = businessId.trim()
+      val cleanProd = productId.trim()
+      if (!com.example.domain.qr.CmsAssetKeys.isSafeIdentifier(cleanProd)) return@withContext null
+      val product = catalogDao.getProductById(cleanBiz, cleanProd) ?: return@withContext null
       if (!product.isActive) return@withContext null
       product.imageLocalPath?.takeIf { it.isNotBlank() }
+    }
+
+  suspend fun findCmsAssetPath(businessId: String, assetKey: String): String? =
+    withContext(ioDispatcher) {
+      val cleanBiz = businessId.trim()
+      val cleanKey = assetKey.trim()
+      if (!com.example.domain.qr.CmsAssetKeys.isAllowedCmsAssetKey(cleanBiz, cleanKey)) return@withContext null
+      val roomCms = menuCmsStore as? RoomQrMenuCmsStore ?: return@withContext null
+      roomCms.getAssetMetadata(cleanBiz, cleanKey)?.localPath?.takeIf { it.isNotBlank() }
     }
 
   // --- Customer Session Handshake ---

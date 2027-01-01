@@ -143,8 +143,11 @@ class MainActivity : ComponentActivity() {
     )
 
     val productImageStorage = ProductImageStorage(
-      imagesDir = java.io.File(applicationContext.filesDir, ProductImageStorage.DIRECTORY_NAME),
+      imagesDir = java.io.File(applicationContext.filesDir, ProductImageStorage.MEDIA_SUBDIR_PATH),
+      legacyDirs = listOf(java.io.File(applicationContext.filesDir, ProductImageStorage.DIRECTORY_NAME)),
     )
+    val qrDatabase = KjQrOrderingDatabase.getInstance(applicationContext)
+    val menuCmsStore = com.example.data.qr.RoomQrMenuCmsStore(qrDatabase.qrMenuCmsDao())
 
     ownerSyncCoordinator = RoomOwnerSyncCoordinator(
       saleDao = database.saleDao(),
@@ -175,6 +178,7 @@ class MainActivity : ComponentActivity() {
         )
         res.acceptedCount + res.updatedCount
       },
+      menuCmsStore = menuCmsStore,
     )
     val staffAndShiftRepository = RoomStaffAndShiftRepository(database.staffShiftDao())
 
@@ -199,7 +203,6 @@ class MainActivity : ComponentActivity() {
       diagnostics = syncDiagnostics,
     )
 
-    val qrDatabase = KjQrOrderingDatabase.getInstance(applicationContext)
     val qrTokenStorage = KeystoreQrTokenStorage(applicationContext)
     val qrOrderingRepository = QrOrderingRepository(
       qrDao = qrDatabase.qrOrderingDao(),
@@ -211,6 +214,7 @@ class MainActivity : ComponentActivity() {
       onSaleSettled = {
         autoSyncManager?.triggerSingleSync(forceImmediate = true)
       },
+      menuCmsStore = menuCmsStore,
     )
     qrOrderingRepositoryRef = qrOrderingRepository
     val waiterRemoteClient = WaiterRemoteClient()

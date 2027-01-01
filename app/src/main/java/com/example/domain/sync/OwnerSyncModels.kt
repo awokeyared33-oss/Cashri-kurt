@@ -223,6 +223,7 @@ data class CatalogSyncPayload(
   val tables: List<SyncedDiningTable> = emptyList(),
   val tablesVersion: Long = 0L,
   val tablesOnly: Boolean = false,
+  val menuCmsSnapshot: com.example.domain.qr.QrMenuCmsSnapshot? = null,
 )
 
 sealed class CatalogSyncResult {
@@ -322,6 +323,34 @@ interface OwnerSyncTransport {
     ProductImageDownloadResult.UnsupportedByOwner("Owner image sync endpoint is not available.")
 
   /**
+   * Returns the latest `menuCmsVersion` and `hasMenuCmsChanges` hint observed from the most recent
+   * `/api/v2/sync/state` poll for [businessId], if supported by the transport.
+   */
+  fun peekRemoteMenuCmsHint(businessId: String): RemoteMenuCmsHint? = null
+
+  /**
+   * Fetches Owner v6 SmartBusiness Customer Menu CMS snapshot/delta over LAN v2.
+   * Defaults to [MenuCmsSyncResult.UnsupportedByOwner] for legacy/fake transports.
+   */
+  suspend fun fetchMenuCms(
+    businessId: String,
+    sinceMenuCmsVersion: Long,
+    includeUnchanged: Boolean,
+  ): MenuCmsSyncResult =
+    MenuCmsSyncResult.UnsupportedByOwner("Owner Menu CMS endpoint is not available.")
+
+  /**
+   * Downloads an Owner v6 CMS brand asset (`logo`, `cover`, or `banner`) over LAN v2.
+   * Defaults to [ProductImageDownloadResult.UnsupportedByOwner] for legacy/fake transports.
+   */
+  suspend fun downloadCmsAsset(
+    businessId: String,
+    assetKey: String,
+    imageId: String,
+  ): ProductImageDownloadResult =
+    ProductImageDownloadResult.UnsupportedByOwner("Owner CMS asset endpoint is not available.")
+
+  /**
    * Optional scope allowing coordinated two-way sync (sales upload + catalog pull) to reuse
    * one verified encrypted session with shared monotonic sequence counters.
    */
@@ -329,6 +358,25 @@ interface OwnerSyncTransport {
     businessId: String,
     block: suspend () -> T,
   ): T = block()
+}
+
+data class RemoteMenuCmsHint(
+  val businessId: String,
+  val menuCmsVersion: Long,
+  val hasMenuCmsChanges: Boolean,
+)
+
+sealed class MenuCmsSyncResult {
+  data class Updated(
+    val response: com.example.data.sync.v2.SmartBusinessMenuCmsSyncResponseWireDto,
+  ) : MenuCmsSyncResult()
+
+  data class UpToDate(val menuCmsVersion: Long) : MenuCmsSyncResult()
+  data class UnsupportedByOwner(val reason: String) : MenuCmsSyncResult()
+  data class RecoveryInProgress(val reason: String, val retryAfterSeconds: Int = 5) : MenuCmsSyncResult()
+  data class AuthFailed(val reason: String, val isPermanent: Boolean = false) : MenuCmsSyncResult()
+  data class BusinessMismatch(val reason: String) : MenuCmsSyncResult()
+  data class Failed(val reason: String, val retryAfterSeconds: Int? = null) : MenuCmsSyncResult()
 }
 
 /**

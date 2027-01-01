@@ -190,6 +190,13 @@ object LanV2SecureChannel {
       pk2.toByteArray(Charsets.UTF_8),
     )
 
+  val BUSINESS_ID_REGEX = Regex("^[A-Za-z0-9_-]{6,64}$")
+
+  fun isValidBusinessId(id: String?): Boolean {
+    if (id.isNullOrBlank()) return false
+    return BUSINESS_ID_REGEX.matches(id.trim())
+  }
+
   fun areBusinessIdsEqual(id1: String?, id2: String?): Boolean {
     if (id1.isNullOrBlank() || id2.isNullOrBlank()) return false
     return MessageDigest.isEqual(

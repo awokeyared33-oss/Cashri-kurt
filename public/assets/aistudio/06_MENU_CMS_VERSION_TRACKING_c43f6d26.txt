@@ -1,0 +1,335 @@
+// VERBATIM EXCERPTS FROM:
+//   1) app/src/main/java/com/example/sync/CatalogSyncTracker.kt (full file, lines 1-259)
+//   2) app/src/main/java/com/example/smartbusiness/SmartBusinessRepository.kt
+//      - Lines 97-111: CMS asset key helper functions (COPY/ADAPT into Cashier!)
+//      - Lines 388-400: `publishMenuCmsIfActive` (reference)
+//      - Summary of all `ChangeDomain.MENU_CMS` mutation triggers (verified by grep)
+
+// ============================================================================
+// 1. CatalogSyncTracker.kt (full file, verbatim)
+// ============================================================================
+
+package com.example.sync
+
+import android.content.Context
+import android.content.SharedPreferences
+import com.example.KurtJumboApp
+import kotlinx.coroutines.channels.BufferOverflow
+import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.SharedFlow
+import kotlinx.coroutines.flow.asSharedFlow
+import java.util.LinkedHashMap
+
+/**
+ * Lightweight, restart-persistent monotonic change tracker for automatic Owner -> Cashier sync.
+ *
+ * Stores only compact version counters and bounded recent product change timestamps in private
+ * SharedPreferences (`kurt_jumbo_sync_versions`) — ZERO Room v10 schema changes and ZERO
+ * background polling loops.
+ */
+object CatalogSyncTracker {
+  private const val PREFS_NAME = "kurt_jumbo_sync_versions"
+  private const val KEY_CATALOG_VERSION = "catalog_version"
+  private const val KEY_PRODUCTS_VERSION = "products_version"
+  private const val KEY_CATEGORIES_VERSION = "categories_version"
+  private const val KEY_IMAGES_VERSION = "images_version"
+  private const val KEY_SETTINGS_VERSION = "settings_version"
+  private const val KEY_TABLES_VERSION = "tables_version"
+  private const val KEY_MENU_CMS_VERSION = "menu_cms_version"
+  private const val KEY_LAST_CHANGED_AT_MS = "last_changed_at_ms"
+  private const val KEY_DELETED_PRODUCT_IDS = "deleted_product_ids"
+  private const val MAX_RECENT_DELETED_IDS = 128
+  private const val MAX_TRACKED_PRODUCT_TIMESTAMPS = 512
+
+  enum class ChangeDomain {
+    PRODUCT,
+    STOCK,
+    CATEGORY,
+    IMAGE,
+    SETTINGS,
+    PRODUCT_DELETED,
+    TABLES,
+    MENU_CMS
+  }
+
+  data class SyncVersionSnapshot(
+    val catalogVersion: Long,
+    val productsVersion: Long,
+    val categoriesVersion: Long,
+    val imagesVersion: Long,
+    val settingsVersion: Long,
+    val lastChangedAtMs: Long,
+    val deletedProductIds: List<String>,
+    val tablesVersion: Long = 0L,
+    val menuCmsVersion: Long = 0L
+  )
+
+  data class CatalogChangeEvent(
+    val domain: ChangeDomain,
+    val entityId: String,
+    val catalogVersion: Long,
+    val timestampMs: Long
+  )
+
+  private val lock = Any()
+  private var prefs: SharedPreferences? = null
+  private var initialized = false
+
+  private var catalogVersion: Long = 0L
+  private var productsVersion: Long = 0L
+  private var categoriesVersion: Long = 0L
+  private var imagesVersion: Long = 0L
+  private var settingsVersion: Long = 0L
+  private var tablesVersion: Long = 0L
+  private var menuCmsVersion: Long = 0L
+  private var lastChangedAtMs: Long = 0L
+
+  private val deletedProductIds = LinkedHashSet<String>()
+  private val productUpdatedAtMs = object : LinkedHashMap<String, Long>(64, 0.75f, true) {
+    override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Long>?): Boolean =
+      size > MAX_TRACKED_PRODUCT_TIMESTAMPS
+  }
+
+  private val _changeEvents = MutableSharedFlow<CatalogChangeEvent>(
+    replay = 0,
+    extraBufferCapacity = 32,
+    onBufferOverflow = BufferOverflow.DROP_OLDEST
+  )
+  val changeEvents: SharedFlow<CatalogChangeEvent> = _changeEvents.asSharedFlow()
+
+  private fun resolvePrefs(): SharedPreferences? {
+    prefs?.let { return it }
+    val ctx = KurtJumboApp.instance ?: runCatching {
+      val testClass = Class.forName("androidx.test.core.app.ApplicationProvider")
+      testClass.getMethod("getApplicationContext").invoke(null) as? Context
+    }.getOrNull() ?: return null
+    return ctx.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).also {
+      prefs = it
+    }
+  }
+
+  fun init(context: Context) {
+    synchronized(lock) {
+      prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+      loadLocked()
+      initialized = true
+    }
+  }
+
+  private fun ensureLoadedLocked() {
+    if (!initialized) {
+      loadLocked()
+      initialized = true
+    }
+  }
+
+  private fun loadLocked() {
+    val p = resolvePrefs() ?: return
+    catalogVersion = p.getLong(KEY_CATALOG_VERSION, 0L)
+    productsVersion = p.getLong(KEY_PRODUCTS_VERSION, 0L)
+    categoriesVersion = p.getLong(KEY_CATEGORIES_VERSION, 0L)
+    imagesVersion = p.getLong(KEY_IMAGES_VERSION, 0L)
+    settingsVersion = p.getLong(KEY_SETTINGS_VERSION, 0L)
+    tablesVersion = p.getLong(KEY_TABLES_VERSION, 0L)
+    menuCmsVersion = p.getLong(KEY_MENU_CMS_VERSION, 0L)
+    lastChangedAtMs = p.getLong(KEY_LAST_CHANGED_AT_MS, 0L)
+    deletedProductIds.clear()
+    val rawDeleted = p.getString(KEY_DELETED_PRODUCT_IDS, "").orEmpty()
+    if (rawDeleted.isNotBlank()) {
+      rawDeleted.split(',').map { it.trim() }.filter { it.isNotEmpty() }.forEach {
+        deletedProductIds.add(it)
+      }
+    }
+  }
+
+  private fun persistLocked() {
+    val p = resolvePrefs() ?: return
+    p.edit()
+      .putLong(KEY_CATALOG_VERSION, catalogVersion)
+      .putLong(KEY_PRODUCTS_VERSION, productsVersion)
+      .putLong(KEY_CATEGORIES_VERSION, categoriesVersion)
+      .putLong(KEY_IMAGES_VERSION, imagesVersion)
+      .putLong(KEY_SETTINGS_VERSION, settingsVersion)
+      .putLong(KEY_TABLES_VERSION, tablesVersion)
+      .putLong(KEY_MENU_CMS_VERSION, menuCmsVersion)
+      .putLong(KEY_LAST_CHANGED_AT_MS, lastChangedAtMs)
+      .putString(KEY_DELETED_PRODUCT_IDS, deletedProductIds.joinToString(","))
+      .apply()
+  }
+
+  fun recordChange(
+    domain: ChangeDomain,
+    entityId: String = "",
+    timestampMs: Long = System.currentTimeMillis()
+  ): SyncVersionSnapshot {
+    val event: CatalogChangeEvent
+    val snap: SyncVersionSnapshot
+    synchronized(lock) {
+      ensureLoadedLocked()
+      catalogVersion += 1L
+      when (domain) {
+        ChangeDomain.PRODUCT, ChangeDomain.STOCK -> {
+          productsVersion += 1L
+          if (entityId.isNotBlank()) {
+            productUpdatedAtMs[entityId] = timestampMs
+            deletedProductIds.remove(entityId)
+          }
+        }
+        ChangeDomain.PRODUCT_DELETED -> {
+          productsVersion += 1L
+          if (entityId.isNotBlank()) {
+            productUpdatedAtMs.remove(entityId)
+            deletedProductIds.add(entityId)
+            while (deletedProductIds.size > MAX_RECENT_DELETED_IDS) {
+              val it = deletedProductIds.iterator()
+              if (it.hasNext()) {
+                it.next()
+                it.remove()
+              } else {
+                break
+              }
+            }
+          }
+        }
+        ChangeDomain.CATEGORY -> categoriesVersion += 1L
+        ChangeDomain.IMAGE -> {
+          imagesVersion += 1L
+          productsVersion += 1L
+          if (entityId.isNotBlank()) {
+            productUpdatedAtMs[entityId] = timestampMs
+          }
+        }
+        ChangeDomain.SETTINGS -> settingsVersion += 1L
+        ChangeDomain.TABLES -> tablesVersion += 1L
+        ChangeDomain.MENU_CMS -> menuCmsVersion += 1L
+      }
+      lastChangedAtMs = maxOf(lastChangedAtMs, timestampMs)
+      persistLocked()
+      snap = snapshotLocked()
+      event = CatalogChangeEvent(
+        domain = domain,
+        entityId = entityId,
+        catalogVersion = catalogVersion,
+        timestampMs = timestampMs
+      )
+    }
+    _changeEvents.tryEmit(event)
+    return snap
+  }
+
+  fun recordDeletedProducts(productIds: Collection<String>, timestampMs: Long = System.currentTimeMillis()) {
+    productIds.filter { it.isNotBlank() }.forEach { id ->
+      recordChange(ChangeDomain.PRODUCT_DELETED, id, timestampMs)
+    }
+  }
+
+  fun getProductUpdatedAtMs(productId: String): Long {
+    synchronized(lock) {
+      ensureLoadedLocked()
+      return productUpdatedAtMs[productId] ?: lastChangedAtMs
+    }
+  }
+
+  fun snapshot(): SyncVersionSnapshot {
+    synchronized(lock) {
+      ensureLoadedLocked()
+      return snapshotLocked()
+    }
+  }
+
+  private fun snapshotLocked(): SyncVersionSnapshot = SyncVersionSnapshot(
+    catalogVersion = catalogVersion,
+    productsVersion = productsVersion,
+    categoriesVersion = categoriesVersion,
+    imagesVersion = imagesVersion,
+    settingsVersion = settingsVersion,
+    lastChangedAtMs = lastChangedAtMs,
+    deletedProductIds = deletedProductIds.toList(),
+    tablesVersion = tablesVersion,
+    menuCmsVersion = menuCmsVersion
+  )
+
+  @androidx.annotation.VisibleForTesting
+  fun resetForTesting() {
+    synchronized(lock) {
+      catalogVersion = 0L
+      productsVersion = 0L
+      categoriesVersion = 0L
+      imagesVersion = 0L
+      settingsVersion = 0L
+      tablesVersion = 0L
+      menuCmsVersion = 0L
+      lastChangedAtMs = 0L
+      deletedProductIds.clear()
+      productUpdatedAtMs.clear()
+      resolvePrefs()?.edit()?.clear()?.commit()
+      initialized = true
+    }
+  }
+}
+
+// ============================================================================
+// 2. SmartBusinessRepository.kt — CMS Asset Key Helpers (lines 97-111)
+//    COPY THESE EXACT HELPERS INTO CASHIER!
+// ============================================================================
+
+  companion object {
+    fun cmsAssetPrefix(businessId: String): String {
+      val digest = java.security.MessageDigest.getInstance("SHA-256")
+        .digest(businessId.trim().toByteArray(Charsets.UTF_8))
+      val hex = digest.take(4).joinToString("") { "%02x".format(it) }
+      return "cms_$hex"
+    }
+
+    fun cmsLogoAssetKey(businessId: String): String = "${cmsAssetPrefix(businessId)}_logo"
+    fun cmsCoverAssetKey(businessId: String): String = "${cmsAssetPrefix(businessId)}_cover"
+    fun cmsBannerAssetKey(businessId: String, bannerId: String): String {
+      val clean = bannerId.replace(Regex("[^A-Za-z0-9_-]"), "").take(16).ifBlank { "default" }
+      return "${cmsAssetPrefix(businessId)}_b_$clean"
+    }
+  }
+
+// ============================================================================
+// 3. SmartBusinessRepository.kt — publishMenuCmsIfActive (lines 388-400)
+// ============================================================================
+
+  private fun publishMenuCmsIfActive(businessId: String, db: SmartBusinessDatabase) {
+    if (_activeBusiness.value?.businessId == businessId) {
+      _menuDetails.value = db.menuItemDetailDao().getAllForBusinessSync(businessId)
+        .filter { it.businessId == businessId }
+        .associateBy { it.productId }
+      _menuConfig.value = db.customerMenuConfigDao().getForBusinessSync(businessId)
+        ?.takeIf { it.businessId == businessId }
+      _menuBanners.value = db.customerMenuBannerDao().getAllForBusinessSync(businessId)
+        .filter { it.businessId == businessId }
+      _menuCategories.value = db.customerMenuCategoryDao().getAllForBusinessSync(businessId)
+        .filter { it.businessId == businessId }
+    }
+  }
+
+// ============================================================================
+// 4. Verified Owner `ChangeDomain.MENU_CMS` Mutation Triggers
+// ============================================================================
+// Every call below bumps BOTH `catalogVersion` and `menuCmsVersion` by 1:
+// - SmartBusinessRepository.kt:766   saveMenuDetail()
+// - SmartBusinessRepository.kt:877   saveMenuItemFull()
+// - SmartBusinessRepository.kt:894   deleteMenuItemSafely()
+// - SmartBusinessRepository.kt:954   saveMenuConfig()             (also SETTINGS + config.contentVersion)
+// - SmartBusinessRepository.kt:986   saveMenuBanner()
+// - SmartBusinessRepository.kt:1001  toggleBannerEnabled()
+// - SmartBusinessRepository.kt:1022  moveBannerOrder()
+// - SmartBusinessRepository.kt:1040  deleteMenuBanner()
+// - SmartBusinessRepository.kt:1077  saveMenuCategory()           (also CATEGORY)
+// - SmartBusinessRepository.kt:1093  toggleCategoryVisibility()   (also CATEGORY)
+// - SmartBusinessRepository.kt:1114  moveCategoryOrder()          (also CATEGORY)
+// - SmartBusinessRepository.kt:1139  deleteCustomCategory()       (also CATEGORY)
+// - SmartBusinessRepository.kt:1197  saveCmsAssetBytes()          (logo/cover/banner; ProductImageStore also bumps IMAGE + PRODUCT)
+// - SmartBusinessRepository.kt:1234  removeCmsAsset()             (logo/cover/banner; ProductImageStore also bumps IMAGE + PRODUCT)
+// - SmartBusinessRepository.kt:1260  saveProductImageFromUri()    (ProductImageStore also bumps IMAGE + PRODUCT)
+// - SmartBusinessRepository.kt:1279  removeProductImage()         (ProductImageStore also bumps IMAGE + PRODUCT)
+// - SmartBusinessRepository.kt:1984  business recovery activation (also TABLES)
+//
+// NOTE: `reloadMenuCmsForActiveBusiness()` (line 902) does NOT increment `menuCmsVersion`.
+// NOTE: `menuCmsVersion` is a single global counter on Owner (not per-business). If Cashier
+//       detects a `businessId` change, it MUST reset its cached version and pass
+//       `sinceMenuCmsVersion = 0L` / `includeUnchanged = true`.

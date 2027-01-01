@@ -55,6 +55,7 @@ class ProductImageStorage(
   private val maxImageBytes: Int = DEFAULT_MAX_IMAGE_BYTES,
   private val maxCacheBytes: Int = DEFAULT_MAX_MEMORY_CACHE_BYTES,
   private val defaultTargetPx: Int = DEFAULT_THUMBNAIL_MAX_PX,
+  private val legacyDirs: List<File> = emptyList(),
 ) {
   private val fileLock = Any()
 
@@ -70,6 +71,34 @@ class ProductImageStorage(
    * Validates and atomically stores [bytes] for [productId] under [businessId].
    * Deletes [previousLocalPath] only after the replacement image is verified and committed on disk.
    */
+  fun saveValidatedCmsAsset(
+    businessId: String,
+    assetKey: String,
+    bytes: ByteArray,
+    declaredMimeType: String? = null,
+    expectedSha256: String? = null,
+    expectedSizeBytes: Long? = null,
+    previousLocalPath: String? = null,
+  ): ProductImageSaveResult {
+    val cleanBiz = businessId.trim()
+    val cleanKey = assetKey.trim()
+    if (!com.example.domain.qr.CmsAssetKeys.isValidBusinessId(cleanBiz)) {
+      return ProductImageSaveResult.Rejected("Invalid business identifier for CMS asset.")
+    }
+    if (!com.example.domain.qr.CmsAssetKeys.isAllowedCmsAssetKey(cleanBiz, cleanKey)) {
+      return ProductImageSaveResult.Rejected("Invalid or cross-business CMS asset key.")
+    }
+    return saveValidatedInternal(
+      safeBiz = cleanBiz,
+      safeKey = cleanKey,
+      bytes = bytes,
+      declaredMimeType = declaredMimeType,
+      expectedSha256 = expectedSha256,
+      expectedSizeBytes = expectedSizeBytes,
+      previousLocalPath = previousLocalPath,
+    )
+  }
+
   fun saveValidatedImage(
     businessId: String,
     productId: String,
@@ -83,6 +112,27 @@ class ProductImageStorage(
       ?: return ProductImageSaveResult.Rejected("Invalid business identifier for image.")
     val safeProd = sanitizeIdentifier(productId)
       ?: return ProductImageSaveResult.Rejected("Invalid product identifier for image.")
+    return saveValidatedInternal(
+      safeBiz = safeBiz,
+      safeKey = safeProd,
+      bytes = bytes,
+      declaredMimeType = declaredMimeType,
+      expectedSha256 = expectedSha256,
+      expectedSizeBytes = expectedSizeBytes,
+      previousLocalPath = previousLocalPath,
+    )
+  }
+
+  private fun saveValidatedInternal(
+    safeBiz: String,
+    safeKey: String,
+    bytes: ByteArray,
+    declaredMimeType: String? = null,
+    expectedSha256: String? = null,
+    expectedSizeBytes: Long? = null,
+    previousLocalPath: String? = null,
+  ): ProductImageSaveResult {
+    val safeProd = safeKey
     if (bytes.isEmpty()) {
       return ProductImageSaveResult.Rejected("Image payload is empty.")
     }
@@ -206,19 +256,28 @@ class ProductImageStorage(
     if (fileNameOrPath.isBlank()) return null
     val trimmed = fileNameOrPath.trim()
     if (trimmed.contains("..") || trimmed.contains('\u0000')) return null
-    return runCatching {
-      val baseCanonical = imagesDir.canonicalPath
-      val basePrefix = if (baseCanonical.endsWith(File.separator)) baseCanonical else baseCanonical + File.separator
-      val candidate = if (File(trimmed).isAbsolute) File(trimmed) else File(imagesDir, trimmed)
-      val candidateCanonical = candidate.canonicalPath
-      if (!candidateCanonical.startsWith(basePrefix)) null else File(candidateCanonical)
-    }.getOrNull()
+    return resolveConfinedInDir(imagesDir, trimmed)
   }
+
+  private fun resolveConfinedInDir(baseDir: File, fileNameOrPath: String): File? = runCatching {
+    val baseCanonical = baseDir.canonicalPath
+    val basePrefix = if (baseCanonical.endsWith(File.separator)) baseCanonical else baseCanonical + File.separator
+    val candidate = if (File(fileNameOrPath).isAbsolute) File(fileNameOrPath) else File(baseDir, fileNameOrPath)
+    val candidateCanonical = candidate.canonicalPath
+    if (!candidateCanonical.startsWith(basePrefix)) null else File(candidateCanonical)
+  }.getOrNull()
 
   fun resolveExistingConfinedFile(localPath: String?): File? {
     if (localPath.isNullOrBlank()) return null
-    val file = resolveConfinedFile(localPath) ?: return null
-    return if (file.exists() && file.isFile) file else null
+    val trimmed = localPath.trim()
+    if (trimmed.contains("..") || trimmed.contains('\u0000')) return null
+    val primary = resolveConfinedInDir(imagesDir, trimmed)
+    if (primary != null && primary.exists() && primary.isFile) return primary
+    for (legacy in legacyDirs) {
+      val fallback = resolveConfinedInDir(legacy, trimmed)
+      if (fallback != null && fallback.exists() && fallback.isFile) return fallback
+    }
+    return null
   }
 
   /**
@@ -398,12 +457,16 @@ class ProductImageStorage(
 
   companion object {
     const val DIRECTORY_NAME = "product_images"
+    const val MEDIA_SUBDIR_PATH = "media/product_images"
     const val DEFAULT_MAX_IMAGE_BYTES = 2 * 1024 * 1024 // 2 MiB
     const val DEFAULT_MAX_MEMORY_CACHE_BYTES = 6 * 1024 * 1024 // 6 MiB
     const val DEFAULT_THUMBNAIL_MAX_PX = 512
 
     private val SAFE_ID_REGEX = Regex("[^A-Za-z0-9_-]")
     private val SUPPORTED_MIME_TYPES = setOf("image/jpeg", "image/jpg", "image/png", "image/webp")
+
+    fun isSafeIdentifier(raw: String?): Boolean =
+      com.example.domain.qr.CmsAssetKeys.isSafeIdentifier(raw)
 
     fun sanitizeIdentifier(raw: String): String? {
       val cleaned = raw.trim().replace(SAFE_ID_REGEX, "_")

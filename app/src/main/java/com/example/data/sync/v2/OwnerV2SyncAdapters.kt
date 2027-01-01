@@ -333,6 +333,7 @@ class LanV2OwnerSyncTransport(
   @Volatile
   private var inScopedSync: Boolean = false
   private var scopedSession: OwnerV2Session? = null
+  private val latestMenuCmsHintByBiz = java.util.concurrent.ConcurrentHashMap<String, com.example.domain.sync.RemoteMenuCmsHint>()
 
   override suspend fun <T> withSyncSession(
     businessId: String,
@@ -958,18 +959,19 @@ class LanV2OwnerSyncTransport(
     }
 
     var ownsSession = synchronized(scopedLock) { scopedSession !== session }
+    catalogVersionStore.markActiveBusiness(businessId)
     val storedVersions = catalogVersionStore.load(businessId)
     val forceTablesPull = includeQrSecrets && runCatching { needsTablesRefresh(businessId) }.getOrDefault(false)
     return try {
       // Step 1: Lightweight POST /api/v2/sync/state check (graceful fallback if older Owner omits endpoint).
-      var stateRes = client.fetchSyncState(session)
+      var stateRes = client.fetchSyncState(session, storedVersions)
       if (stateRes is OwnerV2CallResult.AuthOrApprovalError && isRetryableSessionExpired(stateRes)) {
         if (!ownsSession) closeScopedSession() else session.close()
         val (refreshed, _) = acquireSessionWithDiscovery(cfg)
         if (refreshed != null) {
           session = refreshed
           ownsSession = synchronized(scopedLock) { scopedSession !== refreshed }
-          stateRes = client.fetchSyncState(session)
+          stateRes = client.fetchSyncState(session, storedVersions)
         }
       }
       when (stateRes) {
@@ -981,6 +983,12 @@ class LanV2OwnerSyncTransport(
               retryAfterSeconds = OwnerV2LanClient.DEFAULT_RECOVERY_RETRY_SECONDS,
             )
           }
+          latestMenuCmsHintByBiz[businessId.trim()] = com.example.domain.sync.RemoteMenuCmsHint(
+            businessId = state.businessId,
+            menuCmsVersion = state.menuCmsVersion,
+            hasMenuCmsChanges = state.hasMenuCmsChanges ||
+              (state.menuCmsVersion > 0L && state.menuCmsVersion != storedVersions.menuCmsVersion),
+          )
           val remoteSnapshot = CatalogVersionSnapshot(
             catalogVersion = state.catalogVersion,
             productsVersion = state.productsVersion,
@@ -989,8 +997,13 @@ class LanV2OwnerSyncTransport(
             settingsVersion = state.settingsVersion,
             updatedAtEpochMs = state.serverTimestamp,
             tablesVersion = state.tablesVersion,
+            menuCmsVersion = storedVersions.menuCmsVersion,
           )
-          if (!forceFullSnapshot && !forceTablesPull && storedVersions.matches(remoteSnapshot)) {
+          // Short-circuit catalog pull only when catalog/tables versions match.
+          // OwnerSyncEngine checks peekRemoteMenuCmsHint() even on NoChanges so CMS-only edits sync.
+          val catalogMatches = storedVersions.copy(menuCmsVersion = 0L)
+            .matches(remoteSnapshot.copy(menuCmsVersion = 0L))
+          if (!forceFullSnapshot && !forceTablesPull && catalogMatches) {
             return CatalogSyncResult.NoChanges
           }
           // Proactively rotate session if sync/state recommended refresh.
@@ -1247,6 +1260,229 @@ class LanV2OwnerSyncTransport(
     }
   }
 
+  override fun peekRemoteMenuCmsHint(businessId: String): com.example.domain.sync.RemoteMenuCmsHint? =
+    latestMenuCmsHintByBiz[businessId.trim()]
+
+  override suspend fun fetchMenuCms(
+    businessId: String,
+    sinceMenuCmsVersion: Long,
+    includeUnchanged: Boolean,
+  ): com.example.domain.sync.MenuCmsSyncResult {
+    val cfg = when (val loadState = identityStore.loadConfigResult()) {
+      is IdentityLoadState.Ready -> loadState.config
+      IdentityLoadState.Empty ->
+        return com.example.domain.sync.MenuCmsSyncResult.UnsupportedByOwner("Owner LAN v2 pairing is not configured.")
+      is IdentityLoadState.TemporarilyUnavailable ->
+        return com.example.domain.sync.MenuCmsSyncResult.Failed(loadState.reason)
+      is IdentityLoadState.PermanentlyInvalidated ->
+        return com.example.domain.sync.MenuCmsSyncResult.AuthFailed(loadState.reason, isPermanent = true)
+    }
+    if (!cfg.hasPinnedOwner || !LanV2SecureChannel.areBusinessIdsEqual(cfg.businessId, businessId)) {
+      return com.example.domain.sync.MenuCmsSyncResult.BusinessMismatch(
+        "Paired Owner business does not match active cashier business.",
+      )
+    }
+    if (cfg.deviceStatus == OwnerV2DeviceStatus.REVOKED) {
+      return com.example.domain.sync.MenuCmsSyncResult.AuthFailed("Device has been revoked by Owner.", isPermanent = true)
+    }
+    if (cfg.deviceStatus == OwnerV2DeviceStatus.PENDING_APPROVAL) {
+      return com.example.domain.sync.MenuCmsSyncResult.AuthFailed("Device is still awaiting Owner approval.", isPermanent = false)
+    }
+
+    val (sessionOrNull, sessionErr) = acquireSessionWithDiscovery(cfg)
+    var session = sessionOrNull ?: when (sessionErr) {
+      is OwnerV2CallResult.AuthOrApprovalError -> {
+        handleSessionAuthFailure(cfg, sessionErr)
+        return com.example.domain.sync.MenuCmsSyncResult.AuthFailed(
+          sessionErr.message,
+          isPermanent = sessionErr.status == OwnerV2DeviceStatus.REVOKED,
+        )
+      }
+      is OwnerV2CallResult.HttpApiError -> {
+        return if (sessionErr.httpCode == 503 || sessionErr.errorCode == OwnerV2ErrorCodes.RECOVERY_IN_PROGRESS) {
+          com.example.domain.sync.MenuCmsSyncResult.RecoveryInProgress(
+            sessionErr.message,
+            retryAfterSeconds = sessionErr.retryAfterSeconds ?: OwnerV2LanClient.DEFAULT_RECOVERY_RETRY_SECONDS,
+          )
+        } else {
+          com.example.domain.sync.MenuCmsSyncResult.Failed(sessionErr.message, sessionErr.retryAfterSeconds)
+        }
+      }
+      is OwnerV2CallResult.IdentityMismatch ->
+        return com.example.domain.sync.MenuCmsSyncResult.BusinessMismatch(sessionErr.message)
+      else ->
+        return com.example.domain.sync.MenuCmsSyncResult.Failed(
+          (sessionErr as? OwnerV2CallResult.NetworkError)?.message ?: "Unable to establish LAN v2 session.",
+        )
+    }
+
+    var ownsSession = synchronized(scopedLock) { scopedSession !== session }
+    return try {
+      var res = client.fetchMenuCms(
+        session = session,
+        sinceMenuCmsVersion = sinceMenuCmsVersion,
+        includeUnchanged = includeUnchanged,
+      )
+      if (res is OwnerV2CallResult.AuthOrApprovalError && isRetryableSessionExpired(res)) {
+        if (!ownsSession) closeScopedSession() else session.close()
+        val (refreshed, _) = acquireSessionWithDiscovery(cfg)
+        if (refreshed != null) {
+          session = refreshed
+          ownsSession = synchronized(scopedLock) { scopedSession !== refreshed }
+          res = client.fetchMenuCms(
+            session = session,
+            sinceMenuCmsVersion = sinceMenuCmsVersion,
+            includeUnchanged = includeUnchanged,
+          )
+        }
+      }
+      when (res) {
+        is OwnerV2CallResult.Success -> {
+          val dto = res.value
+          if (dto.upToDate) {
+            com.example.domain.sync.MenuCmsSyncResult.UpToDate(dto.menuCmsVersion)
+          } else {
+            com.example.domain.sync.MenuCmsSyncResult.Updated(dto)
+          }
+        }
+        is OwnerV2CallResult.HttpApiError -> when {
+          res.httpCode == 404 || res.httpCode == 405 || res.httpCode == 501 ->
+            com.example.domain.sync.MenuCmsSyncResult.UnsupportedByOwner(res.message)
+          res.httpCode == 503 || res.errorCode == OwnerV2ErrorCodes.RECOVERY_IN_PROGRESS ->
+            com.example.domain.sync.MenuCmsSyncResult.RecoveryInProgress(
+              res.message,
+              retryAfterSeconds = res.retryAfterSeconds ?: OwnerV2LanClient.DEFAULT_RECOVERY_RETRY_SECONDS,
+            )
+          else ->
+            com.example.domain.sync.MenuCmsSyncResult.Failed(res.message, res.retryAfterSeconds)
+        }
+        is OwnerV2CallResult.AuthOrApprovalError -> {
+          if (!ownsSession) closeScopedSession()
+          handleSessionAuthFailure(cfg, res)
+          com.example.domain.sync.MenuCmsSyncResult.AuthFailed(
+            res.message,
+            isPermanent = res.status == OwnerV2DeviceStatus.REVOKED,
+          )
+        }
+        is OwnerV2CallResult.IdentityMismatch -> {
+          if (!ownsSession) closeScopedSession()
+          com.example.domain.sync.MenuCmsSyncResult.BusinessMismatch(res.message)
+        }
+        is OwnerV2CallResult.ProtocolDowngradeBlocked -> {
+          if (!ownsSession) closeScopedSession()
+          com.example.domain.sync.MenuCmsSyncResult.Failed(res.message)
+        }
+        is OwnerV2CallResult.NetworkError -> {
+          if (!ownsSession) closeScopedSession()
+          com.example.domain.sync.MenuCmsSyncResult.Failed(res.message, res.retryAfterSeconds)
+        }
+      }
+    } finally {
+      if (ownsSession) session.close()
+    }
+  }
+
+  override suspend fun downloadCmsAsset(
+    businessId: String,
+    assetKey: String,
+    imageId: String,
+  ): ProductImageDownloadResult {
+    val cleanKey = assetKey.trim()
+    if (!com.example.domain.qr.CmsAssetKeys.isAllowedCmsAssetKey(businessId, cleanKey)) {
+      return ProductImageDownloadResult.Rejected("Rejected invalid or cross-business CMS asset key.")
+    }
+    val cfg = when (val loadState = identityStore.loadConfigResult()) {
+      is IdentityLoadState.Ready -> loadState.config
+      is IdentityLoadState.TemporarilyUnavailable ->
+        return ProductImageDownloadResult.TransientFailure(loadState.reason)
+      is IdentityLoadState.PermanentlyInvalidated ->
+        return ProductImageDownloadResult.AuthFailed(loadState.reason, isPermanent = true)
+      IdentityLoadState.Empty ->
+        return ProductImageDownloadResult.UnsupportedByOwner("Owner LAN v2 pairing is not configured.")
+    }
+    if (!cfg.hasPinnedOwner || !LanV2SecureChannel.areBusinessIdsEqual(cfg.businessId, businessId)) {
+      return ProductImageDownloadResult.Rejected("Paired Owner business mismatch for CMS asset transfer.")
+    }
+    val (sessionOrNull, sessionErr) = acquireSessionWithDiscovery(cfg)
+    var session = sessionOrNull ?: when (sessionErr) {
+      is OwnerV2CallResult.AuthOrApprovalError ->
+        return ProductImageDownloadResult.AuthFailed(
+          sessionErr.message,
+          isPermanent = sessionErr.status == OwnerV2DeviceStatus.REVOKED,
+        )
+      is OwnerV2CallResult.HttpApiError ->
+        return ProductImageDownloadResult.TransientFailure(sessionErr.message, sessionErr.retryAfterSeconds)
+      is OwnerV2CallResult.NetworkError ->
+        return ProductImageDownloadResult.TransientFailure(sessionErr.message, sessionErr.retryAfterSeconds)
+      else ->
+        return ProductImageDownloadResult.Rejected("Unable to establish session for CMS asset download.")
+    }
+    var ownsSession = synchronized(scopedLock) { scopedSession !== session }
+    return try {
+      var res = client.downloadCmsAsset(
+        session = session,
+        assetKey = cleanKey,
+        imageId = imageId.trim(),
+      )
+      if (res is OwnerV2CallResult.AuthOrApprovalError && isRetryableSessionExpired(res)) {
+        if (!ownsSession) closeScopedSession() else session.close()
+        val (refreshed, _) = acquireSessionWithDiscovery(cfg)
+        if (refreshed != null) {
+          session = refreshed
+          ownsSession = synchronized(scopedLock) { scopedSession !== refreshed }
+          res = client.downloadCmsAsset(
+            session = session,
+            assetKey = cleanKey,
+            imageId = imageId.trim(),
+          )
+        }
+      }
+      when (res) {
+        is OwnerV2CallResult.Success -> ProductImageDownloadResult.Success(
+          bytes = res.value.bytes,
+          mimeType = res.value.mimeType,
+          sha256 = res.value.sha256,
+          version = res.value.version,
+        )
+        is OwnerV2CallResult.HttpApiError -> when {
+          res.httpCode == 404 &&
+            (res.errorCode == OwnerV2ErrorCodes.ASSET_REMOVED ||
+              res.errorCode == OwnerV2ErrorCodes.IMAGE_REMOVED) ->
+            ProductImageDownloadResult.Removed(res.message)
+          res.httpCode == 404 && !res.errorCode.isNullOrBlank() ->
+            ProductImageDownloadResult.NotFound(res.message)
+          res.httpCode == 404 || res.httpCode == 405 || res.httpCode == 501 ->
+            ProductImageDownloadResult.UnsupportedByOwner(res.message)
+          res.httpCode == 409 ->
+            ProductImageDownloadResult.Replaced(res.message)
+          else ->
+            ProductImageDownloadResult.TransientFailure(res.message, res.retryAfterSeconds)
+        }
+        is OwnerV2CallResult.AuthOrApprovalError -> {
+          if (!ownsSession) closeScopedSession()
+          ProductImageDownloadResult.AuthFailed(
+            res.message,
+            isPermanent = res.status == OwnerV2DeviceStatus.REVOKED,
+          )
+        }
+        is OwnerV2CallResult.IdentityMismatch -> {
+          if (!ownsSession) closeScopedSession()
+          ProductImageDownloadResult.Rejected(res.message)
+        }
+        is OwnerV2CallResult.ProtocolDowngradeBlocked -> {
+          if (!ownsSession) closeScopedSession()
+          ProductImageDownloadResult.Rejected(res.message)
+        }
+        is OwnerV2CallResult.NetworkError -> {
+          if (!ownsSession) closeScopedSession()
+          ProductImageDownloadResult.TransientFailure(res.message, res.retryAfterSeconds)
+        }
+      }
+    } finally {
+      if (ownsSession) session.close()
+    }
+  }
+
   private fun mapCatalogResponse(
     dto: CatalogSyncResponseWireDto,
     expectedBusinessId: String,
@@ -1300,6 +1536,7 @@ class LanV2OwnerSyncTransport(
     if (dto.upToDate) {
       val updatedTs = if (dto.timestamp > 0L) dto.timestamp else clockMs()
       if (dto.catalogVersion > 0L) {
+        val existingMenuCmsVer = catalogVersionStore.load(dto.businessId).menuCmsVersion
         catalogVersionStore.save(
           dto.businessId,
           CatalogVersionSnapshot(
@@ -1310,6 +1547,7 @@ class LanV2OwnerSyncTransport(
             settingsVersion = dto.settingsVersion,
             updatedAtEpochMs = updatedTs,
             tablesVersion = dto.tablesVersion,
+            menuCmsVersion = existingMenuCmsVer,
           ),
         )
       }
@@ -1447,6 +1685,105 @@ class LanV2OwnerSyncTransport(
       }
     }
 
+    val cmsCategories = LinkedHashMap<String, com.example.domain.qr.QrMenuCategoryMeta>(dto.categories.size)
+    for ((idx, cat) in dto.categories.withIndex()) {
+      val cleanId = cat.id.trim()
+      if (cleanId.isEmpty()) continue
+      cmsCategories[cleanId] = com.example.domain.qr.QrMenuCategoryMeta(
+        categoryId = cleanId,
+        nameAmharic = cat.amharicName.trim(),
+        nameEnglish = cat.englishName.trim(),
+        emojiIcon = cat.emojiIcon.trim(),
+        displayOrder = if (cat.displayOrder >= 0) cat.displayOrder else idx,
+        isActive = cat.isActive,
+      )
+    }
+    val cmsProducts = LinkedHashMap<String, com.example.domain.qr.QrMenuProductMeta>(dto.products.size)
+    for (p in dto.products) {
+      val cleanId = p.id.trim()
+      if (cleanId.isEmpty()) continue
+      val unitLower = p.unit.trim().lowercase(java.util.Locale.ROOT)
+      val derivedUnitEn = p.unitLabelEnglish.trim().ifBlank {
+        when (unitLower) {
+          "kg", "kilogram" -> "kg"
+          "g", "gram" -> "g"
+          "l", "liter", "litre" -> "L"
+          "plate" -> "plate"
+          "cup" -> "cup"
+          "bottle" -> "bottle"
+          else -> "item"
+        }
+      }
+      val derivedUnitAm = p.unitLabelAmharic.trim().ifBlank {
+        when (unitLower) {
+          "kg", "kilogram" -> "ኪ.ግ"
+          "g", "gram" -> "ግራም"
+          "l", "liter", "litre" -> "ሊትር"
+          "plate" -> "ሳህን"
+          "cup" -> "ስኒ"
+          "bottle" -> "ጠርሙስ"
+          else -> "ፍሬ"
+        }
+      }
+      cmsProducts[cleanId] = com.example.domain.qr.QrMenuProductMeta(
+        productId = cleanId,
+        nameAmharic = p.nameAmharic.trim(),
+        nameEnglish = p.nameEnglish.trim(),
+        descriptionAmharic = p.descriptionAmharic.trim(),
+        descriptionEnglish = p.descriptionEnglish.trim(),
+        unitLabelAmharic = derivedUnitAm,
+        unitLabelEnglish = derivedUnitEn,
+        isWeightBased = p.isWeightBased,
+        emojiIcon = p.emojiIcon.trim(),
+        badge = p.badge?.trim()?.takeIf { it.isNotEmpty() },
+        ingredients = p.ingredients.trim(),
+        allergens = p.allergens.trim(),
+        prepTimeMinutes = p.prepTimeMinutes,
+        servingSizeLabel = p.servingSizeLabel.trim(),
+        caloriesKcal = p.caloriesKcal,
+        proteinGrams = p.proteinGrams,
+        carbsGrams = p.carbsGrams,
+        fatGrams = p.fatGrams,
+        nutritionNotes = p.nutritionNotes.trim(),
+        rating = p.rating,
+        isFeatured = p.isFeatured,
+        displayOrder = p.displayOrder,
+      )
+    }
+    val cmsBanners = dto.banners.map { b ->
+      com.example.domain.qr.QrMenuBanner(
+        bannerId = b.bannerId,
+        titleAmharic = b.titleAmharic,
+        titleEnglish = b.titleEnglish,
+        subtitleAmharic = b.subtitleAmharic,
+        subtitleEnglish = b.subtitleEnglish,
+        ctaLabelAmharic = b.ctaLabelAmharic,
+        ctaLabelEnglish = b.ctaLabelEnglish,
+        imageProductId = b.imageProductId,
+        imageUrl = b.imageUrl,
+        targetCategoryId = b.targetCategoryId,
+        targetProductId = b.targetProductId,
+        displayOrder = b.displayOrder,
+        isActive = b.isActive,
+      )
+    }
+    val menuCmsSnapshot = com.example.domain.qr.QrMenuCmsSnapshot(
+      businessId = dto.businessId,
+      businessNameEnglish = dto.businessNameEnglish.trim(),
+      businessNameAmharic = dto.businessNameAmharic.trim(),
+      branch = dto.branch.trim(),
+      currencyCode = currencyCode,
+      currencySymbol = currencySymbol,
+      defaultLanguage = dto.defaultLanguage,
+      catalogVersion = dto.catalogVersion,
+      imagesVersion = dto.imagesVersion,
+      updatedAtEpochMs = serverTimestamp,
+      banners = cmsBanners,
+      hasExplicitBanners = dto.hasExplicitBanners,
+      categories = cmsCategories,
+      products = cmsProducts,
+    )
+
     return CatalogSyncResult.Updated(
       CatalogSyncPayload(
         businessId = dto.businessId,
@@ -1465,6 +1802,7 @@ class LanV2OwnerSyncTransport(
         isIncremental = isIncremental,
         tables = mappedTables,
         tablesVersion = dto.tablesVersion,
+        menuCmsSnapshot = menuCmsSnapshot,
       ),
     )
   }

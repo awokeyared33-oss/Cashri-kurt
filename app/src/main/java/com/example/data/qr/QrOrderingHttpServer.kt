@@ -180,7 +180,18 @@ class QrOrderingHttpServer(
         is QrRepoResult.Error -> writeError(socket, verified.httpStatus, verified.code, verified.message)
         is QrRepoResult.Success -> {
           val names = businessNameProvider()
-          val html = QrMenuWebPageBuilder.buildHtml(names.first, verified.value.displayName)
+          val cms = repository.loadCachedCmsSnapshot(biz)
+          val bizNameEn = cms?.businessNameEnglish?.takeIf { it.isNotBlank() } ?: names.first
+          val bizNameAm = cms?.businessNameAmharic?.takeIf { it.isNotBlank() } ?: names.second
+          val defaultLang = cms?.defaultLanguage ?: com.example.domain.qr.QrMenuCmsSnapshot.DEFAULT_LANGUAGE_AMHARIC
+          val currencySymbol = cms?.currencySymbol?.takeIf { it.isNotBlank() } ?: "ብር"
+          val html = QrMenuWebPageBuilder.buildHtml(
+            businessName = bizNameEn,
+            tableName = verified.value.displayName,
+            businessNameAmharic = bizNameAm,
+            defaultLanguage = defaultLang,
+            currencySymbol = currencySymbol,
+          )
           writeBytes(socket, 200, "text/html; charset=utf-8", html.toByteArray(Charsets.UTF_8))
         }
       }
@@ -202,20 +213,104 @@ class QrOrderingHttpServer(
         writeError(socket, 403, QrApiErrorCodes.INVALID_TABLE_QR, "QR code does not match this restaurant.")
         return
       }
-      val menuRes = runBlocking { repository.getPublicMenuWithTable(biz, tid, qv, sig) }
+      val names = businessNameProvider()
+      val menuRes = runBlocking {
+        repository.getPublicMenuBundle(
+          businessId = biz,
+          tableId = tid,
+          qrVersion = qv,
+          sig = sig,
+          fallbackBusinessNameEnglish = names.first,
+          fallbackBusinessNameAmharic = names.second,
+        )
+      }
       when (menuRes) {
         is QrRepoResult.Error -> writeError(socket, menuRes.httpStatus, menuRes.code, menuRes.message)
         is QrRepoResult.Success -> {
-          val (verifiedTable, items) = menuRes.value
+          val bundle = menuRes.value
           val arr = JSONArray()
-          items.forEach { arr.put(encodeMenuItem(it)) }
+          bundle.items.forEach { arr.put(encodeMenuItem(it)) }
+          val catArr = JSONArray()
+          bundle.categories.forEach { c ->
+            catArr.put(
+              JSONObject().apply {
+                put("categoryId", c.categoryId)
+                put("nameEnglish", c.nameEnglish)
+                put("nameAmharic", c.nameAmharic)
+                put("emojiIcon", c.emojiIcon)
+                put("displayOrder", c.displayOrder)
+              },
+            )
+          }
+          val bannerArr = JSONArray()
+          bundle.banners.forEach { b ->
+            bannerArr.put(
+              JSONObject().apply {
+                put("bannerId", b.bannerId)
+                put("titleAmharic", b.titleAmharic)
+                put("titleEnglish", b.titleEnglish)
+                put("subtitleAmharic", b.subtitleAmharic)
+                put("subtitleEnglish", b.subtitleEnglish)
+                put("ctaLabelAmharic", b.ctaLabelAmharic)
+                put("ctaLabelEnglish", b.ctaLabelEnglish)
+                put("imageUrl", b.imageUrl ?: JSONObject.NULL)
+                put("targetCategoryId", b.targetCategoryId ?: JSONObject.NULL)
+                put("targetProductId", b.targetProductId ?: JSONObject.NULL)
+                put("displayOrder", b.displayOrder)
+              },
+            )
+          }
           val payload = JSONObject().apply {
             put("contractVersion", QrOrderingContract.QR_CONTRACT_VERSION)
             put("businessId", biz)
-            put("tableId", verifiedTable.tableId)
-            put("tableName", verifiedTable.displayName)
-            put("qrVersion", verifiedTable.qrVersion)
+            put("businessNameEnglish", bundle.businessNameEnglish)
+            put("businessNameAmharic", bundle.businessNameAmharic)
+            put("currencyCode", bundle.currencyCode)
+            put("currencySymbol", bundle.currencySymbol)
+            put("defaultLanguage", bundle.defaultLanguage)
+            put("cmsUpdatedAtEpochMs", bundle.cmsUpdatedAtEpochMs)
+            put("catalogVersion", bundle.catalogVersion)
+            put("imagesVersion", bundle.imagesVersion)
+            put("tableId", bundle.table.tableId)
+            put("tableName", bundle.table.displayName)
+            put("qrVersion", bundle.table.qrVersion)
+            put("categories", catArr)
+            put("banners", bannerArr)
             put("items", arr)
+            bundle.config?.let { cfg ->
+              put(
+                "config",
+                JSONObject().apply {
+                  put("restaurantNameEnglish", cfg.restaurantNameEnglish)
+                  put("restaurantNameAmharic", cfg.restaurantNameAmharic)
+                  put("restaurantSubtitleEnglish", cfg.restaurantSubtitleEnglish)
+                  put("restaurantSubtitleAmharic", cfg.restaurantSubtitleAmharic)
+                  put("welcomeHeadlineAmharic", cfg.welcomeHeadlineAmharic)
+                  put("welcomeHeadlineEnglish", cfg.welcomeHeadlineEnglish)
+                  put("welcomeDescriptionAmharic", cfg.welcomeDescriptionAmharic)
+                  put("welcomeDescriptionEnglish", cfg.welcomeDescriptionEnglish)
+                  put("contactPhone", cfg.contactPhone)
+                  put("contactAddress", cfg.contactAddress)
+                  put("contactHours", cfg.contactHours)
+                  put("contactEmail", cfg.contactEmail)
+                  put("contactSocial", cfg.contactSocial)
+                  put("logoImageUrl", cfg.logoImageUrl ?: JSONObject.NULL)
+                  put("coverImageUrl", cfg.coverImageUrl ?: JSONObject.NULL)
+                  put("defaultLanguage", cfg.defaultLanguage)
+                  put("secondaryLanguage", cfg.secondaryLanguage)
+                  put("showBanners", cfg.showBanners)
+                  put("showPrices", cfg.showPrices)
+                  put("showIngredients", cfg.showIngredients)
+                  put("showAllergens", cfg.showAllergens)
+                  put("showPrepTime", cfg.showPrepTime)
+                  put("showCalories", cfg.showCalories)
+                  put("showFeaturedSection", cfg.showFeaturedSection)
+                  put("orderingInstructionsAmharic", cfg.orderingInstructionsAmharic)
+                  put("orderingInstructionsEnglish", cfg.orderingInstructionsEnglish)
+                  put("currencySymbol", cfg.currencySymbol)
+                },
+              )
+            }
           }
           writeJson(socket, 200, payload.toString())
         }
@@ -228,7 +323,7 @@ class QrOrderingHttpServer(
       val rawProdId = path.removePrefix("/api/qr/v1/menu/image/")
       val productId = runCatching { URLDecoder.decode(rawProdId, "UTF-8") }.getOrDefault(rawProdId).trim()
       val biz = req.query["biz"].orEmpty().trim()
-      if (productId.isEmpty() || productId.contains("..") || productId.contains('/') || productId.contains('\\') || biz.isEmpty()) {
+      if (!com.example.domain.qr.CmsAssetKeys.isSafeIdentifier(productId) || biz.isEmpty()) {
         writeError(socket, 400, QrApiErrorCodes.INVALID_REQUEST, "Invalid image request.")
         return
       }
@@ -238,30 +333,39 @@ class QrOrderingHttpServer(
       }
       val storage = productImageStorage
       val localPath = runBlocking { repository.findProductImagePath(biz, productId) }
-      if (storage == null || localPath.isNullOrBlank()) {
-        writeError(socket, 404, QrApiErrorCodes.PRODUCT_NOT_FOUND, "Image not found.")
-        return
+      val targetFile = if (storage != null && !localPath.isNullOrBlank()) {
+        storage.resolveExistingConfinedFile(localPath)
+      } else {
+        null
       }
-      val rootCanonical = runCatching { storage.imagesDir.canonicalPath + File.separator }.getOrNull()
-      val targetFile = runCatching { File(localPath).canonicalFile }.getOrNull()
-      if (rootCanonical == null || targetFile == null ||
-        !targetFile.path.startsWith(rootCanonical) || !targetFile.isFile
+      serveConfinedImageFile(socket, req, targetFile)
+      return
+    }
+
+    // 4b. Customer CMS Brand Asset (logo / cover / banner — strictly separate from food photos)
+    if (method == "GET" && path.startsWith("/api/qr/v1/menu/asset/")) {
+      val rawKey = path.removePrefix("/api/qr/v1/menu/asset/")
+      val assetKey = runCatching { URLDecoder.decode(rawKey, "UTF-8") }.getOrDefault(rawKey).trim()
+      val biz = req.query["biz"].orEmpty().trim()
+      if (assetKey.isEmpty() || biz.isEmpty() ||
+        !com.example.domain.qr.CmsAssetKeys.isValidBusinessId(biz) ||
+        !com.example.domain.qr.CmsAssetKeys.isAllowedCmsAssetKey(biz, assetKey)
       ) {
-        writeError(socket, 404, QrApiErrorCodes.PRODUCT_NOT_FOUND, "Image unavailable.")
+        writeError(socket, 400, QrApiErrorCodes.INVALID_REQUEST, "Invalid CMS asset request.")
         return
       }
-      val ext = targetFile.extension.lowercase(Locale.ROOT)
-      val mime = when (ext) {
-        "png" -> "image/png"
-        "webp" -> "image/webp"
-        else -> "image/jpeg"
-      }
-      val bytes = runCatching { targetFile.readBytes() }.getOrNull()
-      if (bytes == null || bytes.isEmpty() || bytes.size > MAX_IMAGE_SERVE_BYTES) {
-        writeError(socket, 404, QrApiErrorCodes.PRODUCT_NOT_FOUND, "Image unavailable.")
+      if (biz != activeBiz) {
+        writeError(socket, 403, QrApiErrorCodes.BUSINESS_MISMATCH, "Business mismatch.")
         return
       }
-      writeBytes(socket, 200, mime, bytes)
+      val storage = productImageStorage
+      val localPath = runBlocking { repository.findCmsAssetPath(biz, assetKey) }
+      val targetFile = if (storage != null && !localPath.isNullOrBlank()) {
+        storage.resolveExistingConfinedFile(localPath)
+      } else {
+        null
+      }
+      serveConfinedImageFile(socket, req, targetFile)
       return
     }
 
@@ -609,6 +713,45 @@ class QrOrderingHttpServer(
     put("isFeatured", m.isFeatured)
     put("displayOrder", m.displayOrder)
     put("imageUrl", m.imageUrl ?: JSONObject.NULL)
+    put("emojiIcon", m.emojiIcon)
+    put("badge", m.badge ?: JSONObject.NULL)
+    put("rating", m.rating ?: JSONObject.NULL)
+    put("categoryNameAmharic", m.categoryNameAmharic)
+    put("isPopular", m.isPopular)
+    put("prepNotes", m.prepNotes)
+    put("currencyOverride", m.currencyOverride)
+  }
+
+  private fun serveConfinedImageFile(socket: Socket, req: ParsedHttpRequest, targetFile: File?) {
+    if (targetFile == null || !targetFile.isFile) {
+      writeError(socket, 404, QrApiErrorCodes.PRODUCT_NOT_FOUND, "Image not found.")
+      return
+    }
+    val ext = targetFile.extension.lowercase(Locale.ROOT)
+    val mime = when (ext) {
+      "png" -> "image/png"
+      "webp" -> "image/webp"
+      else -> "image/jpeg"
+    }
+    val etag = "\"${targetFile.length()}-${targetFile.lastModified()}\""
+    val ifNoneMatch = req.header("if-none-match")
+    if (!ifNoneMatch.isNullOrBlank() && ifNoneMatch.trim() == etag) {
+      writeNotModified(socket, etag, "private, max-age=3600")
+      return
+    }
+    val bytes = runCatching { targetFile.readBytes() }.getOrNull()
+    if (bytes == null || bytes.isEmpty() || bytes.size > MAX_IMAGE_SERVE_BYTES) {
+      writeError(socket, 404, QrApiErrorCodes.PRODUCT_NOT_FOUND, "Image unavailable.")
+      return
+    }
+    writeBytes(
+      socket = socket,
+      statusCode = 200,
+      contentType = mime,
+      body = bytes,
+      cacheControl = "private, max-age=3600",
+      etag = etag,
+    )
   }
 
   private fun encodeOrder(o: CustomerOrder): JSONObject = JSONObject().apply {
@@ -675,7 +818,24 @@ class QrOrderingHttpServer(
     writeJson(socket, code, json)
   }
 
-  private fun writeBytes(socket: Socket, statusCode: Int, contentType: String, body: ByteArray) {
+  private fun writeNotModified(socket: Socket, etag: String, cacheControl: String) {
+    val headers = "HTTP/1.1 304 Not Modified\r\n" +
+      "Connection: close\r\n" +
+      "ETag: $etag\r\n" +
+      "Cache-Control: $cacheControl\r\n\r\n"
+    val out = socket.getOutputStream()
+    out.write(headers.toByteArray(Charsets.US_ASCII))
+    out.flush()
+  }
+
+  private fun writeBytes(
+    socket: Socket,
+    statusCode: Int,
+    contentType: String,
+    body: ByteArray,
+    cacheControl: String = "no-store",
+    etag: String? = null,
+  ) {
     val reason = when (statusCode) {
       200 -> "OK"
       201 -> "Created"
@@ -687,12 +847,14 @@ class QrOrderingHttpServer(
       429 -> "Too Many Requests"
       else -> "Internal Server Error"
     }
+    val etagHeader = if (!etag.isNullOrBlank()) "ETag: $etag\r\n" else ""
     val headers = "HTTP/1.1 $statusCode $reason\r\n" +
       "Content-Type: $contentType\r\n" +
       "Content-Length: ${body.size}\r\n" +
       "Connection: close\r\n" +
       "X-Content-Type-Options: nosniff\r\n" +
-      "Cache-Control: no-store\r\n\r\n"
+      etagHeader +
+      "Cache-Control: $cacheControl\r\n\r\n"
     val out = socket.getOutputStream()
     out.write(headers.toByteArray(Charsets.US_ASCII))
     out.write(body)

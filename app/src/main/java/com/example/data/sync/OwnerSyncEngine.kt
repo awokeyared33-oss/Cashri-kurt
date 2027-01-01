@@ -94,6 +94,8 @@ class RoomOwnerSyncCoordinator(
   private val productImageStorage: ProductImageStorage? = null,
   private val catalogVersionStore: com.example.data.sync.v2.OwnerV2CatalogVersionStore? = null,
   private val onTablesSynced: (suspend (businessId: String, tables: List<com.example.domain.sync.SyncedDiningTable>, syncedAtEpochMs: Long) -> Int)? = null,
+  private val menuCmsStore: com.example.data.qr.QrMenuCmsStore? = null,
+  private val roomMenuCmsStore: com.example.data.qr.RoomQrMenuCmsStore? = menuCmsStore as? com.example.data.qr.RoomQrMenuCmsStore,
 ) : OwnerSyncCoordinator {
 
   private val syncMutex = Mutex()
@@ -788,6 +790,69 @@ class RoomOwnerSyncCoordinator(
             }
           }
 
+          // Owner v6 Customer Menu CMS sync: runs after catalog commit OR on catalog NoChanges
+          // when Owner reported a newer menuCmsVersion or local Room CMS tables are empty.
+          val activeRoomCms = roomMenuCmsStore
+          if (activeRoomCms != null) {
+            when (
+              val cmsOutcome = syncOwnerMenuCmsBestEffort(
+                verifiedBusinessId = verifiedBusinessId,
+                cmsStore = activeRoomCms,
+                storage = productImageStorage,
+              )
+            ) {
+              is MenuCmsSyncOutcome.IdentityMismatch -> {
+                saveSnapshot(
+                  currentSnapshot.copy(
+                    pairingRecord = currentSnapshot.pairingRecord?.copy(
+                      verificationStatus = BusinessVerificationStatus.MISMATCH_FAILED,
+                    ),
+                    syncMetadata = currentSnapshot.syncMetadata.copy(
+                      lastSyncAttemptEpochMs = clockMs(),
+                      lastSyncErrorSummary = cmsOutcome.message,
+                    ),
+                  ),
+                )
+                return@withSyncSession SyncRunResult.BusinessVerificationFailed(cmsOutcome.message)
+              }
+              is MenuCmsSyncOutcome.AuthFailed -> {
+                val nextPairing = if (cmsOutcome.isPermanent) {
+                  currentSnapshot.pairingRecord?.copy(
+                    expiresAtEpochMs = clockMs(),
+                    isRevoked = true,
+                  )
+                } else {
+                  currentSnapshot.pairingRecord
+                }
+                saveSnapshot(
+                  currentSnapshot.copy(
+                    pairingRecord = nextPairing,
+                    syncMetadata = currentSnapshot.syncMetadata.copy(
+                      lastSyncAttemptEpochMs = clockMs(),
+                      lastSyncErrorSummary = cmsOutcome.message,
+                    ),
+                  ),
+                )
+                return@withSyncSession SyncRunResult.AuthRequired(cmsOutcome.message)
+              }
+              is MenuCmsSyncOutcome.RecoveryInProgress -> {
+                failedCount++
+                isRecoveryInProgress = true
+                lastRetryAfterSeconds = maxOf(lastRetryAfterSeconds ?: 0, cmsOutcome.retryAfterSeconds.coerceAtLeast(1))
+                lastError = cmsOutcome.message
+              }
+              is MenuCmsSyncOutcome.Updated -> {
+                catalogUpdatedCount += cmsOutcome.updatedCount
+                catalogSyncEpochMs = clockMs()
+              }
+              is MenuCmsSyncOutcome.Failed -> {
+                failedCount++
+                lastError = cmsOutcome.message
+              }
+              MenuCmsSyncOutcome.Skipped -> Unit
+            }
+          }
+
           val finishedAt = clockMs()
           val hasFailures = failedCount > 0 || rejectedCount > 0
           val updatedMeta = SyncMetadataRecord(
@@ -946,6 +1011,20 @@ class RoomOwnerSyncCoordinator(
         if (financialConfig != null) {
           onFinancialConfigUpdated?.invoke(financialConfig)
         }
+        val cmsSnapshot = payload.menuCmsSnapshot
+        if (cmsSnapshot != null && menuCmsStore != null &&
+          BusinessIdentityVerifier.verifyRecordBelongsToBusiness(verifiedBusinessId, cmsSnapshot.businessId)
+        ) {
+          if (payload.isIncremental) {
+            menuCmsStore.applyDelta(
+              update = cmsSnapshot,
+              deletedProductIds = payload.deletedProductIds,
+              deletedCategoryIds = payload.deletedCategoryIds,
+            )
+          } else {
+            menuCmsStore.saveFull(cmsSnapshot)
+          }
+        }
       }
       val tablesUpdatedCount = if (payload.tables.isNotEmpty() && onTablesSynced != null) {
         onTablesSynced.invoke(verifiedBusinessId, payload.tables, payload.serverTimestampEpochMs)
@@ -953,8 +1032,8 @@ class RoomOwnerSyncCoordinator(
         0
       }
       if (payload.catalogVersion > 0L) {
-        val existingTablesVer = catalogVersionStore?.load(verifiedBusinessId)?.tablesVersion ?: 0L
-        val effectiveTablesVer = if (payload.tablesVersion > 0L) payload.tablesVersion else existingTablesVer
+        val existingVersions = catalogVersionStore?.load(verifiedBusinessId)
+        val effectiveTablesVer = if (payload.tablesVersion > 0L) payload.tablesVersion else (existingVersions?.tablesVersion ?: 0L)
         catalogVersionStore?.save(
           businessId = verifiedBusinessId,
           snapshot = com.example.data.sync.v2.CatalogVersionSnapshot(
@@ -965,6 +1044,7 @@ class RoomOwnerSyncCoordinator(
             settingsVersion = payload.settingsVersion,
             updatedAtEpochMs = payload.serverTimestampEpochMs,
             tablesVersion = effectiveTablesVer,
+            menuCmsVersion = existingVersions?.menuCmsVersion ?: 0L,
           ),
         )
       }
@@ -1178,6 +1258,377 @@ class RoomOwnerSyncCoordinator(
           "Product images synced: downloaded=$downloaded, removed=$removed, failed=$failed"
         },
       )
+    }
+  }
+
+  private sealed class MenuCmsSyncOutcome {
+    data object Skipped : MenuCmsSyncOutcome()
+    data class Updated(val updatedCount: Int) : MenuCmsSyncOutcome()
+    data class RecoveryInProgress(val message: String, val retryAfterSeconds: Int) : MenuCmsSyncOutcome()
+    data class AuthFailed(val message: String, val isPermanent: Boolean) : MenuCmsSyncOutcome()
+    data class IdentityMismatch(val message: String) : MenuCmsSyncOutcome()
+    data class Failed(val message: String) : MenuCmsSyncOutcome()
+  }
+
+  private suspend fun syncOwnerMenuCmsBestEffort(
+    verifiedBusinessId: String,
+    cmsStore: com.example.data.qr.RoomQrMenuCmsStore,
+    storage: ProductImageStorage?,
+  ): MenuCmsSyncOutcome {
+    val prevBusinessId = catalogVersionStore?.getLastBusinessId()
+    val businessSwitched = prevBusinessId != null && prevBusinessId != verifiedBusinessId
+    if (businessSwitched) {
+      catalogVersionStore?.markActiveBusiness(verifiedBusinessId)
+    }
+    val localVersion = if (businessSwitched) {
+      0L
+    } else {
+      catalogVersionStore?.load(verifiedBusinessId)?.menuCmsVersion ?: 0L
+    }
+    val localEmpty = runCatching { cmsStore.isEmptyForBusiness(verifiedBusinessId) }.getOrDefault(false)
+    val hint = syncTransport.peekRemoteMenuCmsHint(verifiedBusinessId)
+    val shouldPull = localEmpty ||
+      businessSwitched ||
+      hint == null ||
+      hint.hasMenuCmsChanges ||
+      (hint.menuCmsVersion > 0L && hint.menuCmsVersion != localVersion)
+    if (!shouldPull) {
+      return MenuCmsSyncOutcome.Skipped
+    }
+    val requestFull = localEmpty || businessSwitched || localVersion <= 0L
+    val sinceVer = if (requestFull) 0L else localVersion
+    val result = runCatching {
+      syncTransport.fetchMenuCms(
+        businessId = verifiedBusinessId,
+        sinceMenuCmsVersion = sinceVer,
+        includeUnchanged = requestFull,
+      )
+    }.getOrElse {
+      return MenuCmsSyncOutcome.Failed("Unable to fetch Menu CMS from Owner.")
+    }
+
+    return when (result) {
+      is com.example.domain.sync.MenuCmsSyncResult.UnsupportedByOwner -> MenuCmsSyncOutcome.Skipped
+      is com.example.domain.sync.MenuCmsSyncResult.UpToDate -> {
+        if (result.menuCmsVersion > 0L && result.menuCmsVersion != localVersion) {
+          catalogVersionStore?.saveMenuCmsVersion(verifiedBusinessId, result.menuCmsVersion, clockMs())
+        }
+        MenuCmsSyncOutcome.Skipped
+      }
+      is com.example.domain.sync.MenuCmsSyncResult.RecoveryInProgress ->
+        MenuCmsSyncOutcome.RecoveryInProgress(
+          sanitizeErrorSummary(result.reason, "Owner database recovery in progress."),
+          result.retryAfterSeconds,
+        )
+      is com.example.domain.sync.MenuCmsSyncResult.AuthFailed ->
+        MenuCmsSyncOutcome.AuthFailed(
+          sanitizeErrorSummary(result.reason, "Owner authentication expired."),
+          result.isPermanent,
+        )
+      is com.example.domain.sync.MenuCmsSyncResult.BusinessMismatch ->
+        MenuCmsSyncOutcome.IdentityMismatch(
+          sanitizeErrorSummary(result.reason, "Menu CMS business verification failed."),
+        )
+      is com.example.domain.sync.MenuCmsSyncResult.Failed ->
+        MenuCmsSyncOutcome.Failed(sanitizeErrorSummary(result.reason, "Menu CMS sync failed."))
+      is com.example.domain.sync.MenuCmsSyncResult.Updated -> {
+        val dto = result.response
+        if (!BusinessIdentityVerifier.verifyRecordBelongsToBusiness(verifiedBusinessId, dto.businessId)) {
+          return MenuCmsSyncOutcome.IdentityMismatch("Menu CMS response business ID mismatch.")
+        }
+        if (dto.config != null &&
+          !BusinessIdentityVerifier.verifyRecordBelongsToBusiness(verifiedBusinessId, dto.config.businessId)
+        ) {
+          return MenuCmsSyncOutcome.IdentityMismatch("Menu CMS config business ID mismatch.")
+        }
+        if (dto.banners.any { !BusinessIdentityVerifier.verifyRecordBelongsToBusiness(verifiedBusinessId, it.businessId) } ||
+          dto.categories.any { !BusinessIdentityVerifier.verifyRecordBelongsToBusiness(verifiedBusinessId, it.businessId) } ||
+          dto.itemDetails.any { !BusinessIdentityVerifier.verifyRecordBelongsToBusiness(verifiedBusinessId, it.businessId) }
+        ) {
+          return MenuCmsSyncOutcome.IdentityMismatch("Menu CMS payload contains cross-business records.")
+        }
+
+        val configEntity = dto.config?.let { c ->
+          com.example.data.qr.CustomerMenuConfigEntity(
+            businessId = verifiedBusinessId,
+            restaurantNameEnglish = c.restaurantNameEnglish,
+            restaurantNameAmharic = c.restaurantNameAmharic,
+            restaurantSubtitleEnglish = c.restaurantSubtitleEnglish,
+            restaurantSubtitleAmharic = c.restaurantSubtitleAmharic,
+            welcomeHeadlineAmharic = c.welcomeHeadlineAmharic,
+            welcomeHeadlineEnglish = c.welcomeHeadlineEnglish,
+            welcomeDescriptionAmharic = c.welcomeDescriptionAmharic,
+            welcomeDescriptionEnglish = c.welcomeDescriptionEnglish,
+            contactPhone = c.contactPhone,
+            contactAddress = c.contactAddress,
+            contactHours = c.contactHours,
+            contactEmail = c.contactEmail,
+            contactSocial = c.contactSocial,
+            logoAssetKey = c.logoAssetKey,
+            logoImageId = c.logoImageId,
+            logoImageVersion = c.logoImageVersion,
+            logoSha256 = c.logoSha256.lowercase(),
+            coverAssetKey = c.coverAssetKey,
+            coverImageId = c.coverImageId,
+            coverImageVersion = c.coverImageVersion,
+            coverSha256 = c.coverSha256.lowercase(),
+            defaultLanguage = if (c.defaultLanguage.equals("EN", ignoreCase = true)) {
+              com.example.data.qr.CustomerMenuConfigEntity.LANG_ENGLISH
+            } else {
+              com.example.data.qr.CustomerMenuConfigEntity.LANG_AMHARIC
+            },
+            secondaryLanguage = if (c.secondaryLanguage.equals("AM", ignoreCase = true)) {
+              com.example.data.qr.CustomerMenuConfigEntity.LANG_AMHARIC
+            } else {
+              com.example.data.qr.CustomerMenuConfigEntity.LANG_ENGLISH
+            },
+            showBanners = c.showBanners,
+            showPrices = c.showPrices,
+            showIngredients = c.showIngredients,
+            showAllergens = c.showAllergens,
+            showPrepTime = c.showPrepTime,
+            showCalories = c.showCalories,
+            showFeaturedSection = c.showFeaturedSection,
+            orderingInstructionsAmharic = c.orderingInstructionsAmharic,
+            orderingInstructionsEnglish = c.orderingInstructionsEnglish,
+            currencySymbol = c.currencySymbol.ifBlank { "ብር" },
+            contentVersion = c.contentVersion,
+            updatedAtMs = c.updatedAtMs.takeIf { it > 0L } ?: dto.serverTimestamp,
+          )
+        }
+        val bannerEntities = dto.banners.map { b ->
+          com.example.data.qr.CustomerMenuBannerEntity(
+            bannerId = b.bannerId,
+            businessId = verifiedBusinessId,
+            headlineAmharic = b.headlineAmharic,
+            headlineEnglish = b.headlineEnglish,
+            subtitleAmharic = b.subtitleAmharic,
+            subtitleEnglish = b.subtitleEnglish,
+            buttonTextAmharic = b.buttonTextAmharic,
+            buttonTextEnglish = b.buttonTextEnglish,
+            targetCategoryId = b.targetCategoryId,
+            assetKey = b.assetKey,
+            imageId = b.imageId,
+            imageVersion = b.imageVersion,
+            imageSha256 = b.imageSha256.lowercase(),
+            isEnabled = b.isEnabled,
+            displayOrder = b.displayOrder,
+            updatedAtMs = b.updatedAtMs.takeIf { it > 0L } ?: dto.serverTimestamp,
+          )
+        }
+        val categoryEntities = dto.categories.map { cat ->
+          com.example.data.qr.CustomerMenuCategoryEntity(
+            businessId = verifiedBusinessId,
+            categoryId = cat.categoryId,
+            nameAmharic = cat.nameAmharic,
+            nameEnglish = cat.nameEnglish,
+            iconEmoji = cat.iconEmoji.ifBlank { "🍽️" },
+            displayOrder = cat.displayOrder,
+            isVisible = cat.isVisible,
+            isBuiltIn = cat.isBuiltIn,
+            updatedAtMs = cat.updatedAtMs.takeIf { it > 0L } ?: dto.serverTimestamp,
+          )
+        }
+        val itemDetailEntities = dto.itemDetails.map { d ->
+          com.example.data.qr.MenuItemDetailEntity(
+            businessId = verifiedBusinessId,
+            productId = d.productId,
+            descriptionEnglish = d.descriptionEnglish,
+            descriptionAmharic = d.descriptionAmharic,
+            ingredients = d.ingredients,
+            allergens = d.allergens,
+            caloriesKcal = d.caloriesKcal,
+            proteinGrams = d.proteinGrams,
+            carbsGrams = d.carbsGrams,
+            fatGrams = d.fatGrams,
+            nutritionNotes = d.nutritionNotes,
+            prepTimeMinutes = d.prepTimeMinutes,
+            prepNotes = d.prepNotes,
+            servingSizeLabel = d.servingSizeLabel,
+            isAvailableOnDigitalMenu = d.isAvailableOnDigitalMenu,
+            isFeatured = d.isFeatured,
+            isPopular = d.isPopular,
+            ratingScore = d.ratingScore,
+            customCategoryId = d.customCategoryId,
+            currencyOverride = d.currencyOverride,
+            displayOrder = d.displayOrder,
+            status = d.status,
+            imageId = d.imageId,
+            imageVersion = d.imageVersion,
+            updatedAtMs = d.updatedAtMs.takeIf { it > 0L } ?: dto.serverTimestamp,
+          )
+        }
+
+        // Per Owner v6 LAN v2 CMS spec, every non-upToDate response contains the full
+        // authoritative CMS snapshot for businessId. Commit atomically BEFORE advancing
+        // menuCmsVersion so deleted banners, categories, and item details are removed cleanly.
+        try {
+          cmsStore.replaceFullOwnerSnapshot(
+            businessId = verifiedBusinessId,
+            config = configEntity,
+            banners = bannerEntities,
+            categories = categoryEntities,
+            itemDetails = itemDetailEntities,
+          )
+        } catch (dbErr: Exception) {
+          val msg = sanitizeErrorSummary(
+            "Local Menu CMS save failed (${dbErr.javaClass.simpleName}). Previous menu kept.",
+            "Local Menu CMS save failed. Previous menu kept.",
+          )
+          diagnostics.record(com.example.data.sync.v2.SyncDiagnosticStage.ROOM_TRANSACTION, false, msg)
+          return MenuCmsSyncOutcome.Failed(msg)
+        }
+
+        // Room transaction committed -> now persist menuCmsVersion safely.
+        if (dto.menuCmsVersion > 0L) {
+          catalogVersionStore?.saveMenuCmsVersion(
+            businessId = verifiedBusinessId,
+            menuCmsVersion = dto.menuCmsVersion,
+            updatedAtEpochMs = dto.serverTimestamp.takeIf { it > 0L } ?: clockMs(),
+          )
+        }
+
+        // Best-effort CMS brand assets download/removal (logo, cover, banners).
+        if (storage != null) {
+          syncCmsAssetsBestEffort(
+            businessId = verifiedBusinessId,
+            config = configEntity,
+            banners = bannerEntities,
+            cmsStore = cmsStore,
+            storage = storage,
+            serverTimestampMs = dto.serverTimestamp.takeIf { it > 0L } ?: clockMs(),
+            removeUnreferencedBannerAssets = true,
+          )
+        }
+
+        val count = (if (configEntity != null) 1 else 0) +
+          bannerEntities.size +
+          categoryEntities.size +
+          itemDetailEntities.size
+        diagnostics.record(
+          com.example.data.sync.v2.SyncDiagnosticStage.ROOM_TRANSACTION,
+          true,
+          "Committed Menu CMS ${if (requestFull) "full" else "delta"}: banners=${bannerEntities.size}, categories=${categoryEntities.size}, details=${itemDetailEntities.size}, cmsVer=${dto.menuCmsVersion}",
+        )
+        MenuCmsSyncOutcome.Updated(count)
+      }
+    }
+  }
+
+  private suspend fun syncCmsAssetsBestEffort(
+    businessId: String,
+    config: com.example.data.qr.CustomerMenuConfigEntity?,
+    banners: List<com.example.data.qr.CustomerMenuBannerEntity>,
+    cmsStore: com.example.data.qr.RoomQrMenuCmsStore,
+    storage: ProductImageStorage,
+    serverTimestampMs: Long,
+    removeUnreferencedBannerAssets: Boolean,
+  ) {
+    data class ExpectedAsset(
+      val assetKey: String,
+      val imageId: String,
+      val version: Long,
+      val sha256: String,
+    )
+
+    val expected = LinkedHashMap<String, ExpectedAsset>()
+    if (config != null) {
+      val logoKey = com.example.domain.qr.CmsAssetKeys.cmsLogoAssetKey(businessId)
+      expected[logoKey] = ExpectedAsset(
+        assetKey = config.logoAssetKey.ifBlank { logoKey },
+        imageId = config.logoImageId,
+        version = config.logoImageVersion,
+        sha256 = config.logoSha256,
+      )
+      val coverKey = com.example.domain.qr.CmsAssetKeys.cmsCoverAssetKey(businessId)
+      expected[coverKey] = ExpectedAsset(
+        assetKey = config.coverAssetKey.ifBlank { coverKey },
+        imageId = config.coverImageId,
+        version = config.coverImageVersion,
+        sha256 = config.coverSha256,
+      )
+    }
+    for (b in banners) {
+      val derivedKey = com.example.domain.qr.CmsAssetKeys.cmsBannerAssetKey(businessId, b.bannerId)
+      val key = b.assetKey.trim().ifBlank { derivedKey }
+      if (!com.example.domain.qr.CmsAssetKeys.isAllowedCmsAssetKey(businessId, key)) continue
+      expected[key] = ExpectedAsset(
+        assetKey = key,
+        imageId = b.imageId,
+        version = b.imageVersion,
+        sha256 = b.imageSha256,
+      )
+    }
+
+    val existingAssets = runCatching { cmsStore.getAllAssetMetadata(businessId) }
+      .getOrDefault(emptyList())
+      .associateBy { it.assetKey }
+
+    // On full snapshot, remove stale banner asset files & metadata no longer present on Owner.
+    if (removeUnreferencedBannerAssets) {
+      val bannerPrefix = "${com.example.domain.qr.CmsAssetKeys.cmsAssetPrefix(businessId)}_b_"
+      for ((key, meta) in existingAssets) {
+        if (key.startsWith(bannerPrefix) && key !in expected.keys) {
+          storage.removeImageFile(meta.localPath)
+          runCatching { cmsStore.deleteAssetMetadata(businessId, key) }
+        }
+      }
+    }
+
+    for ((_, asset) in expected) {
+      if (!com.example.domain.qr.CmsAssetKeys.isAllowedCmsAssetKey(businessId, asset.assetKey)) continue
+      val existing = existingAssets[asset.assetKey]
+      // Both assetKey and imageId empty (or imageId cleared) signals deletion on Owner.
+      if (asset.imageId.isBlank()) {
+        if (existing != null) {
+          storage.removeImageFile(existing.localPath)
+          runCatching { cmsStore.deleteAssetMetadata(businessId, asset.assetKey) }
+        }
+        continue
+      }
+      val upToDate = existing != null &&
+        existing.imageId == asset.imageId &&
+        (asset.sha256.isBlank() || existing.sha256.equals(asset.sha256, ignoreCase = true)) &&
+        storage.isLocalImageCurrent(existing.localPath, existing.sha256.ifBlank { asset.sha256 }, existing.sizeBytes)
+      if (upToDate) continue
+
+      when (val dl = runCatching { syncTransport.downloadCmsAsset(businessId, asset.assetKey, asset.imageId) }.getOrNull()) {
+        is ProductImageDownloadResult.Success -> {
+          val saveRes = storage.saveValidatedCmsAsset(
+            businessId = businessId,
+            assetKey = asset.assetKey,
+            bytes = dl.bytes,
+            declaredMimeType = dl.mimeType,
+            expectedSha256 = dl.sha256 ?: asset.sha256.takeIf { it.isNotBlank() },
+            previousLocalPath = existing?.localPath,
+          )
+          if (saveRes is ProductImageSaveResult.Saved) {
+            runCatching {
+              cmsStore.upsertAssetMetadata(
+                com.example.data.qr.CmsAssetMetadataEntity(
+                  businessId = businessId,
+                  assetKey = asset.assetKey,
+                  imageId = asset.imageId,
+                  version = dl.version?.toLongOrNull() ?: asset.version,
+                  mimeType = saveRes.mimeType,
+                  sha256 = saveRes.sha256,
+                  sizeBytes = saveRes.sizeBytes,
+                  localPath = saveRes.absolutePath,
+                  updatedAtMs = serverTimestampMs,
+                ),
+              )
+            }
+          }
+        }
+        is ProductImageDownloadResult.Removed -> {
+          if (existing != null) {
+            storage.removeImageFile(existing.localPath)
+            runCatching { cmsStore.deleteAssetMetadata(businessId, asset.assetKey) }
+          }
+        }
+        is ProductImageDownloadResult.UnsupportedByOwner -> return
+        else -> Unit
+      }
     }
   }
 

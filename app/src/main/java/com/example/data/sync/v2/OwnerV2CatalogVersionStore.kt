@@ -16,6 +16,7 @@ data class CatalogVersionSnapshot(
   val settingsVersion: Long = 0L,
   val updatedAtEpochMs: Long = 0L,
   val tablesVersion: Long = 0L,
+  val menuCmsVersion: Long = 0L,
 ) {
   fun matches(other: CatalogVersionSnapshot): Boolean =
     catalogVersion > 0L &&
@@ -24,12 +25,25 @@ data class CatalogVersionSnapshot(
       categoriesVersion == other.categoriesVersion &&
       imagesVersion == other.imagesVersion &&
       settingsVersion == other.settingsVersion &&
-      (other.tablesVersion <= 0L || tablesVersion == other.tablesVersion)
+      (other.tablesVersion <= 0L || tablesVersion == other.tablesVersion) &&
+      (other.menuCmsVersion <= 0L || menuCmsVersion == other.menuCmsVersion)
 }
 
 interface OwnerV2CatalogVersionStore {
   fun load(businessId: String): CatalogVersionSnapshot
   fun save(businessId: String, snapshot: CatalogVersionSnapshot)
+  fun saveMenuCmsVersion(businessId: String, menuCmsVersion: Long, updatedAtEpochMs: Long = 0L) {
+    val existing = load(businessId)
+    save(
+      businessId,
+      existing.copy(
+        menuCmsVersion = menuCmsVersion.coerceAtLeast(0L),
+        updatedAtEpochMs = maxOf(existing.updatedAtEpochMs, updatedAtEpochMs.coerceAtLeast(0L)),
+      ),
+    )
+  }
+  fun getLastBusinessId(): String? = null
+  fun markActiveBusiness(businessId: String) {}
   fun getImageUpdatedAtMs(businessId: String, productId: String): Long?
   fun saveImageUpdatedAtMs(businessId: String, productId: String, imageUpdatedAtMs: Long)
   fun clearImageUpdatedAtMs(businessId: String, productId: String)
@@ -39,6 +53,7 @@ interface OwnerV2CatalogVersionStore {
 class InMemoryOwnerV2CatalogVersionStore : OwnerV2CatalogVersionStore {
   private val versionsByBusiness = LinkedHashMap<String, CatalogVersionSnapshot>()
   private val imageTimestampsByBusiness = LinkedHashMap<String, MutableMap<String, Long>>()
+  private var lastBusinessId: String? = null
 
   @Synchronized
   override fun load(businessId: String): CatalogVersionSnapshot =
@@ -49,6 +64,20 @@ class InMemoryOwnerV2CatalogVersionStore : OwnerV2CatalogVersionStore {
     val key = businessId.trim()
     if (key.isEmpty()) return
     versionsByBusiness[key] = snapshot
+    lastBusinessId = key
+  }
+
+  @Synchronized
+  override fun getLastBusinessId(): String? = lastBusinessId
+
+  @Synchronized
+  override fun markActiveBusiness(businessId: String) {
+    val key = businessId.trim()
+    if (key.isEmpty()) return
+    if (lastBusinessId != null && lastBusinessId != key) {
+      versionsByBusiness[key] = (versionsByBusiness[key] ?: CatalogVersionSnapshot()).copy(menuCmsVersion = 0L)
+    }
+    lastBusinessId = key
   }
 
   @Synchronized
@@ -103,6 +132,7 @@ class SharedPreferencesOwnerV2CatalogVersionStore(
         settingsVersion = o.optLong("settingsVersion", 0L).coerceAtLeast(0L),
         updatedAtEpochMs = o.optLong("updatedAtEpochMs", 0L).coerceAtLeast(0L),
         tablesVersion = o.optLong("tablesVersion", 0L).coerceAtLeast(0L),
+        menuCmsVersion = o.optLong("menuCmsVersion", 0L).coerceAtLeast(0L),
       )
     }.getOrDefault(CatalogVersionSnapshot())
   }
@@ -119,8 +149,30 @@ class SharedPreferencesOwnerV2CatalogVersionStore(
       put("settingsVersion", snapshot.settingsVersion.coerceAtLeast(0L))
       put("updatedAtEpochMs", snapshot.updatedAtEpochMs.coerceAtLeast(0L))
       put("tablesVersion", snapshot.tablesVersion.coerceAtLeast(0L))
+      put("menuCmsVersion", snapshot.menuCmsVersion.coerceAtLeast(0L))
     }.toString()
-    prefs.edit().putString(versionsKey(key), json).apply()
+    prefs.edit()
+      .putString(versionsKey(key), json)
+      .putString(KEY_LAST_BUSINESS_ID, key)
+      .apply()
+  }
+
+  @Synchronized
+  override fun getLastBusinessId(): String? =
+    prefs.getString(KEY_LAST_BUSINESS_ID, null)?.trim()?.takeIf { it.isNotEmpty() }
+
+  @Synchronized
+  override fun markActiveBusiness(businessId: String) {
+    val key = businessId.trim()
+    if (key.isEmpty()) return
+    val prev = getLastBusinessId()
+    if (prev != null && prev != key) {
+      // Owner menuCmsVersion is a single global counter on Owner; reset cached version on business switch.
+      val existing = load(key)
+      save(key, existing.copy(menuCmsVersion = 0L))
+    } else if (prev == null) {
+      prefs.edit().putString(KEY_LAST_BUSINESS_ID, key).apply()
+    }
   }
 
   @Synchronized
@@ -192,5 +244,6 @@ class SharedPreferencesOwnerV2CatalogVersionStore(
 
   companion object {
     const val PREFS_NAME = "kj_owner_v2_catalog_versions"
+    private const val KEY_LAST_BUSINESS_ID = "last_active_business_id"
   }
 }

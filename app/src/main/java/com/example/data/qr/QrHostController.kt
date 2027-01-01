@@ -45,7 +45,12 @@ class QrHostController(
   private val server = QrOrderingHttpServer(
     repository = repository,
     businessIdProvider = { activeBusinessId },
-    businessNameProvider = { activeBusinessNameEn to activeBusinessNameAm },
+    businessNameProvider = {
+      val cached = repository.loadCachedBusinessNames(activeBusinessId)
+      val en = cached?.first?.takeIf { it.isNotBlank() } ?: activeBusinessNameEn
+      val am = cached?.second?.takeIf { it.isNotBlank() } ?: activeBusinessNameAm
+      en to am
+    },
     productImageStorage = productImageStorage,
   )
 

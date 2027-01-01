@@ -399,6 +399,14 @@ data class PublicMenuItemDto(
   val isFeatured: Boolean = false,
   val displayOrder: Int = 0,
   val imageUrl: String? = null,
+  val emojiIcon: String = "",
+  val badge: String? = null,
+  val rating: Double? = null,
+  val categoryNameAmharic: String = "",
+  val isPopular: Boolean = false,
+  val isAvailableOnDigitalMenu: Boolean = true,
+  val prepNotes: String = "",
+  val currencyOverride: String = "",
 )
 
 data class BeaconInfo(

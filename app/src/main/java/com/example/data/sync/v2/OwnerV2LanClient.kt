@@ -956,16 +956,26 @@ class OwnerV2LanClient(
   }
 
   /**
-   * Polls `POST /api/v2/sync/state` to obtain authoritative catalog version counters,
-   * recovery status, and session refresh hints without pulling unchanged catalog payloads.
+   * Polls `POST /api/v2/sync/state` to obtain authoritative catalog and Menu CMS version counters,
+   * recovery status, and session refresh hints without pulling unchanged payloads.
    */
-  fun fetchSyncState(session: OwnerV2Session): OwnerV2CallResult<SyncStateResponseWireDto> {
+  fun fetchSyncState(
+    session: OwnerV2Session,
+    lastKnown: CatalogVersionSnapshot = CatalogVersionSnapshot(),
+  ): OwnerV2CallResult<SyncStateResponseWireDto> {
     val replyPlain = sendEncryptedFrameWithClockSkewRetry(session, ENDPOINT_SYNC_STATE) {
       OwnerV2JsonCodec.encodeSyncStateRequest(
         SyncStateRequestWireDto(
           deviceId = session.deviceId,
           businessId = session.businessId,
           clientTimestamp = adjustedClockMs(),
+          lastKnownCatalogVersion = lastKnown.catalogVersion,
+          lastKnownProductsVersion = lastKnown.productsVersion,
+          lastKnownCategoriesVersion = lastKnown.categoriesVersion,
+          lastKnownImagesVersion = lastKnown.imagesVersion,
+          lastKnownSettingsVersion = lastKnown.settingsVersion,
+          lastKnownTablesVersion = lastKnown.tablesVersion,
+          lastKnownMenuCmsVersion = lastKnown.menuCmsVersion,
         ),
       )
     }
@@ -986,6 +996,227 @@ class OwnerV2LanClient(
     }
     session.updateExpiryMetadata(dto.sessionExpiresAtMs, dto.refreshRecommended)
     return OwnerV2CallResult.Success(dto)
+  }
+
+  /**
+   * Fetches Owner v6 SmartBusiness Customer Menu CMS snapshot/delta from
+   * `POST /api/v2/smartbusiness/menu-cms` and verifies businessId matching.
+   */
+  fun fetchMenuCms(
+    session: OwnerV2Session,
+    sinceMenuCmsVersion: Long = 0L,
+    includeUnchanged: Boolean = true,
+  ): OwnerV2CallResult<SmartBusinessMenuCmsSyncResponseWireDto> {
+    if (!com.example.domain.qr.CmsAssetKeys.isValidBusinessId(session.businessId)) {
+      return OwnerV2CallResult.IdentityMismatch("Invalid businessId format for Menu CMS sync.")
+    }
+    val replyPlain = sendEncryptedFrameWithClockSkewRetry(session, ENDPOINT_SB_MENU_CMS) {
+      OwnerV2JsonCodec.encodeMenuCmsRequest(
+        SmartBusinessMenuCmsSyncRequestWireDto(
+          deviceId = session.deviceId,
+          businessId = session.businessId,
+          clientTimestamp = adjustedClockMs(),
+          sinceMenuCmsVersion = sinceMenuCmsVersion.coerceAtLeast(0L),
+          includeUnchanged = includeUnchanged,
+        ),
+      )
+    }
+    val plain = when (replyPlain) {
+      is OwnerV2CallResult.Success -> replyPlain.value
+      is OwnerV2CallResult.AuthOrApprovalError -> return replyPlain
+      is OwnerV2CallResult.HttpApiError -> return replyPlain
+      is OwnerV2CallResult.IdentityMismatch -> return replyPlain
+      is OwnerV2CallResult.ProtocolDowngradeBlocked -> return replyPlain
+      is OwnerV2CallResult.NetworkError -> return replyPlain
+    }
+    val dto = OwnerV2JsonCodec.decodeMenuCmsResponse(plain)
+      ?: return OwnerV2CallResult.NetworkError("Malformed decrypted Menu CMS response.")
+    if (!LanV2SecureChannel.areBusinessIdsEqual(session.businessId, dto.businessId)) {
+      return OwnerV2CallResult.IdentityMismatch("Menu CMS response business ID mismatch.")
+    }
+    if (dto.config != null &&
+      !LanV2SecureChannel.areBusinessIdsEqual(session.businessId, dto.config.businessId)
+    ) {
+      return OwnerV2CallResult.IdentityMismatch("Menu CMS config business ID mismatch.")
+    }
+    if (dto.banners.any { !LanV2SecureChannel.areBusinessIdsEqual(session.businessId, it.businessId) } ||
+      dto.categories.any { !LanV2SecureChannel.areBusinessIdsEqual(session.businessId, it.businessId) } ||
+      dto.itemDetails.any { !LanV2SecureChannel.areBusinessIdsEqual(session.businessId, it.businessId) }
+    ) {
+      return OwnerV2CallResult.IdentityMismatch("Menu CMS payload contains cross-business records.")
+    }
+    return OwnerV2CallResult.Success(dto)
+  }
+
+  /**
+   * Downloads an Owner v6 SmartBusiness CMS brand asset (`logo`, `cover`, or `banner`) over the
+   * active encrypted LAN v2 session using bounded chunks (`POST /api/v2/smartbusiness/menu-cms/asset`).
+   */
+  fun downloadCmsAsset(
+    session: OwnerV2Session,
+    assetKey: String,
+    imageId: String = "",
+    maxTotalBytes: Int = MAX_PRODUCT_IMAGE_BYTES,
+  ): OwnerV2CallResult<ProductImageBytesResult> {
+    if (!com.example.domain.qr.CmsAssetKeys.isValidBusinessId(session.businessId)) {
+      return OwnerV2CallResult.IdentityMismatch("Invalid businessId format for CMS asset transfer.")
+    }
+    val cleanKey = assetKey.trim()
+    if (!com.example.domain.qr.CmsAssetKeys.isAllowedCmsAssetKey(session.businessId, cleanKey)) {
+      return OwnerV2CallResult.IdentityMismatch("Rejected invalid or cross-business CMS asset key.")
+    }
+    val cleanImageId = imageId.trim()
+    if (cleanImageId.isNotEmpty() && !com.example.domain.qr.CmsAssetKeys.isSafeIdentifier(cleanImageId)) {
+      return OwnerV2CallResult.IdentityMismatch("Rejected unsafe CMS imageId.")
+    }
+    val out = ByteArrayOutputStream()
+    var offsetBytes = 0L
+    var expectedTotal = -1L
+    var mimeType: String? = null
+    var sha256: String? = null
+    var version: String? = null
+    var activeImageId = cleanImageId
+    var chunkCount = 0
+    var restartedForRange = false
+    var restartedForReplace = false
+
+    while (chunkCount < MAX_IMAGE_CHUNKS) {
+      chunkCount++
+      val reqOffset = offsetBytes
+      val replyPlain = sendEncryptedFrameWithClockSkewRetry(session, ENDPOINT_SB_MENU_CMS_ASSET) {
+        OwnerV2JsonCodec.encodeCmsAssetChunkRequest(
+          SmartBusinessAssetChunkRequestWireDto(
+            deviceId = session.deviceId,
+            businessId = session.businessId,
+            clientTimestamp = adjustedClockMs(),
+            assetKey = cleanKey,
+            imageId = activeImageId,
+            offsetBytes = reqOffset,
+            maxChunkBytes = DEFAULT_IMAGE_CHUNK_BYTES.coerceAtMost(MAX_IMAGE_CHUNK_BYTES),
+          ),
+        )
+      }
+      val plain = when (replyPlain) {
+        is OwnerV2CallResult.Success -> replyPlain.value
+        is OwnerV2CallResult.HttpApiError -> {
+          if ((replyPlain.httpCode == 416 || replyPlain.errorCode == OwnerV2ErrorCodes.RANGE_NOT_SATISFIABLE) &&
+            !restartedForRange
+          ) {
+            restartedForRange = true
+            out.reset()
+            offsetBytes = 0L
+            expectedTotal = -1L
+            mimeType = null
+            sha256 = null
+            version = null
+            continue
+          }
+          if (replyPlain.httpCode == 409 &&
+            (replyPlain.errorCode == OwnerV2ErrorCodes.ASSET_REPLACED ||
+              replyPlain.errorCode == OwnerV2ErrorCodes.IMAGE_REPLACED ||
+              replyPlain.errorCode == null) &&
+            !restartedForReplace
+          ) {
+            restartedForReplace = true
+            out.reset()
+            offsetBytes = 0L
+            expectedTotal = -1L
+            mimeType = null
+            sha256 = null
+            version = null
+            activeImageId = ""
+            continue
+          }
+          return replyPlain
+        }
+        is OwnerV2CallResult.AuthOrApprovalError -> return replyPlain
+        is OwnerV2CallResult.IdentityMismatch -> return replyPlain
+        is OwnerV2CallResult.ProtocolDowngradeBlocked -> return replyPlain
+        is OwnerV2CallResult.NetworkError -> return replyPlain
+      }
+      val dto = OwnerV2JsonCodec.decodeCmsAssetChunkResponse(plain)
+        ?: return OwnerV2CallResult.NetworkError("Malformed CMS asset chunk response.")
+      if (!LanV2SecureChannel.areBusinessIdsEqual(session.businessId, dto.businessId)) {
+        return OwnerV2CallResult.IdentityMismatch("CMS asset response businessId mismatch.")
+      }
+      if (dto.assetKey != cleanKey) {
+        return OwnerV2CallResult.IdentityMismatch("CMS asset response key mismatch.")
+      }
+      if (activeImageId.isNotEmpty() && dto.imageId != activeImageId) {
+        return OwnerV2CallResult.HttpApiError(
+          httpCode = 409,
+          errorCode = OwnerV2ErrorCodes.ASSET_REPLACED,
+          message = "CMS asset imageId changed mid-transfer.",
+        )
+      }
+      if (activeImageId.isEmpty()) {
+        activeImageId = dto.imageId
+      }
+      if (dto.totalSizeBytes <= 0L || dto.totalSizeBytes > maxTotalBytes.toLong()) {
+        return OwnerV2CallResult.NetworkError("CMS asset size is invalid or exceeds 2 MiB limit.")
+      }
+      if (expectedTotal < 0L) {
+        expectedTotal = dto.totalSizeBytes
+      } else if (expectedTotal != dto.totalSizeBytes) {
+        if (!restartedForReplace) {
+          restartedForReplace = true
+          out.reset()
+          offsetBytes = 0L
+          expectedTotal = -1L
+          mimeType = null
+          sha256 = null
+          version = null
+          activeImageId = ""
+          continue
+        }
+        return OwnerV2CallResult.HttpApiError(
+          httpCode = 409,
+          errorCode = OwnerV2ErrorCodes.ASSET_REPLACED,
+          message = "CMS asset changed mid-transfer.",
+        )
+      }
+      if (dto.offsetBytes != reqOffset) {
+        return OwnerV2CallResult.NetworkError("CMS asset chunk offset mismatch.")
+      }
+      val chunkBytes = try {
+        android.util.Base64.decode(dto.dataB64, android.util.Base64.DEFAULT)
+      } catch (_: Exception) {
+        return OwnerV2CallResult.NetworkError("Malformed base64 CMS asset chunk.")
+      }
+      if (chunkBytes.size != dto.chunkSizeBytes) {
+        return OwnerV2CallResult.NetworkError("CMS asset chunk size mismatch.")
+      }
+      if (out.size() + chunkBytes.size > maxTotalBytes) {
+        return OwnerV2CallResult.NetworkError("CMS asset exceeded maximum allowed size.")
+      }
+      out.write(chunkBytes)
+      val expectedNextOffset = reqOffset + chunkBytes.size
+      if (dto.nextOffsetBytes != expectedNextOffset) {
+        return OwnerV2CallResult.NetworkError("CMS asset nextOffsetBytes mismatch.")
+      }
+      offsetBytes = dto.nextOffsetBytes
+      if (mimeType == null) mimeType = dto.mimeType.takeIf { it.isNotBlank() }
+      if (sha256 == null) sha256 = dto.sha256.takeIf { it.isNotBlank() }
+      if (version == null) version = dto.version.takeIf { it > 0L }?.toString()
+      if (!dto.hasMore || offsetBytes >= expectedTotal) {
+        val bytes = out.toByteArray()
+        if (bytes.size.toLong() != expectedTotal) {
+          return OwnerV2CallResult.NetworkError("Incomplete CMS asset transfer.")
+        }
+        return OwnerV2CallResult.Success(
+          ProductImageBytesResult(
+            bytes = bytes,
+            mimeType = mimeType,
+            sha256 = sha256,
+            version = version,
+          ),
+        )
+      }
+      if (chunkBytes.isEmpty()) {
+        return OwnerV2CallResult.NetworkError("Empty non-terminal CMS asset chunk.")
+      }
+    }
+    return OwnerV2CallResult.NetworkError("CMS asset transfer exceeded chunk limit.")
   }
 
   /**
@@ -1275,6 +1506,12 @@ class OwnerV2LanClient(
     endpointPath: String = ENDPOINT_PRODUCT_IMAGE,
     maxTotalBytes: Int = MAX_PRODUCT_IMAGE_BYTES,
   ): OwnerV2CallResult<ProductImageBytesResult> {
+    if (!com.example.domain.qr.CmsAssetKeys.isSafeIdentifier(productId)) {
+      return OwnerV2CallResult.IdentityMismatch("Rejected unsafe productId for image transfer.")
+    }
+    if (!com.example.domain.qr.CmsAssetKeys.isSafeIdentifier(imageId)) {
+      return OwnerV2CallResult.IdentityMismatch("Rejected unsafe imageId for image transfer.")
+    }
     val safeEndpoint = endpointPath.trim().takeIf {
       it.startsWith("/api/v2/") && !it.contains("..") && !it.contains('\\')
     } ?: ENDPOINT_PRODUCT_IMAGE
@@ -1550,8 +1787,9 @@ class OwnerV2LanClient(
         )
         409, 413, 416, 429, 503 -> {
           val defaultCode = when (httpRes.code) {
-            409 -> OwnerV2ErrorCodes.IMAGE_REPLACED
+            409 -> if (endpoint == ENDPOINT_SB_MENU_CMS_ASSET) OwnerV2ErrorCodes.ASSET_REPLACED else OwnerV2ErrorCodes.IMAGE_REPLACED
             413 -> OwnerV2ErrorCodes.PAYLOAD_TOO_LARGE
+            416 -> OwnerV2ErrorCodes.RANGE_NOT_SATISFIABLE
             429 -> OwnerV2ErrorCodes.RATE_LIMITED
             503 -> OwnerV2ErrorCodes.RECOVERY_IN_PROGRESS
             else -> null
@@ -1868,6 +2106,13 @@ class OwnerV2LanClient(
     const val ENDPOINT_SYNC_STATE = "/api/v2/sync/state"
     const val ENDPOINT_CASHIER_AUTH_VERIFY = "/api/v2/auth/cashier/verify"
     const val ENDPOINT_PRODUCT_IMAGE = "/api/v2/products/image"
+    const val ENDPOINT_SB_MENU_CMS = "/api/v2/smartbusiness/menu-cms"
+    const val ENDPOINT_SB_MENU_CMS_ASSET = "/api/v2/smartbusiness/menu-cms/asset"
+    const val ENDPOINT_SB_TABLES = "/api/v2/smartbusiness/tables"
+    const val ENDPOINT_SB_STAFF = "/api/v2/smartbusiness/staff"
+    const val ENDPOINT_SB_QR_ORDERS_SYNC = "/api/v2/smartbusiness/qr-orders/sync"
+    const val DEFAULT_IMAGE_CHUNK_BYTES = 128 * 1024
+    const val MAX_IMAGE_CHUNK_BYTES = 256 * 1024
     val CASHIER_ID_REGEX = Regex("^[A-Z0-9_-]{3,32}$")
     const val DEFAULT_CONNECT_TIMEOUT_MS = 6_000
     const val DEFAULT_READ_TIMEOUT_MS = 15_000

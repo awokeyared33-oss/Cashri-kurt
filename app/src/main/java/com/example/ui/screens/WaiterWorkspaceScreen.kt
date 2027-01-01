@@ -47,6 +47,7 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import com.example.domain.auth.CashierSession
+import com.example.domain.catalog.CatalogProduct
 import com.example.domain.catalog.MoneyFormatter
 import com.example.domain.qr.CustomerOrder
 import com.example.domain.qr.QrOrderStatus
@@ -55,6 +56,7 @@ import com.example.ui.components.KJCategoryChip
 import com.example.ui.components.KJEmptyState
 import com.example.ui.components.KJInfoCard
 import com.example.ui.components.KJPrimaryButton
+import com.example.ui.components.KJProductImage
 import com.example.ui.components.KJSecondaryButton
 import com.example.ui.components.KJStatusIndicator
 import com.example.ui.components.KJStatusTone
@@ -90,6 +92,7 @@ fun WaiterWorkspaceScreen(
   onClearFeedback: () -> Unit,
   onSignOut: () -> Unit,
   modifier: Modifier = Modifier,
+  productImagePaths: Map<String, String> = emptyMap(),
 ) {
   var confirmSignOut by remember { mutableStateOf(false) }
 
@@ -267,6 +270,7 @@ fun WaiterWorkspaceScreen(
           items(orders, key = { it.orderId }) { order ->
             WaiterOrderCard(
               order = order,
+              productImagePaths = productImagePaths,
               isBusy = uiState.isBusy,
               onAdvance = { next -> onAdvanceOrderStatus(order, next, "Updated by Waiter") },
               onReportPayment = { onOpenReportPaymentDialog(order) },
@@ -281,6 +285,7 @@ fun WaiterWorkspaceScreen(
 @Composable
 private fun WaiterOrderCard(
   order: CustomerOrder,
+  productImagePaths: Map<String, String>,
   isBusy: Boolean,
   onAdvance: (QrOrderStatus) -> Unit,
   onReportPayment: () -> Unit,
@@ -319,20 +324,43 @@ private fun WaiterOrderCard(
     Spacer(modifier = Modifier.height(KJSpacing.Sm))
 
     order.items.forEach { item ->
-      Column(modifier = Modifier.padding(vertical = 2.dp)) {
-        Text(
-          text = "${item.quantity}x ${item.productNameSnapshot}",
-          style = MaterialTheme.typography.bodyMedium.copy(
-            color = KJColors.MainText,
-            fontWeight = FontWeight.Medium,
+      Row(
+        modifier = Modifier
+          .fillMaxWidth()
+          .padding(vertical = 4.dp),
+        verticalAlignment = Alignment.CenterVertically,
+      ) {
+        KJProductImage(
+          product = CatalogProduct(
+            id = item.productId,
+            businessId = order.businessId,
+            categoryId = item.categoryIdSnapshot,
+            categoryName = "",
+            name = item.productNameSnapshot,
+            unitPriceMinor = item.unitPriceSnapshotMinor,
+            currencyCode = order.currencyCode,
+            imageLocalPath = productImagePaths[item.productId],
           ),
+          modifier = Modifier
+            .size(40.dp)
+            .clip(RoundedCornerShape(KJCornerRadius.Small)),
         )
-        val meta = listOfNotNull(
-          item.cookingStyle.takeIf { it.isNotBlank() },
-          item.specialNotes.takeIf { it.isNotBlank() },
-        ).joinToString(" • ")
-        if (meta.isNotBlank()) {
-          Text(text = meta, style = MaterialTheme.typography.labelSmall.copy(color = KJColors.SecondaryText))
+        Spacer(modifier = Modifier.width(KJSpacing.Sm))
+        Column(modifier = Modifier.weight(1f)) {
+          Text(
+            text = "${item.quantity}x ${item.productNameSnapshot}",
+            style = MaterialTheme.typography.bodyMedium.copy(
+              color = KJColors.MainText,
+              fontWeight = FontWeight.Medium,
+            ),
+          )
+          val meta = listOfNotNull(
+            item.cookingStyle.takeIf { it.isNotBlank() },
+            item.specialNotes.takeIf { it.isNotBlank() },
+          ).joinToString(" • ")
+          if (meta.isNotBlank()) {
+            Text(text = meta, style = MaterialTheme.typography.labelSmall.copy(color = KJColors.SecondaryText))
+          }
         }
       }
     }
