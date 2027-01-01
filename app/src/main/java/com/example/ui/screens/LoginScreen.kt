@@ -754,17 +754,17 @@ private fun LoginPairingStatusCard(
         )
       }
 
-      val credentialContractNote = stringResource(R.string.login_credential_contract_note)
-      val approvedBadgeFallback = stringResource(R.string.login_pairing_approved_verified_badge)
       val bodyMessage = when (uiState.pairingUiState) {
         LoginPairingUiState.NETWORK_UNAVAILABLE ->
           uiState.pairingErrorMessage ?: stringResource(R.string.login_pairing_hotspot_guidance)
-        LoginPairingUiState.APPROVED ->
+        LoginPairingUiState.APPROVED -> {
+          val contractNote = stringResource(R.string.login_credential_contract_note)
           buildString {
-            append(uiState.pairingMessage ?: approvedBadgeFallback)
+            append(uiState.pairingMessage ?: stringResource(R.string.login_pairing_approved_verified_badge))
             append("\n")
-            append(credentialContractNote)
+            append(contractNote)
           }
+        }
         LoginPairingUiState.PENDING_APPROVAL ->
           uiState.pairingMessage ?: "Waiting for Owner approval on the Owner phone."
         else -> uiState.pairingErrorMessage ?: uiState.pairingMessage.orEmpty()

@@ -58,17 +58,18 @@ import com.example.data.backup.BackupHistoryEntry
 import com.example.data.backup.BackupRestoreResult
 import com.example.data.backup.BackupRotationManager
 import com.example.data.backup.BackupVerifyResult
+import com.example.data.backup.ExportedFinancialConfig
 import com.example.data.backup.FullBackupArchiveV3
 import com.example.data.backup.PortableBackupManager
 import com.example.data.diagnostics.SystemHealthDiagnosticsProvider
 import com.example.data.diagnostics.SystemHealthSnapshot
-import com.example.data.local.DailyRollupRebuilder
 import com.example.data.local.DatabaseMaintenanceManager
 import com.example.data.local.KurtJamboDatabase
 import com.example.data.local.SecurityAuditLogger
 import com.example.data.qr.KjQrOrderingDatabase
 import com.example.data.security.FinancialConfigStorage
 import java.io.File
+import java.util.UUID
 import com.example.ui.components.KJConfirmationDialog
 import com.example.ui.components.KJInfoCard
 import com.example.ui.components.KJPrimaryButton
@@ -114,12 +115,12 @@ fun SystemHealthAndBackupScreen(
   productImagesDir: File? = null,
   backupStagingDir: File? = null,
   financialConfigStorage: FinancialConfigStorage? = null,
-  dailyRollupRebuilder: DailyRollupRebuilder? = null,
   auditLogger: SecurityAuditLogger? = null,
   actorStaffId: String = "CASHIER",
-  actorStaffName: String = "Cashier",
   actorRole: String = "CASHIER",
+  actorName: String = "Cashier",
 ) {
+  val useV3Archive = mainDbFile != null && qrDbFile != null && productImagesDir != null && backupStagingDir != null
   BackHandler(onBack = onBack)
 
   val context = LocalContext.current
@@ -247,116 +248,112 @@ fun SystemHealthAndBackupScreen(
         val uri = pendingUri
         val passChars = passphraseText.toCharArray()
         clearDialog()
-        if (uri != null && (backupManager != null || (mainDbFile != null && qrDbFile != null && productImagesDir != null && backupStagingDir != null))) {
+        if (uri != null && (useV3Archive || backupManager != null)) {
           scope.launch {
             isBusy = true
-            progressPercent = 10
-            progressStage = "Verifying & restoring backup archive…"
+            progressPercent = 5
+            progressStage = if (useV3Archive) "Opening v3 full backup archive…" else "Opening backup file…"
             val result = try {
-              val useV3 = mainDbFile != null && qrDbFile != null && productImagesDir != null && backupStagingDir != null
-              val v3Attempt = if (useV3) {
-                val s = withContext(Dispatchers.IO) { context.contentResolver.openInputStream(uri) }
-                if (s == null) {
+              if (useV3Archive && mainDbFile != null && qrDbFile != null && productImagesDir != null && backupStagingDir != null) {
+                val v3Stream = withContext(Dispatchers.IO) { context.contentResolver.openInputStream(uri) }
+                val v3Res = if (v3Stream == null) {
                   BackupRestoreResult.Failed("Unable to open selected backup file.", true)
                 } else {
-                  s.use { input ->
+                  v3Stream.use { input ->
                     FullBackupArchiveV3.restoreEncryptedV3(
                       inputStream = input,
-                      passphrase = passChars.copyOf(),
-                      stagingDir = backupStagingDir!!,
-                      mainDbFile = mainDbFile!!,
-                      qrDbFile = qrDbFile!!,
-                      productImagesDir = productImagesDir!!,
+                      passphrase = passChars,
+                      stagingDir = backupStagingDir,
+                      mainDbFile = mainDbFile,
+                      qrDbFile = qrDbFile,
+                      productImagesDir = productImagesDir,
                       expectedBusinessId = businessId,
                       closeMainDb = { KurtJamboDatabase.closeAndResetInstanceForRestore() },
-                      reopenMainDb = {
-                        KurtJamboDatabase.getInstance(context.applicationContext).openHelper.writableDatabase
-                      },
+                      reopenMainDb = { KurtJamboDatabase.getInstance(context.applicationContext).openHelper.writableDatabase },
                       closeQrDb = { KjQrOrderingDatabase.closeAndResetInstanceForRestore() },
-                      reopenQrDb = {
-                        KjQrOrderingDatabase.getInstance(context.applicationContext).openHelper.writableDatabase
-                      },
-                      onFinancialConfigRestored = { cfg ->
-                        financialConfigStorage?.save(cfg)
-                      },
+                      reopenQrDb = { KjQrOrderingDatabase.getInstance(context.applicationContext).openHelper.writableDatabase },
+                      onFinancialConfigRestored = { cfg -> financialConfigStorage?.save(cfg) },
                     )
                   }
                 }
-              } else null
-
-              val fallbackNeeded = v3Attempt is BackupRestoreResult.Failed &&
-                (v3Attempt.userMessage.contains("Not a v3", ignoreCase = true) ||
-                  v3Attempt.userMessage.contains("Expected v3", ignoreCase = true)) &&
-                backupManager != null
-
-              if (v3Attempt != null && !fallbackNeeded) {
-                v3Attempt
-              } else {
-                val stream = withContext(Dispatchers.IO) {
-                  context.contentResolver.openInputStream(uri)
+                if (v3Res is BackupRestoreResult.Failed && v3Res.userMessage.contains("Not a v3 multi-artifact archive", ignoreCase = true) && backupManager != null) {
+                  val fallbackStream = withContext(Dispatchers.IO) { context.contentResolver.openInputStream(uri) }
+                  if (fallbackStream == null) {
+                    v3Res
+                  } else {
+                    fallbackStream.use { input ->
+                      backupManager.restoreBackup(
+                        inputStream = input,
+                        passphrase = passChars,
+                        closeLiveDatabase = { KurtJamboDatabase.closeAndResetInstanceForRestore() },
+                        reopenAndVerifyDatabase = { KurtJamboDatabase.getInstance(context.applicationContext).openHelper.writableDatabase },
+                        liveWritableDatabaseProvider = { KurtJamboDatabase.getInstance(context.applicationContext).openHelper.writableDatabase },
+                        onProgress = { pct, stage -> postProgress(pct, stage) },
+                      )
+                    }
+                  }
+                } else {
+                  v3Res
                 }
+              } else if (backupManager != null) {
+                val stream = withContext(Dispatchers.IO) { context.contentResolver.openInputStream(uri) }
                 if (stream == null) {
                   BackupRestoreResult.Failed("Unable to open selected backup file.", true)
                 } else {
                   stream.use { input ->
-                    backupManager!!.restoreBackup(
+                    backupManager.restoreBackup(
                       inputStream = input,
                       passphrase = passChars,
                       closeLiveDatabase = { KurtJamboDatabase.closeAndResetInstanceForRestore() },
-                      reopenAndVerifyDatabase = {
-                        KurtJamboDatabase.getInstance(context.applicationContext).openHelper.writableDatabase
-                      },
-                      liveWritableDatabaseProvider = {
-                        KurtJamboDatabase.getInstance(context.applicationContext).openHelper.writableDatabase
-                      },
-                      onProgress = { pct, stage ->
-                        postProgress(pct, stage)
-                      },
+                      reopenAndVerifyDatabase = { KurtJamboDatabase.getInstance(context.applicationContext).openHelper.writableDatabase },
+                      liveWritableDatabaseProvider = { KurtJamboDatabase.getInstance(context.applicationContext).openHelper.writableDatabase },
+                      onProgress = { pct, stage -> postProgress(pct, stage) },
                     )
                   }
                 }
+              } else {
+                BackupRestoreResult.Failed("Backup manager is not configured.", true)
               }
             } finally {
               passChars.fill('\u0000')
             }
-            if (!businessId.isNullOrBlank()) {
-              runCatching {
-                auditLogger?.record(
-                  businessId = businessId,
-                  actorStaffId = actorStaffId,
-                  actorRole = actorRole,
-                  actorName = actorStaffName,
-                  deviceId = "CASHIER-POS",
-                  actionType = "BACKUP_RESTORE",
-                  outcome = if (result is BackupRestoreResult.Success) "SUCCESS" else "FAILED",
-                  sourceEntityType = "BACKUP",
-                  details = if (result is BackupRestoreResult.Success) "Restored v${result.manifest.formatVersion} archive" else (result as BackupRestoreResult.Failed).userMessage.take(120),
-                )
-              }
-            }
             isBusy = false
             when (result) {
               is BackupRestoreResult.Success -> {
-                statusMessage = "Database restored and verified. Re-pair with Owner if using a different device."
+                auditLogger?.record(
+                  businessId = result.manifest.businessId ?: businessId.orEmpty(),
+                  actorStaffId = actorStaffId,
+                  actorRole = actorRole,
+                  actorName = actorName,
+                  deviceId = "LOCAL",
+                  actionType = "BACKUP_RESTORE",
+                  outcome = "SUCCESS",
+                  sourceEntityType = "BACKUP_V${result.manifest.formatVersion}",
+                  details = "Restored archive format v${result.manifest.formatVersion} (schema v${result.manifest.dbSchemaVersion})",
+                )
+                statusMessage = "Full backup restored and verified (v${result.manifest.formatVersion}). Re-pair with Owner if using a different device."
                 isStatusError = false
                 onDatabaseRestored()
                 refreshHealth()
               }
               is BackupRestoreResult.Failed -> {
+                auditLogger?.record(
+                  businessId = businessId.orEmpty(),
+                  actorStaffId = actorStaffId,
+                  actorRole = actorRole,
+                  actorName = actorName,
+                  deviceId = "LOCAL",
+                  actionType = "BACKUP_RESTORE",
+                  outcome = "DENIED",
+                  sourceEntityType = "BACKUP",
+                  details = result.userMessage.take(200),
+                )
                 statusMessage = result.userMessage
                 isStatusError = true
                 when {
-                  result.recoveryRequired || !result.originalDatabasePreserved -> {
-                    // Do NOT reopen or refresh health against an unrecovered/broken database.
-                  }
-                  result.liveDatabaseClosed -> {
-                    // Live Room instance was closed before rollback succeeded — recreate activity
-                    // so all repositories/DAOs bind cleanly to the reopened rolled-back database.
-                    onDatabaseRestored()
-                  }
-                  else -> {
-                    refreshHealth()
-                  }
+                  result.recoveryRequired || !result.originalDatabasePreserved -> Unit
+                  result.liveDatabaseClosed -> onDatabaseRestored()
+                  else -> refreshHealth()
                 }
               }
             }
@@ -455,79 +452,89 @@ fun SystemHealthAndBackupScreen(
                   }
                   val passChars = passphraseText.toCharArray()
                   clearDialog()
-                  if (backupManager != null || (mainDbFile != null && backupStagingDir != null)) {
+                  if (useV3Archive || backupManager != null) {
                     scope.launch {
                       isBusy = true
                       progressPercent = 10
-                      progressStage = "Creating full v3 encrypted backup…"
+                      progressStage = if (useV3Archive) "Creating full v3 encrypted archive (POS + QR + images)…" else "Starting encrypted backup…"
                       val res = try {
                         val out = withContext(Dispatchers.IO) {
                           context.contentResolver.openOutputStream(uri)
                         }
                         if (out == null) {
                           BackupExportResult.Failed("Unable to open selected backup destination.")
-                        } else {
-                          out.use { stream ->
-                            if (mainDbFile != null && backupStagingDir != null) {
-                              FullBackupArchiveV3.exportEncryptedV3(
-                                outputStream = stream,
-                                passphrase = passChars,
-                                businessId = businessId,
-                                mainDbFile = mainDbFile,
-                                qrDbFile = qrDbFile,
-                                productImagesDir = productImagesDir,
-                                stagingDir = backupStagingDir,
-                                mainDbProvider = {
-                                  KurtJamboDatabase.getInstance(context.applicationContext).openHelper.writableDatabase
-                                },
-                                qrDbProvider = {
-                                  KjQrOrderingDatabase.getInstance(context.applicationContext).openHelper.writableDatabase
-                                },
-                                exportedFinancialConfig = businessId?.let { biz ->
-                                  financialConfigStorage?.load(biz)?.let { cfg ->
-                                    com.example.data.backup.ExportedFinancialConfig.fromDomain(cfg)
-                                  }
-                                },
-                              )
-                            } else {
-                              backupManager!!.exportBackup(
-                                outputStream = stream,
-                                passphrase = passChars,
-                                businessId = businessId,
-                                locationLabel = "External SAF Backup",
-                                isExternalSaf = true,
-                                writableDatabaseProvider = {
-                                  KurtJamboDatabase.getInstance(context.applicationContext).openHelper.writableDatabase
-                                },
-                                onProgress = { pct, stage ->
-                                  postProgress(pct, stage)
-                                },
-                              )
-                            }
+                        } else if (useV3Archive && mainDbFile != null && qrDbFile != null && productImagesDir != null && backupStagingDir != null) {
+                          val exportedFin = businessId?.takeIf { it.isNotBlank() }?.let { biz ->
+                            financialConfigStorage?.load(biz)?.let { ExportedFinancialConfig.fromDomain(it) }
                           }
+                          out.use { stream ->
+                            FullBackupArchiveV3.exportEncryptedV3(
+                              outputStream = stream,
+                              passphrase = passChars,
+                              businessId = businessId,
+                              mainDbFile = mainDbFile,
+                              qrDbFile = qrDbFile,
+                              productImagesDir = productImagesDir,
+                              stagingDir = backupStagingDir,
+                              mainDbProvider = { KurtJamboDatabase.getInstance(context.applicationContext).openHelper.writableDatabase },
+                              qrDbProvider = { KjQrOrderingDatabase.getInstance(context.applicationContext).openHelper.writableDatabase },
+                              exportedFinancialConfig = exportedFin,
+                            )
+                          }
+                        } else if (backupManager != null) {
+                          out.use { stream ->
+                            backupManager.exportBackup(
+                              outputStream = stream,
+                              passphrase = passChars,
+                              businessId = businessId,
+                              locationLabel = "External SAF Backup",
+                              isExternalSaf = true,
+                              writableDatabaseProvider = {
+                                KurtJamboDatabase.getInstance(context.applicationContext).openHelper.writableDatabase
+                              },
+                              onProgress = { pct, stage -> postProgress(pct, stage) },
+                            )
+                          }
+                        } else {
+                          BackupExportResult.Failed("Backup manager is not configured.")
                         }
                       } finally {
                         passChars.fill('\u0000')
                       }
-                      if (!businessId.isNullOrBlank()) {
-                        runCatching {
-                          auditLogger?.record(
-                            businessId = businessId,
-                            actorStaffId = actorStaffId,
-                            actorRole = actorRole,
-                            actorName = actorStaffName,
-                            deviceId = "CASHIER-POS",
-                            actionType = "BACKUP_EXPORT",
-                            outcome = if (res is BackupExportResult.Success) "SUCCESS" else "FAILED",
-                            sourceEntityType = "BACKUP",
-                            details = if (res is BackupExportResult.Success) "Exported v${res.manifest.formatVersion} (${res.totalEncryptedBytes} bytes)" else (res as BackupExportResult.Failed).userMessage.take(120),
-                          )
-                        }
-                      }
                       isBusy = false
                       when (res) {
                         is BackupExportResult.Success -> {
-                          statusMessage = "Encrypted backup saved (${formatBytes(res.totalEncryptedBytes)})."
+                          if (res.manifest.formatVersion == 3) {
+                            backupRotationManager?.recordBackup(
+                              BackupHistoryEntry(
+                                backupId = "v3_${UUID.randomUUID()}",
+                                createdAtEpochMs = res.manifest.createdAtEpochMs,
+                                fileSizeBytes = res.totalEncryptedBytes,
+                                dbSchemaVersion = res.manifest.dbSchemaVersion,
+                                businessId = res.manifest.businessId,
+                                locationLabel = "Full V3 Archive (POS+QR+Images)",
+                                isExternalSaf = true,
+                                verified = true,
+                              ),
+                            )
+                          }
+                          auditLogger?.record(
+                            businessId = businessId.orEmpty(),
+                            actorStaffId = actorStaffId,
+                            actorRole = actorRole,
+                            actorName = actorName,
+                            deviceId = "LOCAL",
+                            actionType = "BACKUP_EXPORT",
+                            outcome = "SUCCESS",
+                            sourceEntityType = "BACKUP_V${res.manifest.formatVersion}",
+                            details = "Exported ${res.totalEncryptedBytes} bytes (schema v${res.manifest.dbSchemaVersion})",
+                          )
+                          val label = if (res.manifest.formatVersion == 3) {
+                            "Full v3 backup (POS + QR + images)"
+                          } else {
+                            "Encrypted backup"
+                          }
+                          statusMessage = "$label saved (${formatBytes(res.totalEncryptedBytes)})."
                           isStatusError = false
                           refreshHealth()
                         }
@@ -548,73 +555,56 @@ fun SystemHealthAndBackupScreen(
                   }
                   val passChars = passphraseText.toCharArray()
                   clearDialog()
-                  if (backupManager != null || backupStagingDir != null) {
+                  if (useV3Archive || backupManager != null) {
                     scope.launch {
                       isBusy = true
-                      progressPercent = 15
-                      progressStage = "Verifying backup archive…"
+                      progressPercent = 10
+                      progressStage = "Verifying backup integrity…"
                       val res = try {
-                        val v3Verify = if (backupStagingDir != null) {
+                        if (useV3Archive && backupStagingDir != null) {
                           val input = withContext(Dispatchers.IO) { context.contentResolver.openInputStream(uri) }
-                          if (input == null) {
+                          val v3Res = if (input == null) {
                             BackupVerifyResult.Invalid("Unable to open selected backup file.")
                           } else {
                             input.use { stream ->
                               FullBackupArchiveV3.verifyEncryptedV3(
                                 inputStream = stream,
-                                passphrase = passChars.copyOf(),
+                                passphrase = passChars,
                                 stagingDir = backupStagingDir,
                                 expectedBusinessId = businessId,
                               )
                             }
                           }
-                        } else null
-                        val fallbackNeeded = v3Verify is BackupVerifyResult.Invalid &&
-                          v3Verify.userMessage.contains("Expected v3", ignoreCase = true) &&
-                          backupManager != null
-                        if (v3Verify != null && !fallbackNeeded) {
-                          v3Verify
-                        } else {
-                          val input = withContext(Dispatchers.IO) {
-                            context.contentResolver.openInputStream(uri)
+                          if (v3Res is BackupVerifyResult.Invalid && v3Res.userMessage.contains("Expected v3 multi-artifact archive", ignoreCase = true) && backupManager != null) {
+                            val fallback = withContext(Dispatchers.IO) { context.contentResolver.openInputStream(uri) }
+                            if (fallback == null) v3Res else fallback.use { s ->
+                              backupManager.verifyBackup(s, passChars) { pct, stage -> postProgress(pct, stage) }
+                            }
+                          } else {
+                            v3Res
                           }
+                        } else if (backupManager != null) {
+                          val input = withContext(Dispatchers.IO) { context.contentResolver.openInputStream(uri) }
                           if (input == null) {
                             BackupVerifyResult.Invalid("Unable to open selected backup file.")
                           } else {
                             input.use { stream ->
-                              backupManager!!.verifyBackup(
-                                inputStream = stream,
-                                passphrase = passChars,
-                                onProgress = { pct, stage ->
-                                  postProgress(pct, stage)
-                                },
-                              )
+                              backupManager.verifyBackup(stream, passChars) { pct, stage -> postProgress(pct, stage) }
                             }
                           }
+                        } else {
+                          BackupVerifyResult.Invalid("Backup manager is not configured.")
                         }
                       } finally {
                         passChars.fill('\u0000')
-                      }
-                      if (!businessId.isNullOrBlank()) {
-                        runCatching {
-                          auditLogger?.record(
-                            businessId = businessId,
-                            actorStaffId = actorStaffId,
-                            actorRole = actorRole,
-                            actorName = actorStaffName,
-                            deviceId = "CASHIER-POS",
-                            actionType = "BACKUP_VERIFY",
-                            outcome = if (res is BackupVerifyResult.Valid) "SUCCESS" else "DENIED",
-                            sourceEntityType = "BACKUP",
-                            details = if (res is BackupVerifyResult.Valid) "Verified v${res.manifest.formatVersion}" else (res as BackupVerifyResult.Invalid).userMessage.take(120),
-                          )
-                        }
                       }
                       isBusy = false
                       when (res) {
                         is BackupVerifyResult.Valid -> {
                           val salesCount = res.tableRowCounts["sales"] ?: 0L
-                          statusMessage = "Backup verified OK (schema v${res.manifest.dbSchemaVersion}, $salesCount sales)."
+                          val qrOrders = res.tableRowCounts["qr.qr_customer_orders"]
+                          val extra = if (qrOrders != null) ", $qrOrders QR orders" else ""
+                          statusMessage = "Backup v${res.manifest.formatVersion} verified OK (schema v${res.manifest.dbSchemaVersion}, $salesCount sales$extra)."
                           isStatusError = false
                         }
                         is BackupVerifyResult.Invalid -> {
@@ -796,32 +786,6 @@ fun SystemHealthAndBackupScreen(
             leadingIcon = Icons.Rounded.Build,
             modifier = Modifier.testTag("run_maintenance_button"),
           )
-          if (dailyRollupRebuilder != null && !businessId.isNullOrBlank()) {
-            Spacer(modifier = Modifier.height(KJSpacing.Sm))
-            KJSecondaryButton(
-              text = "Rebuild Daily Sales Rollups",
-              onClick = {
-                scope.launch {
-                  isBusy = true
-                  progressPercent = 50
-                  progressStage = "Rebuilding Ethiopia business-day rollups…"
-                  val res = runCatching { dailyRollupRebuilder.rebuildForBusiness(businessId) }
-                  isBusy = false
-                  res.onSuccess { count ->
-                    statusMessage = "Rebuilt $count daily rollup buckets (Africa/Addis_Ababa UTC+3)."
-                    isStatusError = false
-                    refreshHealth()
-                  }.onFailure { err ->
-                    statusMessage = err.message ?: "Rollup rebuild failed."
-                    isStatusError = true
-                  }
-                }
-              },
-              enabled = !isBusy,
-              leadingIcon = Icons.Rounded.Restore,
-              modifier = Modifier.testTag("rebuild_rollups_button"),
-            )
-          }
         }
 
         // Encrypted Backup & Restore Card
@@ -841,17 +805,21 @@ fun SystemHealthAndBackupScreen(
           }
           Spacer(modifier = Modifier.height(KJSpacing.Xs))
           Text(
-            text = "Backups are encrypted with your passphrase (PBKDF2-HMAC-SHA256 + AES-256-GCM) and saved via Android file picker without cloud access.",
+            text = if (useV3Archive) {
+              "Full v3 backups encrypt BOTH databases (POS + QR/CMS), customers, and product images with PBKDF2-HMAC-SHA256 + AES-256-GCM. Keys, PINs, and Owner tokens are excluded."
+            } else {
+              "Backups are encrypted with your passphrase (PBKDF2-HMAC-SHA256 + AES-256-GCM) and saved via Android file picker without cloud access."
+            },
             style = KJTextStyles.Metadata,
           )
           Spacer(modifier = Modifier.height(KJSpacing.Md))
           KJPrimaryButton(
-            text = "Create Encrypted Backup",
+            text = if (useV3Archive) "Create Full V3 Backup" else "Create Encrypted Backup",
             onClick = {
               val stamp = SimpleDateFormat("yyyyMMdd_HHmm", Locale.US).format(Date())
-              exportBackupLauncher.launch("kj_cashier_backup_$stamp.kjbak")
+              exportBackupLauncher.launch("kj_cashier_v3_backup_$stamp.kjbak")
             },
-            enabled = !isBusy && backupManager != null,
+            enabled = !isBusy && (useV3Archive || backupManager != null),
             leadingIcon = Icons.Rounded.Backup,
             modifier = Modifier.testTag("create_backup_button"),
           )
@@ -859,7 +827,7 @@ fun SystemHealthAndBackupScreen(
           KJSecondaryButton(
             text = "Verify Backup File",
             onClick = { verifyBackupLauncher.launch(arrayOf("*/*")) },
-            enabled = !isBusy && backupManager != null,
+            enabled = !isBusy && (useV3Archive || backupManager != null),
             leadingIcon = Icons.Rounded.VerifiedUser,
             modifier = Modifier.testTag("verify_backup_button"),
           )
@@ -867,7 +835,7 @@ fun SystemHealthAndBackupScreen(
           KJSecondaryButton(
             text = "Restore from Backup",
             onClick = { restoreBackupLauncher.launch(arrayOf("*/*")) },
-            enabled = !isBusy && backupManager != null,
+            enabled = !isBusy && (useV3Archive || backupManager != null),
             leadingIcon = Icons.Rounded.Restore,
             modifier = Modifier.testTag("restore_backup_button"),
           )

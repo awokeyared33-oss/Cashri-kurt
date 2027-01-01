@@ -252,6 +252,29 @@ interface QrOrderingDao {
   @Query(
     """
     SELECT * FROM qr_customer_orders
+    WHERE businessId = :businessId
+      AND paymentStatus = 'PAID'
+      AND inventoryDeducted = 0
+      AND linkedSaleId IS NOT NULL
+      AND (
+        :beforeCreatedAtEpochMs IS NULL
+        OR createdAtEpochMs < :beforeCreatedAtEpochMs
+        OR (createdAtEpochMs = :beforeCreatedAtEpochMs AND orderId < :beforeOrderId)
+      )
+    ORDER BY createdAtEpochMs DESC, orderId DESC
+    LIMIT :limit
+    """,
+  )
+  suspend fun getPaidOrdersPendingInventoryKeyset(
+    businessId: String,
+    beforeCreatedAtEpochMs: Long? = null,
+    beforeOrderId: String = "",
+    limit: Int = 500,
+  ): List<QrCustomerOrderEntity>
+
+  @Query(
+    """
+    SELECT * FROM qr_customer_orders
     WHERE businessId = :businessId AND orderId = :orderId
     LIMIT 1
     """,

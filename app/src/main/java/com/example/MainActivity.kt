@@ -258,6 +258,7 @@ class MainActivity : ComponentActivity() {
       menuCmsStore = menuCmsStore,
       inventoryMovementDao = database.inventoryMovementDao(),
       auditLogger = securityAuditLogger,
+      database = database,
     )
     qrOrderingRepositoryRef = qrOrderingRepository
     val waiterRemoteClient = WaiterRemoteClient()

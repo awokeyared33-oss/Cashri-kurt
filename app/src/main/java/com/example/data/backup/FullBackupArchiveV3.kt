@@ -124,11 +124,11 @@ object FullBackupArchiveV3 {
           deleteSidecars(qrDbFile)
           runCatching { qrDbFile.delete() }
         }
-        if (phase == PHASE_IMAGES_SWAPPED) {
-          if (hadImages) {
-            if (imagesRollback == null || !imagesRollback.isDirectory) return false
+        if (phase in setOf(PHASE_QR_SWAPPED, PHASE_IMAGES_SWAPPED)) {
+          if (hadImages && imagesRollback != null && imagesRollback.isDirectory) {
             replaceDirectoryContents(imagesRollback, productImagesDir)
-          } else {
+          } else if (phase == PHASE_IMAGES_SWAPPED) {
+            if (hadImages) return false
             runCatching { productImagesDir.deleteRecursively() }
           }
         }
@@ -603,6 +603,11 @@ object FullBackupArchiveV3 {
       }
       qrSha = expectedQrSha
       val info = inspectGenericSqlite(qrExtracted)
+      verifySqliteBusinessOwnership(
+        qrExtracted,
+        metaBiz,
+        tables = listOf("qr_dining_tables", "qr_customer_orders", "local_staff_accounts", "customer_menu_config"),
+      )
       qrSchema = info.first
       qrCounts.putAll(info.second)
     }
@@ -633,6 +638,18 @@ object FullBackupArchiveV3 {
       }
     }
 
+    // Reject any unlisted file under product_images/ to prevent unverified asset injection.
+    val imagesDir = File(extractDir, "product_images")
+    if (imagesDir.exists() && imagesDir.isDirectory) {
+      val rootCanonical = imagesDir.canonicalPath + File.separator
+      imagesDir.walkTopDown().filter { it.isFile }.forEach { f ->
+        val rel = f.canonicalPath.removePrefix(rootCanonical).replace('\\', '/')
+        if (rel !in assetChecksums) {
+          throw BackupFormatException("Backup archive contains unlisted image asset: $rel")
+        }
+      }
+    }
+
     return FullBackupV3Metadata(
       businessId = metaBiz,
       mainDbSchemaVersion = mainSchema,
@@ -646,14 +663,18 @@ object FullBackupArchiveV3 {
     )
   }
 
-  private fun verifySqliteBusinessOwnership(dbFile: File, expectedBusinessId: String) {
+  private fun verifySqliteBusinessOwnership(
+    dbFile: File,
+    expectedBusinessId: String,
+    tables: List<String> = listOf("sales", "products", "customers"),
+  ) {
     val db = SQLiteDatabase.openDatabase(
       dbFile.absolutePath,
       null,
       SQLiteDatabase.OPEN_READONLY or SQLiteDatabase.NO_LOCALIZED_COLLATORS,
     )
     try {
-      for (table in listOf("sales", "products", "customers")) {
+      for (table in tables) {
         val exists = db.rawQuery(
           "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",
           arrayOf(table),

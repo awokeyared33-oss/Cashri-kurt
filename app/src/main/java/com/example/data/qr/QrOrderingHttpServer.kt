@@ -1044,7 +1044,8 @@ class QrOrderingHttpServer(
   private fun readHttpRequest(input: BufferedInputStream): ParsedHttpRequest? {
     val requestLine = readAsciiLine(input, MAX_HEADER_LINE_BYTES) ?: return null
     val parts = requestLine.trim().split(' ')
-    if (parts.size < 2) return null
+    if (parts.size < 2 || parts.size > 3) return null
+    if (parts.size == 3 && parts[2] != "HTTP/1.1" && parts[2] != "HTTP/1.0") return null
     val method = parts[0].uppercase(Locale.ROOT)
     val rawTarget = parts[1]
     val qIdx = rawTarget.indexOf('?')
@@ -1068,6 +1069,10 @@ class QrOrderingHttpServer(
       if (colon > 0) {
         val k = line.substring(0, colon).trim().lowercase(Locale.ROOT)
         val v = line.substring(colon + 1).trim()
+        if (k == "transfer-encoding") {
+          // Reject chunked/transfer-encoded bodies fail-closed (request-smuggling guard).
+          return null
+        }
         if (k == "content-length") {
           // Reject duplicate or malformed Content-Length headers fail-closed (smuggling guard).
           if (contentLengthSeen) return null

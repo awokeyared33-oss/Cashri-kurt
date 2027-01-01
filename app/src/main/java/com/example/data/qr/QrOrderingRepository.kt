@@ -1,9 +1,11 @@
 package com.example.data.qr
 
+import androidx.room.withTransaction
 import com.example.data.local.CatalogDao
 import com.example.data.local.InventoryMovementDao
 import com.example.data.local.InventoryMovementEntity
 import com.example.data.local.InventoryMovementType
+import com.example.data.local.KurtJamboDatabase
 import com.example.data.local.SaleDao
 import com.example.data.local.SecurityAuditLogger
 import com.example.data.payment.SaleFinalizerRepository
@@ -116,8 +118,16 @@ class QrOrderingRepository(
   private val menuCmsStore: QrMenuCmsStore? = null,
   private val inventoryMovementDao: InventoryMovementDao? = null,
   private val auditLogger: SecurityAuditLogger? = null,
+  private val database: KurtJamboDatabase? = null,
 ) {
   private val settlementMutex = Mutex()
+
+  private class DuplicateInventoryMovementRollback : RuntimeException()
+
+  private data class InventoryDeductionResult(
+    val allSatisfied: Boolean,
+    val deductedNow: Boolean,
+  )
 
   // --- Reactive Observers ---
 
@@ -1618,12 +1628,30 @@ class QrOrderingRepository(
         val receipt = saleFinalizer.getReceiptForSale(cleanBiz, existing.linkedSaleId)
         if (sale != null && receipt != null) {
           val items = qrDao.getOrderItems(cleanBiz, existing.orderId)
+          var deductedOnRetry = false
+          if (!existing.inventoryDeducted) {
+            val invRes = deductOrderInventoryExactOnce(
+              cleanBiz = cleanBiz,
+              orderId = existing.orderId,
+              orderItems = items,
+              saleLocalReference = sale.localReference,
+              staffId = cashier.cashierId,
+              staffName = cashier.displayName,
+              actorRole = StaffRole.CASHIER.wireName,
+              deviceId = deviceId,
+              notePrefix = "STOCK SHORTAGE on settlement",
+              reasonLabel = "settlement",
+              now = clockMs(),
+            )
+            deductedOnRetry = invRes.deductedNow
+          }
+          val reloaded = qrDao.getOrder(cleanBiz, existing.orderId) ?: existing
           return@withContext QrRepoResult.Success(
             QrSettlementResult(
-              order = existing.toDomain(items),
+              order = reloaded.toDomain(items),
               saleResult = SaleFinalizationResult.Success(sale, receipt, wasDuplicate = true),
               wasAlreadySettled = true,
-              inventoryDeductedNow = false,
+              inventoryDeductedNow = deductedOnRetry,
             ),
           )
         }
@@ -1735,87 +1763,23 @@ class QrOrderingRepository(
         )
       }
 
-      // Cross-database settlement between kj_qr_ordering.db and kurt_jambo_cashier.db is durable
-      // and idempotent (not single-SQLite-atomic). Never mark inventoryDeducted = 1 before every
-      // tracked item decrement succeeds; each item uses a deterministic ledger idempotency key so
-      // retries after restocking never double-decrement an already-decremented line.
       val latestOrderBeforeInv = qrDao.getOrder(cleanBiz, existing.orderId) ?: existing
-      var deductedNow = false
-      if (!latestOrderBeforeInv.inventoryDeducted) {
-        val shortageProducts = ArrayList<String>()
-        var anyTrackedDecremented = false
-        for (item in orderItems) {
-          val lineKey = "qro-inv:$cleanBiz:${existing.orderId}:${item.itemId}"
-          val existingMovement = inventoryMovementDao?.findByIdempotencyKey(cleanBiz, lineKey)
-          if (existingMovement != null) {
-            continue
-          }
-          val prod = catalogDao.getProductById(cleanBiz, item.productId) ?: continue
-          if (prod.trackStock) {
-            val beforeQty = (prod.stockQuantity ?: 0).coerceAtLeast(0)
-            val rows = catalogDao.decrementStockIfTracked(cleanBiz, item.productId, item.quantity, now)
-            if (rows == 1) {
-              anyTrackedDecremented = true
-              val afterQty = (beforeQty - item.quantity).coerceAtLeast(0)
-              inventoryMovementDao?.insertIgnore(
-                InventoryMovementEntity(
-                  movementId = "mov_${UUID.randomUUID()}",
-                  businessId = cleanBiz,
-                  productId = item.productId,
-                  movementType = InventoryMovementType.QR_ORDER_SETTLEMENT,
-                  quantityDelta = -item.quantity,
-                  quantityBefore = beforeQty,
-                  quantityAfter = afterQty,
-                  unitLabel = if (item.isWeightBased) "kg" else "unit",
-                  sourceTransactionType = "QR_ORDER",
-                  sourceTransactionId = existing.orderId,
-                  staffId = cashier.cashierId,
-                  staffName = cashier.displayName,
-                  reason = "QR order ${existing.orderId} settlement (${success.sale.localReference})",
-                  idempotencyKey = lineKey,
-                  createdAtEpochMs = now,
-                ),
-              )
-            } else {
-              shortageProducts.add("${item.productNameSnapshot} (req=${item.quantity}, avail=${prod.stockQuantity})")
-            }
-          }
-        }
-        if (shortageProducts.isNotEmpty()) {
-          val shortageNote = "STOCK SHORTAGE on settlement: ${shortageProducts.joinToString(", ").take(120)}"
-          qrDao.insertAuditEvent(
-            QrOrderAuditEventEntity(
-              eventId = "evt_${UUID.randomUUID().toString().replace("-", "").take(14)}",
-              orderId = existing.orderId,
-              businessId = cleanBiz,
-              fromStatus = QrOrderStatus.COMPLETED.name,
-              toStatus = QrOrderStatus.COMPLETED.name,
-              actorRole = "SYSTEM",
-              actorStaffId = "INVENTORY",
-              actorName = "Inventory Guard",
-              deviceId = deviceId,
-              note = shortageNote,
-              createdAtEpochMs = now,
-            ),
-          )
-          runCatching {
-            auditLogger?.record(
-              businessId = cleanBiz,
-              actorStaffId = cashier.cashierId,
-              actorRole = StaffRole.CASHIER.wireName,
-              actorName = cashier.displayName,
-              deviceId = deviceId,
-              actionType = "QR_INVENTORY_SHORTAGE",
-              outcome = "DENIED",
-              sourceEntityType = "QR_ORDER",
-              sourceEntityId = existing.orderId,
-              details = shortageNote,
-            )
-          }
-        } else {
-          val claimed = qrDao.claimInventoryDeduction(cleanBiz, existing.orderId, now)
-          deductedNow = claimed == 1 || anyTrackedDecremented
-        }
+      val deductedNow = if (!latestOrderBeforeInv.inventoryDeducted) {
+        deductOrderInventoryExactOnce(
+          cleanBiz = cleanBiz,
+          orderId = existing.orderId,
+          orderItems = orderItems,
+          saleLocalReference = success.sale.localReference,
+          staffId = cashier.cashierId,
+          staffName = cashier.displayName,
+          actorRole = StaffRole.CASHIER.wireName,
+          deviceId = deviceId,
+          notePrefix = "STOCK SHORTAGE on settlement",
+          reasonLabel = "settlement",
+          now = now,
+        ).deductedNow
+      } else {
+        false
       }
 
       if (!success.wasDuplicate) {
@@ -1835,112 +1799,294 @@ class QrOrderingRepository(
   }
 
   /**
-   * Process-restart recovery helper: scans ALL unpaid active QR orders via keyset pagination
-   * (no 500-row blind spot!) and finishes linkage + exact-once stock deduction for any order
-   * whose POS SaleTransaction already committed before a crash.
+   * Executes exact-once inventory deduction for every line item in a committed QR settlement.
+   *
+   * When [database] is provided, each tracked line's stock decrement and `inventory_movements`
+   * ledger insert run inside a single `KurtJamboDatabase.withTransaction` guarded by the unique
+   * `(businessId, idempotencyKey)` index so concurrent repository instances or crash recoveries
+   * cannot double-decrement stock.
+   *
+   * Never sets `inventoryDeducted = 1` unless every tracked line either already has a durable
+   * ledger entry or succeeded atomically.
    */
-  suspend fun reconcilePendingSettlements(businessId: String): Int = withContext(ioDispatcher) {
-    val cleanBiz = businessId.trim()
-    var reconciled = 0
-    val now = clockMs()
-    var beforeTs: Long? = null
-    var beforeId = ""
-    while (true) {
-      val page = qrDao.getUnpaidActiveOrdersKeyset(
-        businessId = cleanBiz,
-        beforeCreatedAtEpochMs = beforeTs,
-        beforeOrderId = beforeId,
-        limit = 500,
-      )
-      if (page.isEmpty()) break
-      for (order in page) {
-        val sale = saleDao.findSaleByIdempotencyKey("qro-sale:$cleanBiz:${order.orderId}") ?: continue
-        val marked = qrDao.markOrderPaidAndCompleted(
-          businessId = cleanBiz,
-          orderId = order.orderId,
-          saleId = sale.saleId,
-          localReference = sale.localReference,
-          staffName = sale.cashierDisplayName,
-          deviceId = "RECOVERY",
-          updatedAtEpochMs = now,
-        )
-        if (!order.inventoryDeducted) {
-          val shortages = ArrayList<String>()
-          for (item in qrDao.getOrderItems(cleanBiz, order.orderId)) {
-            val lineKey = "qro-inv:$cleanBiz:${order.orderId}:${item.itemId}"
-            if (inventoryMovementDao?.findByIdempotencyKey(cleanBiz, lineKey) != null) continue
-            val prod = catalogDao.getProductById(cleanBiz, item.productId) ?: continue
-            if (prod.trackStock) {
-              val beforeQty = (prod.stockQuantity ?: 0).coerceAtLeast(0)
-              val rows = catalogDao.decrementStockIfTracked(cleanBiz, item.productId, item.quantity, now)
-              if (rows == 1) {
-                val afterQty = (beforeQty - item.quantity).coerceAtLeast(0)
-                inventoryMovementDao?.insertIgnore(
-                  InventoryMovementEntity(
-                    movementId = "mov_${UUID.randomUUID()}",
-                    businessId = cleanBiz,
-                    productId = item.productId,
-                    movementType = InventoryMovementType.QR_ORDER_SETTLEMENT,
-                    quantityDelta = -item.quantity,
-                    quantityBefore = beforeQty,
-                    quantityAfter = afterQty,
-                    unitLabel = if (item.isWeightBased) "kg" else "unit",
-                    sourceTransactionType = "QR_ORDER",
-                    sourceTransactionId = order.orderId,
-                    staffId = sale.cashierId,
-                    staffName = sale.cashierDisplayName,
-                    reason = "QR order ${order.orderId} recovery settlement (${sale.localReference})",
-                    idempotencyKey = lineKey,
-                    createdAtEpochMs = now,
-                  ),
-                )
-              } else {
-                shortages.add(item.productNameSnapshot)
+  private suspend fun deductOrderInventoryExactOnce(
+    cleanBiz: String,
+    orderId: String,
+    orderItems: List<QrCustomerOrderItemEntity>,
+    saleLocalReference: String,
+    staffId: String,
+    staffName: String,
+    actorRole: String,
+    deviceId: String,
+    notePrefix: String,
+    reasonLabel: String,
+    now: Long,
+  ): InventoryDeductionResult {
+    val shortageProducts = ArrayList<String>()
+    var anyTrackedDecremented = false
+    for (item in orderItems) {
+      val lineKey = "qro-inv:$cleanBiz:$orderId:${item.itemId}"
+      val shortageLabel = "${item.productNameSnapshot} (req=${item.quantity})"
+      val lineOutcome = if (database != null) {
+        try {
+          database.withTransaction {
+            if (inventoryMovementDao?.findByIdempotencyKey(cleanBiz, lineKey) != null) {
+              return@withTransaction 0 // already deducted
+            }
+            val prod = catalogDao.getProductById(cleanBiz, item.productId)
+              ?: return@withTransaction 0
+            if (!prod.trackStock) return@withTransaction 0
+            val beforeQty = (prod.stockQuantity ?: 0).coerceAtLeast(0)
+            val rows = catalogDao.decrementStockIfTracked(cleanBiz, item.productId, item.quantity, now)
+            if (rows != 1) {
+              return@withTransaction -1 // shortage
+            }
+            if (inventoryMovementDao != null) {
+              val afterQty = (beforeQty - item.quantity).coerceAtLeast(0)
+              val insertedId = inventoryMovementDao.insertIgnore(
+                InventoryMovementEntity(
+                  movementId = "mov_${UUID.randomUUID()}",
+                  businessId = cleanBiz,
+                  productId = item.productId,
+                  movementType = InventoryMovementType.QR_ORDER_SETTLEMENT,
+                  quantityDelta = -item.quantity,
+                  quantityBefore = beforeQty,
+                  quantityAfter = afterQty,
+                  unitLabel = if (item.isWeightBased) "kg" else "unit",
+                  sourceTransactionType = "QR_ORDER",
+                  sourceTransactionId = orderId,
+                  staffId = staffId,
+                  staffName = staffName,
+                  reason = "QR order $orderId $reasonLabel ($saleLocalReference)",
+                  idempotencyKey = lineKey,
+                  createdAtEpochMs = now,
+                ),
+              )
+              if (insertedId == -1L) {
+                throw DuplicateInventoryMovementRollback()
               }
             }
+            1 // decremented now
           }
-          if (shortages.isNotEmpty()) {
-            val shortageNote = "Recovery stock shortage: ${shortages.joinToString(", ").take(120)}"
+        } catch (_: DuplicateInventoryMovementRollback) {
+          0 // rolled back duplicate decrement; ledger entry already exists
+        }
+      } else {
+        if (inventoryMovementDao?.findByIdempotencyKey(cleanBiz, lineKey) != null) {
+          0
+        } else {
+          val prod = catalogDao.getProductById(cleanBiz, item.productId)
+          if (prod == null || !prod.trackStock) {
+            0
+          } else {
+            val beforeQty = (prod.stockQuantity ?: 0).coerceAtLeast(0)
+            val rows = catalogDao.decrementStockIfTracked(cleanBiz, item.productId, item.quantity, now)
+            if (rows == 1) {
+              val afterQty = (beforeQty - item.quantity).coerceAtLeast(0)
+              inventoryMovementDao?.insertIgnore(
+                InventoryMovementEntity(
+                  movementId = "mov_${UUID.randomUUID()}",
+                  businessId = cleanBiz,
+                  productId = item.productId,
+                  movementType = InventoryMovementType.QR_ORDER_SETTLEMENT,
+                  quantityDelta = -item.quantity,
+                  quantityBefore = beforeQty,
+                  quantityAfter = afterQty,
+                  unitLabel = if (item.isWeightBased) "kg" else "unit",
+                  sourceTransactionType = "QR_ORDER",
+                  sourceTransactionId = orderId,
+                  staffId = staffId,
+                  staffName = staffName,
+                  reason = "QR order $orderId $reasonLabel ($saleLocalReference)",
+                  idempotencyKey = lineKey,
+                  createdAtEpochMs = now,
+                ),
+              )
+              1
+            } else {
+              -1
+            }
+          }
+        }
+      }
+      when (lineOutcome) {
+        1 -> anyTrackedDecremented = true
+        -1 -> {
+          val latestAvail = runCatching { catalogDao.getProductById(cleanBiz, item.productId)?.stockQuantity }.getOrNull()
+          shortageProducts.add(
+            if (latestAvail != null) "${item.productNameSnapshot} (req=${item.quantity}, avail=$latestAvail)" else shortageLabel,
+          )
+        }
+      }
+    }
+
+    return if (shortageProducts.isNotEmpty()) {
+      val shortageNote = "$notePrefix: ${shortageProducts.joinToString(", ").take(120)}"
+      val latestAuditNote = runCatching {
+        qrDao.getAuditEvents(cleanBiz, orderId).lastOrNull()?.note
+      }.getOrNull()
+      if (latestAuditNote != shortageNote) {
+        qrDao.insertAuditEvent(
+          QrOrderAuditEventEntity(
+            eventId = "evt_${UUID.randomUUID().toString().replace("-", "").take(14)}",
+            orderId = orderId,
+            businessId = cleanBiz,
+            fromStatus = QrOrderStatus.COMPLETED.name,
+            toStatus = QrOrderStatus.COMPLETED.name,
+            actorRole = "SYSTEM",
+            actorStaffId = "INVENTORY",
+            actorName = if (deviceId == "RECOVERY") "Recovery Guard" else "Inventory Guard",
+            deviceId = deviceId,
+            note = shortageNote,
+            createdAtEpochMs = now,
+          ),
+        )
+        runCatching {
+          auditLogger?.record(
+            businessId = cleanBiz,
+            actorStaffId = staffId,
+            actorRole = actorRole,
+            actorName = staffName,
+            deviceId = deviceId,
+            actionType = "QR_INVENTORY_SHORTAGE",
+            outcome = "DENIED",
+            sourceEntityType = "QR_ORDER",
+            sourceEntityId = orderId,
+            details = shortageNote,
+          )
+        }
+      }
+      InventoryDeductionResult(allSatisfied = false, deductedNow = false)
+    } else {
+      val claimed = qrDao.claimInventoryDeduction(cleanBiz, orderId, now)
+      InventoryDeductionResult(
+        allSatisfied = true,
+        deductedNow = claimed == 1 || anyTrackedDecremented,
+      )
+    }
+  }
+
+  /**
+   * Process-restart recovery helper serialized by [settlementMutex]:
+   * 1. Scans ALL unpaid active QR orders via keyset pagination (no 500-row blind spot) and
+   *    finishes linkage + exact-once stock deduction for any order whose POS SaleTransaction
+   *    already committed before a crash.
+   * 2. Scans ALL `PAID` QR orders with `inventoryDeducted = 0` (crash between
+   *    `markOrderPaidAndCompleted` and `claimInventoryDeduction`, or post-restock shortage
+   *    recovery) and completes inventory deduction without duplicating sales or stock writes.
+   */
+  suspend fun reconcilePendingSettlements(businessId: String): Int = settlementMutex.withLock {
+    withContext(ioDispatcher) {
+      val cleanBiz = businessId.trim()
+      if (cleanBiz.isEmpty()) return@withContext 0
+      var reconciled = 0
+      val now = clockMs()
+      val attemptedOrderIds = HashSet<String>()
+
+      // Pass 1: UNPAID orders whose POS sale already committed before a crash
+      var beforeTs: Long? = null
+      var beforeId = ""
+      while (true) {
+        val page = qrDao.getUnpaidActiveOrdersKeyset(
+          businessId = cleanBiz,
+          beforeCreatedAtEpochMs = beforeTs,
+          beforeOrderId = beforeId,
+          limit = 500,
+        )
+        if (page.isEmpty()) break
+        for (order in page) {
+          val sale = saleDao.findSaleByIdempotencyKey("qro-sale:$cleanBiz:${order.orderId}") ?: continue
+          attemptedOrderIds.add(order.orderId)
+          val marked = qrDao.markOrderPaidAndCompleted(
+            businessId = cleanBiz,
+            orderId = order.orderId,
+            saleId = sale.saleId,
+            localReference = sale.localReference,
+            staffName = sale.cashierDisplayName,
+            deviceId = "RECOVERY",
+            updatedAtEpochMs = now,
+          )
+          if (marked == 1) {
             qrDao.insertAuditEvent(
               QrOrderAuditEventEntity(
                 eventId = "evt_${UUID.randomUUID().toString().replace("-", "").take(14)}",
                 orderId = order.orderId,
                 businessId = cleanBiz,
-                fromStatus = QrOrderStatus.COMPLETED.name,
+                fromStatus = order.status,
                 toStatus = QrOrderStatus.COMPLETED.name,
                 actorRole = "SYSTEM",
-                actorStaffId = "INVENTORY",
+                actorStaffId = "RECOVERY",
                 actorName = "Recovery Guard",
                 deviceId = "RECOVERY",
-                note = shortageNote,
+                note = "Recovered link to committed POS sale ${sale.localReference}",
                 createdAtEpochMs = now,
               ),
             )
-            runCatching {
-              auditLogger?.record(
-                businessId = cleanBiz,
-                actorStaffId = "RECOVERY",
-                actorRole = "SYSTEM",
-                actorName = "Recovery Guard",
-                deviceId = "RECOVERY",
-                actionType = "QR_INVENTORY_SHORTAGE",
-                outcome = "DENIED",
-                sourceEntityType = "QR_ORDER",
-                sourceEntityId = order.orderId,
-                details = shortageNote,
-              )
-            }
-          } else {
-            qrDao.claimInventoryDeduction(cleanBiz, order.orderId, now)
           }
+          var deductedNow = false
+          if (!order.inventoryDeducted) {
+            deductedNow = deductOrderInventoryExactOnce(
+              cleanBiz = cleanBiz,
+              orderId = order.orderId,
+              orderItems = qrDao.getOrderItems(cleanBiz, order.orderId),
+              saleLocalReference = sale.localReference,
+              staffId = sale.cashierId,
+              staffName = sale.cashierDisplayName,
+              actorRole = "SYSTEM",
+              deviceId = "RECOVERY",
+              notePrefix = "Recovery stock shortage",
+              reasonLabel = "recovery settlement",
+              now = now,
+            ).deductedNow
+          }
+          if (marked == 1 || deductedNow) reconciled++
         }
-        if (marked == 1) reconciled++
+        if (page.size < 500) break
+        beforeTs = page.last().createdAtEpochMs
+        beforeId = page.last().orderId
       }
-      if (page.size < 500) break
-      beforeTs = page.last().createdAtEpochMs
-      beforeId = page.last().orderId
+
+      // Pass 2: PAID orders that still have inventoryDeducted = 0
+      beforeTs = null
+      beforeId = ""
+      while (true) {
+        val page = qrDao.getPaidOrdersPendingInventoryKeyset(
+          businessId = cleanBiz,
+          beforeCreatedAtEpochMs = beforeTs,
+          beforeOrderId = beforeId,
+          limit = 500,
+        )
+        if (page.isEmpty()) break
+        for (order in page) {
+          if (!attemptedOrderIds.add(order.orderId)) continue
+          val sale = saleDao.findSaleByIdempotencyKey("qro-sale:$cleanBiz:${order.orderId}")
+            ?: order.linkedSaleId?.let { saleDao.getSaleById(cleanBiz, it) }
+            ?: continue
+          val invRes = deductOrderInventoryExactOnce(
+            cleanBiz = cleanBiz,
+            orderId = order.orderId,
+            orderItems = qrDao.getOrderItems(cleanBiz, order.orderId),
+            saleLocalReference = sale.localReference,
+            staffId = sale.cashierId,
+            staffName = sale.cashierDisplayName,
+            actorRole = "SYSTEM",
+            deviceId = "RECOVERY",
+            notePrefix = "Recovery stock shortage",
+            reasonLabel = "recovery settlement",
+            now = now,
+          )
+          if (invRes.deductedNow) reconciled++
+        }
+        if (page.size < 500) break
+        beforeTs = page.last().createdAtEpochMs
+        beforeId = page.last().orderId
+      }
+
+      if (reconciled > 0) {
+        onSaleSettled?.invoke()
+      }
+      reconciled
     }
-    reconciled
   }
 
   private fun resolveCurrencyConfig(businessId: String): CurrencyConfig =

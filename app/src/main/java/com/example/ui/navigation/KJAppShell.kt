@@ -38,9 +38,22 @@ import com.example.data.backup.PortableBackupManager
 import com.example.data.cart.InMemoryCartRepository
 import com.example.data.diagnostics.SystemHealthDiagnosticsProvider
 import com.example.data.history.TransactionHistoryRepository
+import com.example.data.local.AuditAndEventDao
+import com.example.data.local.CatalogDao
 import com.example.data.local.CatalogRepository
+import com.example.data.local.CustomerRepository
+import com.example.data.local.DailyRollupRebuilder
 import com.example.data.local.DatabaseMaintenanceManager
+import com.example.data.local.InventoryLedgerRepository
+import com.example.data.local.InventoryMovementDao
+import com.example.data.local.RefundDao
+import com.example.data.local.RefundRepository
+import com.example.data.local.SaleDao
 import com.example.data.local.SalesSummaryRepository
+import com.example.data.local.SecurityAuditLogger
+import com.example.data.local.StockTransferDao
+import com.example.data.local.StockTransferRepository
+import java.io.File
 import com.example.data.payment.SaleFinalizerRepository
 import com.example.data.reporting.ReportingRepository
 import com.example.data.staff.StaffAndShiftRepository
@@ -122,23 +135,7 @@ import com.example.ui.qr.QrOrderingViewModel
 import com.example.ui.screens.QrOrdersAndTablesScreen
 import com.example.ui.screens.StaffLoginDialog
 import com.example.ui.screens.WaiterWorkspaceScreen
-import com.example.data.local.AuditAndEventDao
-import com.example.data.local.CatalogDao
-import com.example.data.local.CustomerRepository
-import com.example.data.local.DailyRollupRebuilder
-import com.example.data.local.InventoryLedgerRepository
-import com.example.data.local.InventoryMovementDao
-import com.example.data.local.RefundDao
-import com.example.data.local.RefundRepository
-import com.example.data.local.SaleDao
-import com.example.data.local.SecurityAuditLogger
-import com.example.data.local.StockTransferDao
-import com.example.data.local.StockTransferRepository
-import com.example.ui.operations.OperationsTab
-import com.example.ui.operations.OperationsViewModel
-import com.example.ui.screens.OperationsHubScreen
 import com.example.ui.theme.KJColors
-import java.io.File
 import java.util.TimeZone
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.StateFlow
@@ -665,10 +662,8 @@ fun KJAppShell(
   var activeTransactionSaleId by remember(activeSession?.sessionId) { mutableStateOf<String?>(null) }
   var isReportsVisible by remember(activeSession?.sessionId) { mutableStateOf(false) }
   var isSystemHealthVisible by remember(activeSession?.sessionId) { mutableStateOf(false) }
+  var isOperationsHubVisible by remember(activeSession?.sessionId) { mutableStateOf(false) }
   var isQrOrderingVisible by remember(activeSession?.sessionId) { mutableStateOf(false) }
-  var isOperationsVisible by remember(activeSession?.sessionId) { mutableStateOf(false) }
-  var operationsInitialSaleId by remember(activeSession?.sessionId) { mutableStateOf<String?>(null) }
-  var operationsInitialTab by remember(activeSession?.sessionId) { mutableStateOf(OperationsTab.REFUNDS) }
 
   val qrBusinessId = activeSession?.businessId?.trim().orEmpty()
   val pendingQrOrdersCount by remember(qrOrderingRepository, qrBusinessId) {
@@ -752,15 +747,6 @@ fun KJAppShell(
             },
             onOpenQrOrdering = if (qrOrderingRepository != null) {
               { isQrOrderingVisible = true }
-            } else {
-              null
-            },
-            onOpenOperations = if (refundRepository != null || stockTransferRepository != null || customerRepository != null) {
-              {
-                operationsInitialSaleId = null
-                operationsInitialTab = OperationsTab.REFUNDS
-                isOperationsVisible = true
-              }
             } else {
               null
             },
@@ -893,6 +879,11 @@ fun KJAppShell(
             },
             onOpenReports = { isReportsVisible = true },
             onOpenSystemHealth = { isSystemHealthVisible = true },
+            onOpenOperationsHub = if (customerRepository != null || inventoryLedgerRepository != null || stockTransferRepository != null || refundRepository != null || dailyRollupRebuilder != null) {
+              { isOperationsHubVisible = true }
+            } else {
+              null
+            },
             onOpenQrOrdering = if (qrOrderingRepository != null) {
               { isQrOrderingVisible = true }
             } else {
@@ -1017,16 +1008,6 @@ fun KJAppShell(
           onViewReceipt = detailsViewModel::onOpenReceipt,
           onPrintReceipt = detailsViewModel::onPrintReceipt,
           onShareReceipt = shareDetailReceipt,
-          onRefundSale = if (refundRepository != null) {
-            { saleId ->
-              activeTransactionSaleId = null
-              operationsInitialSaleId = saleId
-              operationsInitialTab = OperationsTab.REFUNDS
-              isOperationsVisible = true
-            }
-          } else {
-            null
-          },
           modifier = Modifier
             .fillMaxSize()
             .windowInsetsPadding(WindowInsets.safeDrawing),
@@ -1096,11 +1077,32 @@ fun KJAppShell(
           productImagesDir = productImagesDir,
           backupStagingDir = backupStagingDir,
           financialConfigStorage = financialConfigStorage,
-          dailyRollupRebuilder = dailyRollupRebuilder,
           auditLogger = auditLogger,
           actorStaffId = activeSession?.cashierId ?: "CASHIER",
-          actorStaffName = activeSession?.displayName ?: "Cashier",
           actorRole = activeSession?.role ?: "CASHIER",
+          actorName = activeSession?.displayName ?: "Cashier",
+          modifier = Modifier
+            .fillMaxSize()
+            .windowInsetsPadding(WindowInsets.safeDrawing),
+        )
+      }
+
+      if (isOperationsHubVisible) {
+        com.example.ui.screens.OperationsHubScreen(
+          activeSession = activeSession,
+          customerRepository = customerRepository,
+          inventoryLedgerRepository = inventoryLedgerRepository,
+          stockTransferRepository = stockTransferRepository,
+          refundRepository = refundRepository,
+          dailyRollupRebuilder = dailyRollupRebuilder,
+          auditLogger = auditLogger,
+          saleDao = saleDao,
+          catalogDao = catalogDao,
+          refundDao = refundDao,
+          stockTransferDao = stockTransferDao,
+          inventoryMovementDao = inventoryMovementDao,
+          auditAndEventDao = auditAndEventDao,
+          onBack = { isOperationsHubVisible = false },
           modifier = Modifier
             .fillMaxSize()
             .windowInsetsPadding(WindowInsets.safeDrawing),
@@ -1150,53 +1152,7 @@ fun KJAppShell(
         )
       }
 
-      if (isOperationsVisible) {
-        val opsViewModel: OperationsViewModel = viewModel(
-          key = "ops_vm_${activeSession?.sessionId ?: "anonymous"}_${operationsInitialSaleId ?: "none"}_${operationsInitialTab.name}",
-          factory = OperationsViewModel.Factory(
-            activeSession = activeSession,
-            refundRepository = refundRepository,
-            stockTransferRepository = stockTransferRepository,
-            inventoryLedgerRepository = inventoryLedgerRepository,
-            customerRepository = customerRepository,
-            dailyRollupRebuilder = dailyRollupRebuilder,
-            saleDao = saleDao,
-            catalogDao = catalogDao,
-            refundDao = refundDao,
-            stockTransferDao = stockTransferDao,
-            inventoryMovementDao = inventoryMovementDao,
-            auditAndEventDao = auditAndEventDao,
-            initialSaleId = operationsInitialSaleId,
-            initialTab = operationsInitialTab,
-          ),
-        )
-        val opsUiState by opsViewModel.uiState.collectAsStateWithLifecycle()
-        OperationsHubScreen(
-          uiState = opsUiState,
-          onBack = { isOperationsVisible = false },
-          onSelectTab = opsViewModel::selectTab,
-          onRefresh = opsViewModel::refreshAll,
-          onSelectSale = opsViewModel::selectSale,
-          onSubmitRefund = opsViewModel::submitRefundOrVoid,
-          onCreateTransfer = opsViewModel::createTransfer,
-          onAuthorizeTransfer = opsViewModel::authorizeTransfer,
-          onDispatchTransfer = opsViewModel::dispatchTransfer,
-          onReceiveTransfer = opsViewModel::receiveTransfer,
-          onRejectTransfer = opsViewModel::rejectTransfer,
-          onReverseTransfer = opsViewModel::reverseTransfer,
-          onSelectProduct = opsViewModel::selectProduct,
-          onRecordAdjustment = opsViewModel::recordInventoryAdjustment,
-          onCustomerSearchChange = opsViewModel::updateCustomerSearch,
-          onCreateCustomer = opsViewModel::createCustomer,
-          onMergeCustomers = opsViewModel::mergeCustomers,
-          onRebuildRollups = opsViewModel::rebuildDailyRollups,
-          modifier = Modifier
-            .fillMaxSize()
-            .windowInsetsPadding(WindowInsets.safeDrawing),
-        )
-      }
-
-      if (activeProductDetails == null && !isCheckoutVisible && activeTransactionSaleId == null && !isReportsVisible && !isSystemHealthVisible && !isQrOrderingVisible && !isOperationsVisible) {
+      if (activeProductDetails == null && !isCheckoutVisible && activeTransactionSaleId == null && !isReportsVisible && !isSystemHealthVisible && !isOperationsHubVisible && !isQrOrderingVisible) {
         KJCustomBottomNavigation(
           destinations = KJDestination.entries,
           selectedDestination = currentDestination,

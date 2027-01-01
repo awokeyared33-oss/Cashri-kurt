@@ -167,6 +167,9 @@ class QrOrderingViewModel(
     }
     if (!isWaiter) {
       viewModelScope.launch {
+        runCatching { repo.reconcilePendingSettlements(biz) }
+      }
+      viewModelScope.launch {
         repo.observeTables(biz).collect { tables ->
           _uiState.update { it.copy(tables = tables) }
         }

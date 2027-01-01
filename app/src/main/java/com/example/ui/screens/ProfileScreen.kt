@@ -92,8 +92,8 @@ fun ProfileScreen(
   modifier: Modifier = Modifier,
   onOpenReports: (() -> Unit)? = null,
   onOpenSystemHealth: (() -> Unit)? = null,
+  onOpenOperationsHub: (() -> Unit)? = null,
   onOpenQrOrdering: (() -> Unit)? = null,
-  onOpenOperations: (() -> Unit)? = null,
   pendingQrOrdersCount: Int = 0,
 ) {
   val session = uiState.activeSession
@@ -623,17 +623,6 @@ fun ProfileScreen(
           }
         }
 
-        if (onOpenOperations != null) {
-          KJSecondaryButton(
-            text = "Business Operations (Refunds, Transfers, Audit)",
-            onClick = onOpenOperations,
-            leadingIcon = Icons.Rounded.VerifiedUser,
-            modifier = Modifier
-              .fillMaxWidth()
-              .testTag("profile_operations_hub_button"),
-          )
-        }
-
         if (onOpenSystemHealth != null) {
           KJSecondaryButton(
             text = "System Health & Backup",
@@ -642,6 +631,17 @@ fun ProfileScreen(
             modifier = Modifier
               .fillMaxWidth()
               .testTag("profile_system_health_button"),
+          )
+        }
+
+        if (onOpenOperationsHub != null) {
+          KJSecondaryButton(
+            text = "Operations Hub",
+            onClick = onOpenOperationsHub,
+            leadingIcon = Icons.Rounded.SwapHoriz,
+            modifier = Modifier
+              .fillMaxWidth()
+              .testTag("profile_operations_hub_button"),
           )
         }
 

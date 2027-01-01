@@ -857,10 +857,13 @@ class RefundRepository(
               roundingMode = com.example.domain.finance.FinancialRoundingMode.HALF_UP,
             )
           } else 0L
-          recordedQty = if (req.refundQuantity > 0 && alreadyQty + req.refundQuantity <= originalItem.quantity) {
-            req.refundQuantity
-          } else {
-            (originalItem.quantity - alreadyQty).coerceAtLeast(0)
+          val closesLineTotal = alreadyMinor + prorated >= originalItem.finalLineTotalMinor
+          recordedQty = when {
+            req.refundQuantity > 0 && alreadyQty + req.refundQuantity <= originalItem.quantity ->
+              req.refundQuantity
+            closesLineTotal ->
+              (originalItem.quantity - alreadyQty).coerceAtLeast(0)
+            else -> 0
           }
           weightNotes.add("${originalItem.productNameSnapshot}:${reqGrams}g")
         } else {
@@ -1041,11 +1044,17 @@ class DailyRollupRebuilder(
       sqlite.query(
         """
         SELECT s.createdAtEpochMs, s.currencyCode, s.grandTotalMinor, s.discountAmountMinor, s.taxAmountMinor,
-               COALESCE((SELECT SUM(si.quantity) FROM sale_items si WHERE si.saleId = s.saleId), 0) AS itemsQty
+               COALESCE(si_agg.itemsQty, 0) AS itemsQty
         FROM sales s
+        LEFT JOIN (
+          SELECT saleId, SUM(quantity) AS itemsQty
+          FROM sale_items
+          WHERE businessId = ?
+          GROUP BY saleId
+        ) si_agg ON si_agg.saleId = s.saleId
         WHERE s.businessId = ? AND s.syncStatus != 'BLOCKED_DEBUG_PREVIEW'
         """.trimIndent(),
-        arrayOf(cleanBiz),
+        arrayOf(cleanBiz, cleanBiz),
       ).use { cursor ->
         while (cursor.moveToNext()) {
           val dayKey = DayKeyFormatter.formatBusinessDay(cursor.getLong(0))
